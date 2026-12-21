@@ -18,6 +18,7 @@
 
 <p align="center">
   <a href="#try-it">Quick start</a> ·
+  <a href="#download-models-in-the-app">Download models</a> ·
   <a href="docs/SERVER.md">Local API</a> ·
   <a href="#m4-pro-performance">M4 Pro results</a> ·
   <a href="docs/DESIGN.md">How it works</a> ·
@@ -49,6 +50,53 @@ output differed starting at token 2. [Reproduce the measurements](docs/BENCHMARK
 
 ## Try it
 
+Already have **Chatporteur.app**? Open it and choose **Chat → Download Models…**.
+The app downloads and prepares the weights without Terminal, Python or a Hugging Face CLI.
+If you're starting from source, [build the Mac app](#build-from-source) first.
+
+### Download models in the app
+
+Open **Download Models…** from the welcome screen, the Chat menu or
+**Inspector → Runtime & model**. Choose one model to start.
+
+| Model | Click | Allow free space | Installed |
+| --- | --- | ---: | ---: |
+| [Nano 95B](#chat-with-nano) · Recommended | **Download** | 40 GiB | 36.1 GiB |
+| [Flash 422B](#chat-with-flash) · Experimental | **Download & Prepare** | 110 GiB | 99.4 GiB |
+
+Chatporteur checks available disk space and verifies each file against a pinned
+SHA-256 checksum. Click **Done** to keep downloading while you use the app.
+**Pause** preserves progress. After a restart or a network interruption, reopen
+**Download Models…** and click **Resume**. **Discard…** removes an unfinished download.
+
+**Show in Finder** opens the model library, normally
+`~/Library/Application Support/Chatporteur/Models/`. Already have a checkpoint?
+Select its model in the top bar and click **Browse** in the inspector to reuse it.
+
+### Chat with Nano
+
+Click **Download** beside [Nano oQ2e-mtp](https://huggingface.co/dsif2012/NemoChonk-Nano-95B-A7B-Preview-oQ2e-mtp).
+When it shows **Ready**, click **Load Model**. Choose **Explain MoE** or type your own prompt.
+
+### Chat with Flash
+
+Click **Download & Prepare** beside [Flash oQh2](https://huggingface.co/MrKingLollipop/NemoChonk-Flash-422B-A24B-MLX-oQh2).
+Chatporteur fetches the shared tokenizer, downloads about 106.4 GiB of weights and
+packs all 36 expert layers as the files arrive. Use a fast local SSD.
+
+Click **Load Model** when ready. Chatporteur enables SSD streaming and selects a
+RAM budget of up to 32 GiB. Keep **Optimizations → Flash Turbo** off for standard routing.
+If you used **Browse** with an existing packed model, enable **Stream experts from SSD (LFRU)**
+and leave the cache folder empty. Keep the included `packed_experts/` folder in place.
+
+### Local API
+
+The app starts a [local API](docs/SERVER.md) by default when the model loads.
+Turn it off in **Local API server** if you only want chat. The app and its API
+share one copy of the weights.
+
+### Build from source
+
 You need an Apple Silicon Mac, macOS 15 or newer, and a Swift 6.1+ toolchain.
 The Swift build has no external package dependencies.
 
@@ -63,36 +111,32 @@ This runs Metal kernels with small synthetic weights. Look for two lines with
 `MTP=off` and `MTP=on` and compare the token IDs. You can try it before
 downloading any model. Synthetic weights don't produce meaningful text.
 
-### Open the Mac app
+#### Open the Mac app
 
 ```bash
 swift/Scripts/build_app.sh
 open dist/Chatporteur.app
 ```
 
-Choose **Nano** or **Flash** in the top bar. You can download either checkpoint
-independently. The examples below use [uv](https://docs.astral.sh/uv/).
+### Use the terminal
 
-### Chat with Nano
+The examples in the CLI guides assume a `models/` directory in the checkout.
+If you downloaded weights in the app, substitute the folder shown by **Show in Finder**
+for `models/` in these examples. You only need one copy of each model.
 
-Allow **40 GiB of free disk**.
-The [oQ2e-mtp checkpoint](https://huggingface.co/dsif2012/NemoChonk-Nano-95B-A7B-Preview-oQ2e-mtp)
-takes about 36.1 GiB on disk.
+<details>
+<summary>Optional manual downloads for CLI users</summary>
+
+Run these commands from the repository root with [uv](https://docs.astral.sh/uv/).
+
+**Nano**
 
 ```bash
 uvx --from huggingface-hub hf download dsif2012/NemoChonk-Nano-95B-A7B-Preview-oQ2e-mtp \
   --local-dir models/nemochonk-nano-oq2e
 ```
 
-Select **Nano**. In **Inspector → Runtime & model**, use **Browse** if needed
-to select the folder containing `config.json`, `tokenizer.json` and the eight
-weight shards. Click **Load Model**, then choose **Explain MoE** or type a prompt.
-
-### Chat with Flash
-
-The experimental Flash path uses the [oQh2 checkpoint](https://huggingface.co/MrKingLollipop/NemoChonk-Flash-422B-A24B-MLX-oQh2)
-and a fast local SSD. Allow **about 110 GiB of free disk** for the packed
-model and temporary files. Skip the commands if you already have a packed copy.
+**Flash**
 
 The Swift runtime reads `tokenizer.json`. The Flash repository provides
 `tekken.json`, so the first command downloads just the tokenizer used in our
@@ -105,21 +149,7 @@ uv run --no-project --with numpy --with huggingface-hub python scripts/stream_pa
   --out models/nemochonk-flash-oqh2
 ```
 
-1. Select **Flash**. Under **Inspector → Runtime & model**, browse to
-   `models/nemochonk-flash-oqh2`, the folder containing `config.json`.
-2. Turn on **Stream experts from SSD (LFRU)**. Leave the cache folder empty
-   to use the included `packed_experts/` folder. Check that **36/36** layers
-   are packed. These files are part of the model, so keep them in place.
-3. Set **RAM budget** to **32 GB** to match the M4 Pro run, then click
-   **Load Model**. Leave **Optimizations → Flash Turbo** off for standard routing.
-
-### Local API
-
-The app starts a [local API](docs/SERVER.md) by default when the model loads.
-Turn it off in **Local API server** if you only want chat. The app and its API
-share one copy of the weights.
-
-### Use the terminal
+</details>
 
 Unload the model in the app first. Each standalone process loads its own copy.
 Run either example from the repository root.

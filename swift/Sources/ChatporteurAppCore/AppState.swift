@@ -125,6 +125,8 @@ public final class AppState {
     public var selectedConversationID: UUID?
     public var searchText = ""
 
+    public let downloads: ModelDownloads
+
     // MARK: Layout
     public var isSidebarVisible = true
     public var isInspectorVisible = true
@@ -262,8 +264,9 @@ public final class AppState {
     public static func defaultBackend() -> any InferenceBackend { NativeMetalInferenceClient() }
 
     public init(store: ConversationStore = ConversationStore(), defaults: UserDefaults = .standard,
-                sampleMemory: Bool = true,
+                sampleMemory: Bool = true, downloads: ModelDownloads? = nil,
                 backendFactory: @escaping @MainActor () -> any InferenceBackend = AppState.defaultBackend) {
+        self.downloads = downloads ?? ModelDownloads()
         self.store = store
         self.defaults = defaults
         self.makeBackend = backendFactory
@@ -519,6 +522,18 @@ public final class AppState {
         restoring = false
         persist()
         refreshPackedCacheStatus()
+    }
+
+    public func loadDownloadedModel(_ model: ChatModel) {
+        guard canSwitchModels, let url = downloads.installedURL(model) else { return }
+        selectModel(model)
+        modelPath = url.path
+        packedExpertsPath = ""
+        useNVMeStreaming = model == .flash
+        if model == .flash { ramBudgetGB = min(32, gpuSafeBudgetGiB) }
+        downloads.isPresented = false
+        isInspectorVisible = true
+        load()
     }
 
     public var needsModelFolder: Bool {
@@ -893,6 +908,7 @@ public final class AppState {
 
     /// Synchronous teardown for app termination (releases the embedded HTTP listener socket immediately).
     public func shutdown() {
+        downloads.pause()
         generationTask?.cancel()
         loadTask?.cancel()
         stopAPIServer()

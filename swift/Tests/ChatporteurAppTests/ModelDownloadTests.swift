@@ -1,0 +1,247 @@
+import ChatporteurCore
+import Foundation
+import XCTest
+@testable import ChatporteurAppCore
+
+private final class FixtureProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        let url = request.url!
+        if url.lastPathComponent == "stall" { return }
+        let partial = request.value(forHTTPHeaderField: "Range") == "bytes=3-" && url.lastPathComponent != "full"
+        let range = url.lastPathComponent == "invalid" ? "bytes 2-5/6" : "bytes 3-5/6"
+        let response = HTTPURLResponse(url: url, statusCode: partial ? 206 : 200, httpVersion: nil,
+                                       headerFields: partial ? ["Content-Range": range] : nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data((partial ? "def" : "abcdef").utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+@MainActor
+final class ModelDownloadTests: XCTestCase {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let digest = "bef57ec7f53a6d40beb640a780a639c83bc29ac8a9816f1fc6c5c6dcd93c4721"
+
+    override func setUp() async throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    }
+    override func tearDown() async throws { try? FileManager.default.removeItem(at: root) }
+
+    func testResumedAndIgnoredRange() async throws {
+        for name in ["resume", "full"] {
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [FixtureProtocol.self]
+            let target = root.appendingPathComponent(name)
+            try Data("abc".utf8).write(to: target.appendingPathExtension("part"))
+            try await CheckpointTransfer.fetch(.init(.nano, name, 6, digest), to: target, configuration: config) { _ in }
+            XCTAssertEqual(try Data(contentsOf: target), Data("abcdef".utf8))
+        }
+    }
+
+    func testBadRangeAndDigestDoNotPublish() async throws {
+        for name in ["invalid", "corrupt"] {
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [FixtureProtocol.self]
+            let target = root.appendingPathComponent(name)
+            let partial = target.appendingPathExtension("part")
+            try Data("abc".utf8).write(to: partial)
+            let file = CheckpointFile(.nano, name, 6, name == "invalid" ? digest : "wrong")
+            do {
+                try await CheckpointTransfer.fetch(file, to: target, configuration: config) { _ in }
+                XCTFail("Accepted invalid transfer")
+            } catch {
+                XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
+                XCTAssertEqual(partial.byteCount, name == "invalid" ? 3 : 0)
+            }
+        }
+    }
+
+    func testCancelKeepsPartialAndDiscardPreservesOtherModels() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [FixtureProtocol.self]
+        let nano = CheckpointInstaller(model: .nano, root: root)
+        let flash = CheckpointInstaller(model: .flash, root: root)
+        for folder in [nano.stage, flash.stage, flash.destination] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        let target = nano.stage.appendingPathComponent("stall")
+        let partial = target.appendingPathExtension("part")
+        try Data("abc".utf8).write(to: partial)
+        let transfer = Task {
+            try await CheckpointTransfer.fetch(.init(.nano, "stall", 6, digest), to: target, configuration: config) { _ in }
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        transfer.cancel()
+        do {
+            try await transfer.value
+            XCTFail("Cancelled transfer completed")
+        } catch { XCTAssertEqual(partial.byteCount, 3) }
+        let downloads = ModelDownloads(root: root)
+        XCTAssertEqual(downloads.resumable, [.nano, .flash])
+        downloads.discardPartial(.nano)
+        XCTAssertEqual(downloads.resumable, [.flash])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: flash.destination.path))
+    }
+
+    func testCatalogAndSpaceCheck() throws {
+        for model in ChatModel.allCases {
+            let item = CheckpointInstaller(model: model, root: root)
+            XCTAssertThrowsError(try item.checkSpace(available: 1024))
+            XCTAssertNoThrow(try item.checkSpace(available: model.requiredGiB << 30))
+            XCTAssertEqual(model.files.filter { $0.name.hasSuffix(".safetensors") }.count, model == .nano ? 8 : 40)
+            XCTAssertEqual(Set(model.files.map(\.name)).count, model.files.count)
+            XCTAssertTrue(model.files.allSatisfy { $0.sha256.count == 64 && $0.size > 0 && $0.url.path.contains($0.source.revision) })
+            XCTAssertEqual(model.files.first { $0.name == "tokenizer.json" }?.source, .nano)
+        }
+    }
+
+    func testInstallNanoFromPartialFiles() async throws {
+        let item = CheckpointInstaller(model: .nano, root: root)
+        let payload = item.stage.appendingPathComponent("payload")
+        try FileManager.default.createDirectory(at: payload, withIntermediateDirectories: true)
+        var files: [CheckpointFile] = []
+        for (name, value) in ["config.json": "{}", "tokenizer.json": "{}", "weights.safetensors": "abc",
+                              "model.safetensors.index.json": #"{"weight_map":{"a":"weights.safetensors"}}"#] {
+            let file = payload.appendingPathComponent(name + ".part")
+            try Data(value.utf8).write(to: file)
+            files.append(.init(.nano, name, file.byteCount, try CheckpointTransfer.digest(file)))
+        }
+        try await item.install(files: files, availableBytes: 40 << 30) { _ in }
+        XCTAssertTrue(item.installed)
+        XCTAssertFalse(item.hasPartial)
+        XCTAssertNoThrow(try item.validate(item.destination))
+    }
+
+    func testFlashSplitShardsAndResume() async throws {
+        let item = CheckpointInstaller(model: .flash, root: root)
+        let payload = item.stage.appendingPathComponent("payload")
+        try FileManager.default.createDirectory(at: payload, withIntermediateDirectories: true)
+        for name in ["config.json", "tokenizer.json"] {
+            try Data("{}".utf8).write(to: payload.appendingPathComponent(name))
+        }
+        var files: [CheckpointFile] = []
+        var map: [String: String] = [:]
+        for half in 1...2 {
+            let prefix = "model.layers.11.mlp.experts.w\(half)."
+            let name = "part\(half).safetensors"
+            let partial = item.stage.appendingPathComponent(name + ".part")
+            let scales: [UInt16] = [0, 0x3800, 0x3f80, 0, 0x3800, 0x3f80, 0x3800, 0]
+            let entries: [SafetensorsWriter.Entry] = [
+                .init(name: prefix + "weight", dtype: .u32, shape: [2, 4, 1], data: Data(0..<32)),
+                .init(name: prefix + "rscale", dtype: .bf16, shape: [2, 4], data: scales.withUnsafeBytes { Data($0) }),
+                .init(name: prefix + "oqh_signs", dtype: .bf16, shape: [1], data: Data([0, 1]))
+            ]
+            for e in entries { map[e.name] = name }
+            try SafetensorsWriter.write(entries, to: partial.path, dataStartModulo: 1)
+            files.append(.init(.flash, name, partial.byteCount, try CheckpointTransfer.digest(partial)))
+        }
+        try JSONSerialization.data(withJSONObject: ["weight_map": map])
+            .write(to: item.stage.appendingPathComponent("model.safetensors.index.json"))
+        // Force a failure after processing the first half, then resume from disk.
+        let second = files[1]
+        files[1] = .init(.flash, second.name, second.size, "wrong")
+        let part = item.stage.appendingPathComponent(second.name + ".part")
+        let saved = try Data(contentsOf: part)
+        do {
+            try await item.install(files: files, expectedLayers: 1, availableBytes: 110 << 30) { _ in }
+            XCTFail("Accepted bad checksum")
+        } catch { XCTAssertFalse(item.installed) }
+        XCTAssertGreaterThan(payload.appendingPathComponent("resident-01.safetensors").byteCount, 0)
+        files[1] = second
+        try saved.write(to: part)
+        try await item.install(files: files, expectedLayers: 1, availableBytes: 110 << 30) { _ in }
+        XCTAssertFalse(item.hasPartial)
+        let packed = item.destination.appendingPathComponent("packed_experts")
+        let layer = try XCTUnwrap(PackedManifest.load(directory: packed.path).layer(11))
+        let bytes = try Data(contentsOf: packed.appendingPathComponent(layer.file))
+        XCTAssertEqual(layer.fileBytes, bytes.count)
+        let indices = try XCTUnwrap(layer.segment("w1.row_idx")).offset
+        XCTAssertEqual(Array(bytes[indices..<(indices + 6)]), [1, 0, 2, 0, 255, 255])
+        let weights = try XCTUnwrap(layer.segment("w1.weight")).offset
+        XCTAssertEqual(Array(bytes[weights..<(weights + 8)]), Array(4..<12))
+        let reader = try SafetensorsReader(path: item.destination.path)
+        XCTAssertEqual(reader.tensorNames.count, 2)
+        XCTAssertTrue(reader.tensorNames.allSatisfy { $0.hasSuffix("oqh_signs") })
+    }
+
+    func testLoadDownloadedFlashAndSwitchBack() async throws {
+        let downloads = ModelDownloads(root: root)
+        let suite = UUID().uuidString
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let state = AppState(store: ConversationStore(directory: root.appendingPathComponent("chats")),
+                             defaults: UserDefaults(suiteName: suite)!, sampleMemory: false, downloads: downloads) {
+            MockBackend()
+        }
+        defer { state.shutdown() }
+        state.apiServerEnabled = false
+        for model in [ChatModel.flash, .nano] {
+            let item = CheckpointInstaller(model: model, root: root)
+            let packed = item.destination.appendingPathComponent("packed_experts")
+            try FileManager.default.createDirectory(at: packed, withIntermediateDirectories: true)
+            try Data("{}".utf8).write(to: item.destination.appendingPathComponent("model.safetensors.index.json"))
+            if model == .flash { try PackedManifest(layers: [:]).save(directory: packed.path) }
+            downloads.isPresented = true
+            state.loadDownloadedModel(model)
+            for _ in 0..<100 where state.loadState.isLoading { try await Task.sleep(for: .milliseconds(5)) }
+            XCTAssertTrue(state.loadState.isReady)
+            XCTAssertFalse(downloads.isPresented)
+            XCTAssertEqual(state.modelPath, item.destination.path)
+            XCTAssertEqual(state.loadedConfiguration?.packedExpertsPath, model == .flash ? packed.path : nil)
+            XCTAssertEqual(state.loadedConfiguration?.ramBudgetGB, model == .flash ? min(32, state.gpuSafeBudgetGiB) : nil)
+        }
+    }
+
+    func testPublishedMetadata() async throws {
+        guard ProcessInfo.processInfo.environment["CHATPORTEUR_TEST_DOWNLOAD"] == "1" else {
+            throw XCTSkip("Opt in to download metadata and tokenizer from Hugging Face")
+        }
+        var names = Set<URL>()
+        for file in ChatModel.allCases.flatMap(\.files) where !file.name.hasSuffix(".safetensors") {
+            guard names.insert(file.url).inserted else { continue }
+            let target = root.appendingPathComponent(file.source.rawValue + "-" + file.name)
+            try await CheckpointTransfer.fetch(file, to: target) { _ in }
+            XCTAssertEqual(target.byteCount, file.size)
+            if file.name == "tokenizer.json" {
+                let partial = target.appendingPathExtension("part")
+                try FileManager.default.moveItem(at: target, to: partial)
+                let handle = try FileHandle(forWritingTo: partial)
+                try handle.truncate(atOffset: UInt64(file.size - 1048576))
+                try handle.close()
+                try await CheckpointTransfer.fetch(file, to: target) { _ in }
+                XCTAssertEqual(target.byteCount, file.size)
+            }
+        }
+
+        // Keep the published Flash tensor names and shard boundaries, with tiny
+        // synthetic values. Exercise the full 40-shard install without 106 GiB of I/O.
+        let installer = CheckpointInstaller(model: .flash, root: root)
+        let payload = installer.stage.appendingPathComponent("payload")
+        try FileManager.default.createDirectory(at: payload, withIntermediateDirectories: true)
+        for (remote, local) in [("nano-tokenizer.json", "tokenizer.json"), ("flash-config.json", "config.json")] {
+            try FileManager.default.moveItem(at: root.appendingPathComponent(remote), to: payload.appendingPathComponent(local))
+        }
+        let source = root.appendingPathComponent("flash-model.safetensors.index.json")
+        let data = try Data(contentsOf: source)
+        try data.write(to: installer.stage.appendingPathComponent("model.safetensors.index.json"))
+        let index = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let map = try XCTUnwrap(index["weight_map"] as? [String: String])
+        var files: [CheckpointFile] = []
+        for shard in ChatModel.flash.files where shard.name.hasSuffix(".safetensors") {
+            let url = installer.stage.appendingPathComponent(shard.name + ".part")
+            let entries = map.filter { $0.value == shard.name }.keys.map { name -> SafetensorsWriter.Entry in
+                if name.hasSuffix(".weight") {
+                    return .init(name: name, dtype: .u32, shape: [1, 16, 1], data: Data(count: 64))
+                }
+                return .init(name: name, dtype: .bf16, shape: [1, 16], data: Data(repeating: 0x3f, count: 32))
+            }
+            try SafetensorsWriter.write(entries, to: url.path)
+            files.append(.init(.flash, shard.name, url.byteCount, try CheckpointTransfer.digest(url)))
+        }
+        try await installer.install(files: files, availableBytes: 110 << 30) { _ in }
+        XCTAssertTrue(installer.installed)
+        XCTAssertFalse(installer.hasPartial)
+    }
+}

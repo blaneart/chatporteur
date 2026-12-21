@@ -5,6 +5,7 @@ struct RootView: View {
     @Environment(AppState.self) private var state
 
     var body: some View {
+        @Bindable var downloads = state.downloads
         HStack(spacing: 0) {
             ConversationSidebarView()
                 .frame(width: 245)
@@ -26,6 +27,9 @@ struct RootView: View {
                 .frame(width: 300)
                 .frame(width: state.isInspectorVisible ? 300 : 0, alignment: .leading)
                 .clipped()
+        }
+        .sheet(isPresented: $downloads.isPresented) {
+            ModelDownloadsView().environment(state)
         }
         .background(Theme.paper.ignoresSafeArea())
         .foregroundStyle(Theme.ink)

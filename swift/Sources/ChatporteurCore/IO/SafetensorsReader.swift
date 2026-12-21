@@ -428,7 +428,7 @@ public enum SafetensorsWriter {
     ///   recommendation). A value `r` instead pads until `(8 + header) % 16 == r`, reproducing the unpadded
     ///   headers MLX writes, where tensors start at arbitrary (often odd) file offsets.
     public static func write(_ entries: [Entry], to path: String, metadata: [String: String] = ["format": "mlx"],
-                             dataStartModulo: Int? = nil) throws {
+                             dataStartModulo: Int? = nil, stream: Bool = false) throws {
         var header: [String: Any] = ["__metadata__": metadata]
         var offset = 0
         for e in entries {
@@ -445,6 +445,22 @@ public enum SafetensorsWriter {
         var len = UInt64(hdr.count).littleEndian
         withUnsafeBytes(of: &len) { out.append(contentsOf: $0) }
         out.append(hdr)
+        if stream {
+            // Installer shards can be several GiB. Keep the payload file-backed.
+            let url = URL(fileURLWithPath: path)
+            try out.write(to: url)
+            let handle = try FileHandle(forWritingTo: url)
+            defer { try? handle.close() }
+            try handle.seekToEnd()
+            for e in entries {
+                for start in stride(from: 0, to: e.data.count, by: 4 << 20) {
+                    try Task.checkCancellation()
+                    try handle.write(contentsOf: e.data[start..<min(start + (4 << 20), e.data.count)])
+                }
+            }
+            try handle.synchronize()
+            return
+        }
         for e in entries { out.append(e.data) }
         try out.write(to: URL(fileURLWithPath: path))
     }

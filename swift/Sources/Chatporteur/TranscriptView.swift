@@ -97,6 +97,11 @@ struct EmptyStateView: View {
                     .font(.system(size: 28, weight: .semibold)).tracking(-1)
                 Text("\(state.selectedModel.name) · \(state.selectedModel.parameters)")
                     .font(.system(size: 12, design: .monospaced)).foregroundStyle(.secondary)
+                if state.needsModelFolder {
+                    Button("Download Models…") { state.downloads.isPresented = true }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Theme.ember)
+                }
                 if !state.loadState.isReady {
                     Button { state.isInspectorVisible = true } label: {
                         statusLine.font(.system(size: 12)).foregroundStyle(Theme.accentText)

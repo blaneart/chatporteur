@@ -45,11 +45,27 @@ handle the recurrent updates, quantized projections and expert reductions.
 Across turns, the [session cache](../swift/Sources/ChatporteurCore/Cache/HotSessionCache.swift)
 can reuse a matching token prefix.
 
+## Installing weights
+
+The [catalog](../swift/Sources/ChatporteurAppCore/Downloads/CheckpointCatalog.swift)
+pins repository revisions, file sizes and SHA-256 digests. Both models use the
+same tokenizer. The [transfer code](../swift/Sources/ChatporteurAppCore/Downloads/CheckpointTransfer.swift)
+saves partial responses to disk and requests the remaining bytes on resume.
+The [installer](../swift/Sources/ChatporteurAppCore/Downloads/CheckpointInstaller.swift)
+stages files beside the model library and moves the completed folder into place
+after checking the weight index.
+
+For Flash, the [native packer](../swift/Sources/ChatporteurCore/IO/FlashShardPacker.swift)
+keeps adjacent shards until it has both halves of a layer. Each completed shard
+has a resident file for its shared tensors, rotation signs or MTP weights.
+The packer records the layer in the manifest before releasing the previous shard.
+The final check accounts for every tensor in the original Hugging Face index.
+
 ## Streaming Flash from SSD
 
 Nano can keep its text weights in 48 GB of unified memory. Flash uses a
-different layout. The [Flash packer](../scripts/stream_pack_flash_oqh2.py)
-puts about 87.8 GiB of expert weights into 36 layer files on the SSD.
+different layout. The app and the [standalone packer](../scripts/stream_pack_flash_oqh2.py)
+put about 87.8 GiB of expert weights into 36 layer files on the SSD.
 The remaining 11.6 GiB includes the shared weights and prediction head.
 The packed files are required for inference.
 

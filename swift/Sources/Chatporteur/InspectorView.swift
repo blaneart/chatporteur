@@ -223,6 +223,16 @@ struct RuntimeSection: View {
                 Text("\(state.selectedModel.activeParameters) active").foregroundStyle(.secondary)
             }
             .font(.system(size: 12))
+            Button {
+                state.downloads.isPresented = true
+            } label: {
+                Label("Download Models…", systemImage: "arrow.down.circle")
+            }
+            if let active = state.downloads.active {
+                ProgressView(value: state.downloads.progress?.fraction ?? 0) {
+                    Text("Downloading \(active.label)").font(.caption)
+                }
+            }
             PathField(title: "Model folder", path: $state.modelPath, placeholder: "Choose \(state.selectedModel.label) weights")
                 .disabled(!state.canSwitchModels)
             if !state.needsModelFolder {
