@@ -10,9 +10,14 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/blaneart/chatporteur/releases/latest/download/Chatporteur-arm64.dmg">
+    <img src="docs/assets/download-mac.svg" alt="Download for Mac (Apple Silicon DMG)" width="228" height="48">
+  </a>
+</p>
+
+<p align="center">
   <img alt="Apple Silicon" src="https://img.shields.io/badge/Apple_Silicon-141414?logo=apple&amp;logoColor=white">
   <img alt="macOS 15 or newer" src="https://img.shields.io/badge/macOS-15%2B-444444">
-  <img alt="Swift 6.1 or newer" src="https://img.shields.io/badge/Swift-6.1%2B-F05138?logo=swift&amp;logoColor=white">
   <img alt="Metal" src="https://img.shields.io/badge/Metal-6855C8">
 </p>
 
@@ -50,9 +55,20 @@ output differed starting at token 2. [Reproduce the measurements](docs/BENCHMARK
 
 ## Try it
 
-Already have **Chatporteur.app**? Open it and choose **Chat → Download Models…**.
-The app downloads and prepares the weights without Terminal, Python or a Hugging Face CLI.
-If you're starting from source, [build the Mac app](#build-from-source) first.
+Use an Apple Silicon Mac running macOS 15 or later.
+
+1. [Download Chatporteur for Mac](https://github.com/blaneart/chatporteur/releases/latest/download/Chatporteur-arm64.dmg) and open the DMG.
+2. Drag **Chatporteur** to **Applications**, then eject the disk image.
+3. Open Chatporteur from Applications and choose **Chat → Download Models…**.
+
+The app downloads the weights separately. You can install and run it without
+Terminal, Xcode or Python. The [latest release](https://github.com/blaneart/chatporteur/releases/latest)
+includes a SHA-256 checksum for the DMG.
+
+**First launch.** This build is ad-hoc signed and hasn't been notarized by Apple.
+If macOS says it can't verify the developer, review
+[Apple’s instructions](https://support.apple.com/en-us/102445).
+Only approve the app if you trust its source.
 
 ### Download models in the app
 

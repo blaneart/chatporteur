@@ -12,7 +12,7 @@ DIST_DIR="${DIST_DIR:-$REPO_DIR/dist}"
 APP="$DIST_DIR/Chatporteur.app"
 # Keep the original preferences domain for existing installs.
 BUNDLE_ID="com.mistralfast.mac"
-VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION:-0.2.0}"
 BUILD_NUMBER="${BUILD_NUMBER:-$(date +%Y%m%d%H%M)}"
 MIN_MACOS="15.0"
 
