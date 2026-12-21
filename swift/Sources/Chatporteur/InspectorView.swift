@@ -602,15 +602,14 @@ struct SamplingSection: View {
     }
 }
 
-/// Swift Native only: the six zero-loss optimizations. They keep the exact official checkpoint weights (greedy
-/// output is token-for-token identical) and apply to the next request on the loaded engine — no reload.
+/// Runtime settings apply to the next request. Flash Turbo can change greedy output.
 struct OptimizationsSection: View {
     @Environment(AppState.self) private var state
 
     var body: some View {
         @Bindable var state = state
         InspectorSection(title: "Optimizations", symbol: "bolt.fill") {
-            Text("Exact official weights, identical greedy output. Toggle live — the model stays loaded.")
+            Text("Changes apply to the next request. The model stays loaded.")
                 .font(.system(size: 10.5)).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             OptimizationToggle(title: "Fast draft head", subtitle: "Low-bit lm_head screening + exact 8-bit rescoring of MTP drafts",
@@ -630,8 +629,8 @@ struct OptimizationsSection: View {
                                subtitle: "Verify MTP #2 candidate alongside main chain (100% exact greedy)",
                                isOn: $state.treeMTP)
             Divider().padding(.vertical, 2)
-            OptimizationToggle(title: "Flash Turbo (opt-in 35+ tok/s)",
-                               subtitle: "FP16 AMX + zero-sync resident routing + Row-0 coalescing + fused Tree MTP (official weights untouched)",
+            OptimizationToggle(title: "Flash Turbo (experimental)",
+                               subtitle: "Favors experts already in memory to reduce SSD reads. This can change the answer, even at temperature zero.",
                                isOn: $state.flashTurbo)
             if state.temperature > 0 || !state.speculativeEnabled {
                 Text("Speculative drafting (draft head, PLD, adaptive MTP) runs only with greedy speculative decoding.")

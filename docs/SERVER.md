@@ -4,18 +4,28 @@
 
 ## From the app
 
-Load Nano, then expand **Local API server** in the inspector. The app enables
+Load [Nano](../README.md#chat-with-nano) or [Flash](../README.md#chat-with-flash), then expand **Local API server** in the inspector. The app enables
 it by default and shares the loaded model with chat. It prefers port `8766`
 and can choose a nearby port if that one is busy. Use the address shown in the app.
 
 ## From the terminal
 
 If you want to run without the app, unload the model in the app first.
-From the repository root, run the following after [setup](../README.md#chat-with-nano).
+Choose one command from the repository root after setting up the corresponding model.
 
 ```bash
+# Nano
 swift/.build/release/chatporteur-swift serve models/nemochonk-nano-oq2e \
   --host 127.0.0.1 --port 8766
+```
+
+For Flash, pass the packed expert directory explicitly to `serve`. The standalone
+server uses its own cache settings, so its speed may differ from the CLI benchmark.
+
+```bash
+swift/.build/release/chatporteur-swift serve models/nemochonk-flash-oqh2 \
+  --packed-experts models/nemochonk-flash-oqh2/packed_experts \
+  --max-context 16384 --host 127.0.0.1 --port 8766
 ```
 
 Wait for the listening message. Use Ctrl-C to stop the server. Keep the listener
@@ -24,7 +34,7 @@ on loopback. The server does not require an API key.
 ## Send a request
 
 In another terminal, set `base` to the address shown by the app or CLI.
-Use the model ID from `/v1/models` if your local directory has a different name.
+For Flash, replace the Nano model ID in the examples with the ID from `/v1/models`.
 
 ```bash
 base=http://127.0.0.1:8766

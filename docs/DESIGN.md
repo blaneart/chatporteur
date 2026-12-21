@@ -1,6 +1,6 @@
 # How Chatporteur works
 
-[Try Nano](../README.md#chat-with-nano) · [Measured results](BENCHMARKS.md)
+[Try Nano](../README.md#chat-with-nano) · [Try Flash](../README.md#chat-with-flash) · [Measured results](BENCHMARKS.md)
 
 ## Where the bandwidth goes
 
@@ -45,14 +45,24 @@ handle the recurrent updates, quantized projections and expert reductions.
 Across turns, the [session cache](../swift/Sources/ChatporteurCore/Cache/HotSessionCache.swift)
 can reuse a matching token prefix.
 
-## Working with less memory
+## Streaming Flash from SSD
 
-The default path keeps the text model in unified memory. The experimental
-streaming path packs expert records on disk. A [cache](../swift/Sources/ChatporteurCore/Cache/LFRUExpertCache.swift)
+Nano can keep its text weights in 48 GB of unified memory. Flash uses a
+different layout. The [Flash packer](../scripts/stream_pack_flash_oqh2.py)
+puts about 87.8 GiB of expert weights into 36 layer files on the SSD.
+The remaining 11.6 GiB includes the shared weights and prediction head.
+The packed files are required for inference.
+
+A [cache](../swift/Sources/ChatporteurCore/Cache/LFRUExpertCache.swift)
 tracks both frequency and recency, and the [reader](../swift/Sources/ChatporteurCore/IO/PreadExpertStreamer.swift)
-fetches missing experts from storage. Packing consumes additional disk space.
+fetches missing experts from storage.
 A lower memory budget can mean more reads and lower throughput. Measure the
 cache hit rate and I/O time in the inspector before comparing settings.
+
+Flash Turbo changes which experts the model selects. During warm decode it
+can restrict routing to resident experts, reduce the number of experts per
+token and share selections across positions. This saves SSD reads, but the
+generated text can change even at temperature zero.
 
 ## Tests
 
@@ -70,7 +80,8 @@ are skipped. The [MLX guide](MLX.md) covers the separate Python suite.
 
 - Mistral AI created [NemoChonk Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview).
   [dsif2012](https://huggingface.co/dsif2012/NemoChonk-Nano-95B-A7B-Preview-oQ2e-mtp)
-  published the quantized checkpoint used here.
+  published the Nano checkpoint. [MrKingLollipop](https://huggingface.co/MrKingLollipop/NemoChonk-Flash-422B-A24B-MLX-oQh2)
+  published the Flash oQh2 checkpoint.
 - [TurboFieldfare](https://github.com/drumih/turbo-fieldfare) inspired the direct
   expert reads, app telemetry and presentation. [Colibrì](https://github.com/JustVugg/colibri) informed the expert cache
   policy and ARM64 argmax implementation.
