@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/chatporteur.png" alt="Chatporteur, an orange tabby with a blue beret and mailbag" width="160">
+  <img src="docs/assets/chatporteur.png" alt="Chatporteur’s orange tabby" width="160">
 </p>
 
 <h1 align="center">Chatporteur</h1>

@@ -6,11 +6,7 @@ enum Tabby {
     private static let palette: [Character: UInt32] = [
         "k": 0x572916FF, "b": 0x321C18FF, "o": 0xFF8D24FF, "g": 0xFFB846FF,
         "r": 0xDD5314FF, "h": 0xF46C12FF, "w": 0xFFF3D4FF, "c": 0xFFD598FF,
-        "p": 0xFF9670FF, "a": 0xF47275FF, "z": 0x9F653132,
-        // Beret, scarf, leather satchel and brass clasp.
-        "n": 0x1C244AFF, "u": 0x2F499CFF, "v": 0x486CE0FF, "i": 0x88BCFFFF,
-        "d": 0x911F2FFF, "s": 0xF33137FF, "f": 0xFF7861FF,
-        "l": 0xA94C22FF, "t": 0xD97A32FF, "y": 0xFFDA5EFF, "e": 0xFFFFFFFF
+        "p": 0xFF9670FF, "a": 0xF47275FF, "z": 0x9F653132
     ]
 
     private static func mirror(_ half: String) -> String {
@@ -22,38 +18,6 @@ enum Tabby {
         ".kgogoorooo", "kgooooooooo", "krooooooooo", "koooooooooo", "krrooooooww",
         "koogooowwwk", ".kogwwwwwbw", "..kowwwwwww", "....khccccc", ".....kkkkkk"
     ].map(mirror)
-    private static let beret = [
-        "....nn.......",
-        "...nunnnnn...",
-        ".nnvvvvvvunn.",
-        "nviivvvvvvuun",
-        "nvivvvvuuuuun",
-        "nvvuuuuunnnn.",
-        ".nuunnnnnnk..",
-        "..nn........."
-    ]
-    private static let scarf = [
-        ".dddddddddddd.",
-        ".ssffffsssssdd",
-        ".dssssssssssd.",
-        ".dsfdddddddd..",
-        "dsfd..........",
-        "dsd...........",
-        "dd............"
-    ]
-    private static let mailbag = [
-        "...kkkkkkk..",
-        "..kecceecek.",
-        "..keeccceek.",
-        ".kkkkkkkkkk.",
-        "ktttttttttlk",
-        "kltttttttllk",
-        "klllkyyklllk",
-        "ktllkyykltlk",
-        "ktttkkktttlk",
-        "kllllllllllk",
-        ".kkkkkkkkkk."
-    ]
     private static let body = [
         "....koogwww", "...koogwwwc", "..koogwwwww", "..kroogwwww", ".kroogwwwww",
         ".kgogwwwwww", "kroogwwwwwc", "kroogwccccc", ".khhoohhhhh", "..kkkkkkkkk"
@@ -72,11 +36,10 @@ enum Tabby {
     ]
 
     private struct Bitmap {
-        let width, height, topInset: Int
+        let width, height: Int
         var pixels: [UInt32]
 
-        init(_ width: Int, _ height: Int, topInset: Int = 0) {
-            self.topInset = topInset
+        init(_ width: Int, _ height: Int) {
             self.width = width
             self.height = height
             pixels = .init(repeating: 0, count: width * height)
@@ -85,7 +48,7 @@ enum Tabby {
         mutating func draw(_ rows: [String], _ x: Int, _ y: Int) {
             for (j, row) in rows.enumerated() {
                 for (i, key) in row.enumerated() where key != "." {
-                    pixels[(y + j + topInset) * width + x + i] = palette[key]!.bigEndian
+                    pixels[(y + j) * width + x + i] = palette[key]!.bigEndian
                 }
             }
         }
@@ -114,21 +77,9 @@ enum Tabby {
         return rows.map { String($0) }
     }
 
-    // A hand-pixeled Finder glyph keeps both eyes and ears at 16 points.
-    static let smallPortrait: CGImage = {
-        var bitmap = Bitmap(12, 12)
-        bitmap.draw([
-            "....nnn.....", ".k.nvvvun.k.", ".konnnnnnok.", ".kgoororogk.",
-            "kooooooooook", "kroboooobork", "koobowwobook", "krowwwwwwork",
-            ".kowwkkwwok.", "..kwwwwwwk..", "...kssssk...", "....dddd...."
-        ], 0, 0)
-        return bitmap.image()
-    }()
-
     static let portraits = (0...2).map { lid in
-        var bitmap = Bitmap(21, 19)
-        bitmap.draw(face(lid: lid), 0, 4)
-        bitmap.draw(beret, 4, 0)
+        var bitmap = Bitmap(21, 15)
+        bitmap.draw(face(lid: lid), 0, 0)
         return bitmap.image()
     }
 
@@ -136,7 +87,7 @@ enum Tabby {
     static let thinking = (0..<48).map { frame($0, knead: true) }
 
     private static func frame(_ tick: Int, knead: Bool) -> CGImage {
-        var bitmap = Bitmap(33, 30, topInset: 4)
+        var bitmap = Bitmap(33, 26)
         let washing = !knead && (27...51).contains(tick)
         let t = washing ? tick - 27 : tick
         let licking = washing && (4...20).contains(t)
@@ -157,11 +108,8 @@ enum Tabby {
         }
         let x = licking ? 17 : 16
         let y = 1 + nod + dip + (!knead && (52...61).contains(tick) ? 1 : 0)
-        bitmap.draw(scarf, 9, 14)
         bitmap.draw(face(lid: licking ? 2 : blink, ear: ear), x - 10, y)
-        bitmap.draw(beret, x - 6, y - 4)
         bitmap.draw(["kkkk..................kkk", ".........................", ".kkk..................kk."], x - 12, y + 9)
-        bitmap.draw(mailbag, 21, 12)
         if washing {
             let lift = min(4, t, 24 - t)
             if lift == 0 { bitmap.draw(paws[0], 17, 15) }

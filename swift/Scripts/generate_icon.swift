@@ -26,15 +26,7 @@ func drawIcon(_ ctx: CGContext, size: CGFloat) {
     ctx.setStrokeColor(rgb(0x572916, 0.12))
     ctx.strokePath()
     ctx.interpolationQuality = .none
-    // Use a tighter portrait at Finder sizes, where the satchel would be only a few pixels.
-    if size == 16 {
-        ctx.draw(Tabby.smallPortrait, in: CGRect(x: 128, y: 128, width: 768, height: 768))
-        return
-    }
-    let sprite = size <= 64 ? Tabby.portraits[0] : Tabby.idle[0]
-    let pixel: CGFloat = size <= 64 ? 31 : 21
-    let width = CGFloat(sprite.width) * pixel, height = CGFloat(sprite.height) * pixel
-    ctx.draw(sprite, in: CGRect(x: (1024 - width) / 2, y: (1024 - height) / 2, width: width, height: height))
+    ctx.draw(Tabby.portraits[0], in: CGRect(x: 176, y: 272, width: 672, height: 480))
 }
 
 func renderPNG(pixels: Int, to url: URL) throws {

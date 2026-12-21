@@ -31,7 +31,7 @@ struct TabbyView: View {
             let blink = tick % 60 >= 57
             Image(decorative: Tabby.portraits[blink ? 2 : 0], scale: 1)
                 .interpolation(.none).resizable()
-                .frame(width: width, height: width * 19 / 21)
+                .frame(width: width, height: width * 15 / 21)
                 .frame(width: placement == .avatar ? 34 : 28, height: placement == .avatar ? 26 : 21)
         } else {
             let frames = thinking ? Tabby.thinking : Tabby.idle
@@ -39,8 +39,8 @@ struct TabbyView: View {
             let pixel: CGFloat = (model == .nano ? 1.5 : 2) * zoom
             Image(decorative: frames[tick % frames.count], scale: 1)
                 .interpolation(.none).resizable()
-                .frame(width: 33 * pixel, height: 30 * pixel)
-                .offset(y: 18 * zoom - 12 * pixel)
+                .frame(width: 33 * pixel, height: 26 * pixel)
+                .offset(y: 18 * zoom - 10 * pixel)
                 .frame(width: 100 * zoom, height: 56 * zoom)
         }
     }
