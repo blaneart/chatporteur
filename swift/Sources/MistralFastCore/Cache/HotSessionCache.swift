@@ -1,0 +1,203 @@
+import Foundation
+
+/// CPU copy of the engine's complete decoding state after `tokens`: GDP conv + recurrent states, MQA / DSA-indexer
+/// KV rows `[0, tokens.count)`, the MTP layer's KV rows `[0, mtpPosition)`, and the final hidden rows of the tokens
+/// whose MTP feed is still pending (their MTP KV entry needs the *next* token, which only the next prompt knows).
+///
+/// GDP recurrent states cannot be rewound, so a snapshot can only resume a prompt it is an exact strict prefix of.
+public struct SessionSnapshot: Sendable {
+    public enum Kind: String, Sendable { case rewind, session }
+
+    public var kind: Kind
+    public let tokens: [Int]
+    /// MTP KV rows valid for `[0, mtpPosition)`; meaningful only when `mtpAligned`.
+    public let mtpPosition: Int
+    /// True when the MTP KV cache tracks `tokens` (every row `< mtpPosition` fed, the rest pending in `blobs.last`).
+    public let mtpAligned: Bool
+    /// Engine-defined state blobs (layer order; see `MistralEngine.captureSnapshot`).
+    let blobs: [Data]
+    public var lastUsed: UInt64 = 0
+
+    public var byteCount: Int { blobs.reduce(0) { $0 + $1.count } + tokens.count * 8 }
+    public var pendingMTPRows: Int { mtpAligned ? tokens.count - mtpPosition : 0 }
+
+    /// True if this snapshot can seed `prompt` exactly: its tokens are a strict prefix of the prompt.
+    public func canResume(_ prompt: [Int], requireMTP: Bool) -> Bool {
+        tokens.count > 0 && tokens.count < prompt.count && (!requireMTP || mtpAligned) && prompt.starts(with: tokens)
+    }
+}
+
+/// Counters exposed in telemetry / `GET /health`.
+public struct HotSessionStats: Sendable, Equatable {
+    public var sessionSlots = 0
+    public var maxSessionSlots = 0
+    public var hasRewindSlot = false
+    public var bytes = 0
+    /// Tokens currently resident in the engine's live GPU state (0 = invalid / reset).
+    public var liveTokens = 0
+    public var liveHits = 0
+    public var poolHits = 0
+    public var misses = 0
+    /// Prompt tokens served from cache (live + pool) since load.
+    public var cachedTokens = 0
+    public var snapshots = 0
+
+    public var hits: Int { liveHits + poolHits }
+    public var hitRate: Double { hits + misses > 0 ? Double(hits) / Double(hits + misses) : 0 }
+}
+
+/// LRU pool of CPU session snapshots: up to `maxSessionSlots` conversation snapshots (switch between chats with no
+/// re-prefill) plus one *rewind* slot — the state just before the last prefill chunk of the most recent prompt — so
+/// Retry / Stop + resend re-prefill at most one chunk. Thread-safe (stats are read from server threads).
+public final class HotSessionPool: @unchecked Sendable {
+    public let maxSessionSlots: Int
+    private let lock = NSLock()
+    private var sessions: [SessionSnapshot] = []
+    private var rewind: SessionSnapshot?
+    private var clock: UInt64 = 0
+    private var counters = HotSessionStats()
+
+    public init(maxSessionSlots: Int = 3) {
+        self.maxSessionSlots = max(0, maxSessionSlots)
+    }
+
+    /// Insert a snapshot. A new rewind snapshot replaces the old one; a new session snapshot evicts sessions it
+    /// supersedes (same or shorter prefix of the same conversation), then the least recently used beyond capacity.
+    public func insert(_ s: SessionSnapshot) {
+        lock.lock(); defer { lock.unlock() }
+        var s = s
+        clock += 1
+        s.lastUsed = clock
+        counters.snapshots += 1
+        switch s.kind {
+        case .rewind:
+            rewind = s
+        case .session:
+            guard maxSessionSlots > 0 else { return }
+            sessions.removeAll { s.tokens.starts(with: $0.tokens) }
+            sessions.append(s)
+            while sessions.count > maxSessionSlots {
+                let i = sessions.indices.min { sessions[$0].lastUsed < sessions[$1].lastUsed }!
+                sessions.remove(at: i)
+            }
+        }
+    }
+
+    /// The longest snapshot that is an exact strict prefix of `prompt` (ties prefer conversation snapshots). Marks it
+    /// most recently used. Pure token logic: never touches the GPU.
+    public func bestMatch(for prompt: [Int], requireMTP: Bool) -> SessionSnapshot? {
+        lock.lock(); defer { lock.unlock() }
+        var best: SessionSnapshot?
+        for c in sessions + (rewind.map { [$0] } ?? []) where c.canResume(prompt, requireMTP: requireMTP) {
+            if best == nil || c.tokens.count > best!.tokens.count { best = c }
+        }
+        guard let b = best else { return nil }
+        clock += 1
+        if b.kind == .session, let i = sessions.firstIndex(where: { $0.tokens == b.tokens }) { sessions[i].lastUsed = clock }
+        if b.kind == .rewind { rewind?.lastUsed = clock }
+        return b
+    }
+
+    /// Token sequences currently held (MRU first), for diagnostics / tests.
+    public var slotTokens: [[Int]] {
+        lock.lock(); defer { lock.unlock() }
+        return sessions.sorted { $0.lastUsed > $1.lastUsed }.map(\.tokens)
+    }
+
+    public var rewindTokens: [Int]? { lock.lock(); defer { lock.unlock() }; return rewind?.tokens }
+
+    public func removeAll() {
+        lock.lock(); defer { lock.unlock() }
+        sessions.removeAll()
+        rewind = nil
+    }
+
+    public var stats: HotSessionStats {
+        lock.lock(); defer { lock.unlock() }
+        var s = counters
+        s.sessionSlots = sessions.count
+        s.maxSessionSlots = maxSessionSlots
+        s.hasRewindSlot = rewind != nil
+        s.bytes = sessions.reduce(0) { $0 + $1.byteCount } + (rewind?.byteCount ?? 0)
+        return s
+    }
+
+    func record(live: Bool = false, pool: Bool = false, cached: Int) {
+        lock.lock(); defer { lock.unlock() }
+        if live { counters.liveHits += 1 } else if pool { counters.poolHits += 1 } else { counters.misses += 1 }
+        counters.cachedTokens += cached
+    }
+
+    func setLiveTokens(_ n: Int) { lock.lock(); counters.liveTokens = n; lock.unlock() }
+}
+
+// MARK: - `.m5session` files
+
+public enum SessionFileError: Error, CustomStringConvertible {
+    case noLiveSession
+    case badMagic
+    case unsupportedVersion(UInt32)
+    case configMismatch
+    case corrupt(String)
+
+    public var description: String {
+        switch self {
+        case .noLiveSession: return "no live session to save (generate first)"
+        case .badMagic: return "not a .m5session file"
+        case .unsupportedVersion(let v): return "unsupported .m5session version \(v)"
+        case .configMismatch: return ".m5session was written by a different model / engine configuration"
+        case .corrupt(let s): return ".m5session corrupt: \(s)"
+        }
+    }
+}
+
+/// Binary layout (little endian): magic `M5SESSN\0`, u32 version, u64 config checksum, u32 flags (bit 0 = MTP aligned),
+/// u64 token count, u64 MTP position, u64 blob count, u64 blob lengths..., i32 tokens..., blob bytes...
+enum SessionFile {
+    static let magic = Array("M5SESSN\0".utf8)
+    static let version: UInt32 = 1
+
+    static func encode(_ s: SessionSnapshot, checksum: UInt64) -> Data {
+        var d = Data(capacity: 64 + s.byteCount)
+        d.append(contentsOf: magic)
+        func put<T: FixedWidthInteger>(_ v: T) { withUnsafeBytes(of: v.littleEndian) { d.append(contentsOf: $0) } }
+        put(version); put(checksum); put(UInt32(s.mtpAligned ? 1 : 0))
+        put(UInt64(s.tokens.count)); put(UInt64(s.mtpPosition)); put(UInt64(s.blobs.count))
+        for b in s.blobs { put(UInt64(b.count)) }
+        for t in s.tokens { put(Int32(t)) }
+        for b in s.blobs { d.append(b) }
+        return d
+    }
+
+    static func decode(_ d: Data, checksum: UInt64) throws -> SessionSnapshot {
+        var off = 0
+        func take(_ n: Int) throws -> Data {
+            guard n >= 0, off + n <= d.count else { throw SessionFileError.corrupt("truncated at byte \(off)") }
+            defer { off += n }
+            return d.subdata(in: (d.startIndex + off)..<(d.startIndex + off + n))
+        }
+        func get<T: FixedWidthInteger>(_: T.Type) throws -> T {
+            let b = try take(MemoryLayout<T>.size)
+            return T(littleEndian: b.withUnsafeBytes { $0.loadUnaligned(as: T.self) })
+        }
+        guard d.count >= magic.count, Array(try take(magic.count)) == magic else { throw SessionFileError.badMagic }
+        let v = try get(UInt32.self)
+        guard v == version else { throw SessionFileError.unsupportedVersion(v) }
+        guard try get(UInt64.self) == checksum else { throw SessionFileError.configMismatch }
+        let flags = try get(UInt32.self)
+        let nTok = Int(try get(UInt64.self)), mtpPos = Int(try get(UInt64.self)), nBlobs = Int(try get(UInt64.self))
+        guard nTok > 0, nTok < 1 << 28, mtpPos <= nTok, nBlobs < 1 << 16 else { throw SessionFileError.corrupt("header") }
+        let lens = try (0..<nBlobs).map { _ in Int(try get(UInt64.self)) }
+        let tokens = try (0..<nTok).map { _ in Int(try get(Int32.self)) }
+        let blobs = try lens.map { try take($0) }
+        guard off == d.count else { throw SessionFileError.corrupt("\(d.count - off) trailing bytes") }
+        return SessionSnapshot(kind: .session, tokens: tokens, mtpPosition: mtpPos, mtpAligned: flags & 1 != 0, blobs: blobs)
+    }
+
+    /// FNV-1a 64.
+    static func fnv1a(_ bytes: some Sequence<UInt8>, seed: UInt64 = 0xcbf2_9ce4_8422_2325) -> UInt64 {
+        var h = seed
+        for b in bytes { h = (h ^ UInt64(b)) &* 0x100_0000_01b3 }
+        return h
+    }
+}

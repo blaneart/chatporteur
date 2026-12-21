@@ -1,0 +1,25 @@
+.venv/
+.local/
+__pycache__/
+*.pyc
+*.pyo
+*.so
+*.dylib
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+# Checkpoints belong outside the source package
+/models/
+*.safetensors
+*.mfpack
+.env
+.env.*
+.build/
+.swiftpm/
+build/
+dist/
+*.xcuserstate
+xcuserdata/
+# Local manual contains workstation paths and describes an earlier build
+/docs/MistralFast_Manual.pdf
+.DS_Store
