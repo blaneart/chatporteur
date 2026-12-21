@@ -12,17 +12,17 @@ import mlx.nn as nn
 from mlx.utils import tree_flatten
 import pytest
 
-from mistral_fast.cache import PrefixCache
-from mistral_fast.config import ModelConfig, TextConfig, get_preset
-from mistral_fast.models.loader import quantize_model_for_weights, sanitize_weights
-from mistral_fast.models.nemochonk import NemoChonkModel, _re_quantize_linear
-from mistral_fast.models.tokenizer import (
+from chatporteur.cache import PrefixCache
+from chatporteur.config import ModelConfig, TextConfig, get_preset
+from chatporteur.models.loader import quantize_model_for_weights, sanitize_weights
+from chatporteur.models.nemochonk import NemoChonkModel, _re_quantize_linear
+from chatporteur.models.tokenizer import (
     MISTRAL5_CHAT_TEMPLATE,
     Mistral5Tokenizer,
     parse_mistral5_output,
 )
-from mistral_fast.server import MistralServer, ServerConfig
-from mistral_fast.speculative import NativeMTPController, SeamAwareNgramDrafter, generate
+from chatporteur.server import MistralServer, ServerConfig
+from chatporteur.speculative import NativeMTPController, SeamAwareNgramDrafter, generate
 
 
 def _make_mini_nemochonk(*, with_quant: bool = True) -> NemoChonkModel:

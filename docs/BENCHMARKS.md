@@ -27,7 +27,7 @@ Unload any other instance of the model first.
 
 ```bash
 swift build --package-path swift -c release
-swift/.build/release/mistral-fast-swift generate models/nemochonk-nano-oq2e \
+swift/.build/release/chatporteur-swift generate models/nemochonk-nano-oq2e \
   --prompt 'Explain how a mixture of experts model chooses which weights to read for each token.' \
   --effort medium --max-tokens 128 --warmup --modes baseline,opt
 ```
@@ -41,7 +41,7 @@ processes. The CLI's `--repeat` option reports the fastest run.
 ### Test a second turn
 
 ```bash
-swift/.build/release/mistral-fast-swift generate models/nemochonk-nano-oq2e \
+swift/.build/release/chatporteur-swift generate models/nemochonk-nano-oq2e \
   --prompt 'Explain mixture of experts in three sentences.' \
   --turn2 'Which weights does the router select?' --max-tokens 256
 ```
@@ -74,6 +74,6 @@ After [installing the MLX runtime](MLX.md), run a fresh paired comparison.
   --preset exact-fast-draft --offline --pairs 3 --decode-tokens 128
 ```
 
-To share results, [open an issue](https://github.com/blaneart/mistral-fast/issues/new)
+To share results, [open an issue](https://github.com/blaneart/chatporteur/issues/new)
 with your chip, memory, OS, commit, checkpoint revision, command, decode rates and
 parity result. Include the prompt only if it is safe to share.

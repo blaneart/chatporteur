@@ -3,7 +3,7 @@ import time
 
 import pytest
 
-from mistral_fast.server import ensure_port_available
+from chatporteur.server import ensure_port_available
 
 
 def test_ensure_port_available_fails_fast_on_occupied_port():

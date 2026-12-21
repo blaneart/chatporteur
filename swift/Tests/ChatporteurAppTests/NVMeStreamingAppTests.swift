@@ -1,0 +1,198 @@
+import Foundation
+import ChatporteurCore
+import XCTest
+@testable import ChatporteurAppCore
+
+@MainActor
+final class NVMeStreamingAppTests: XCTestCase {
+    var created: [MockBackend] = []
+    var tmp: String = ""
+
+    override func setUp() async throws {
+        tmp = NSTemporaryDirectory() + "mfapp-nvme-\(UUID().uuidString)"
+        try FileManager.default.createDirectory(atPath: tmp, withIntermediateDirectories: true)
+    }
+
+    override func tearDown() async throws { try? FileManager.default.removeItem(atPath: tmp) }
+
+    func makeState() -> AppState {
+        let suite = "NVMeStreamingAppTests.\(UUID().uuidString)"
+        let s = AppState(store: ConversationStore(directory: URL(fileURLWithPath: tmp + "/conv")),
+                         defaults: UserDefaults(suiteName: suite)!, sampleMemory: false) { [unowned self] in
+            let b = MockBackend(); self.created.append(b); return b
+        }
+        s.nativeDemoMode = false
+        s.modelPath = tmp + "/model"
+        s.packedExpertsPath = tmp + "/packed"
+        return s
+    }
+
+    /// Tiny synthetic checkpoint (`model.safetensors` + `config.json`) with 3 MoE layers.
+    func writeModel() throws -> MistralModelConfig {
+        let cfg = MistralModelConfig.synthetic(pattern: "M-M*EME*E", hidden: 256, vocab: 512, experts: 64, topK: 4)
+        let store = try SyntheticCheckpoint.build(config: cfg, context: try MetalContext.shared(), seed: 3)
+        try FileManager.default.createDirectory(atPath: tmp + "/model", withIntermediateDirectories: true)
+        try store.writeSafetensors(path: tmp + "/model/model.safetensors", dataStartModulo: 1)
+        try JSONEncoder().encode(cfg).write(to: URL(fileURLWithPath: tmp + "/model/config.json"))
+        return cfg
+    }
+
+    func loadAndWait(_ s: AppState) async throws {
+        s.load()
+        for _ in 0..<400 where !s.loadState.isReady { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(s.loadState.isReady, "\(s.loadState)")
+    }
+
+    func testToggleStreamingOffloadsActiveModel() async throws {
+        let s = makeState()
+        s.nativeDemoMode = true
+        try await loadAndWait(s)
+        let b = try XCTUnwrap(created.last)
+        s.useNVMeStreaming = true
+        XCTAssertEqual(s.loadState, .idle)
+        XCTAssertNil(s.loadedConfiguration)
+        await s.unload().value
+        XCTAssertEqual(b.unloads, 1)
+        XCTAssertTrue(s.isStreamingActive)
+        s.useNVMeStreaming = false
+        XCTAssertFalse(s.isStreamingActive, "resident mode hides the NVMe HUD tiles")
+    }
+
+    func testBackendConfigurationPassesPackedOnlyWhenStreamingAndPacked() throws {
+        let s = makeState()
+        s.ramBudgetGB = 18
+        XCTAssertNil(s.backendConfiguration.packedExpertsPath)
+        XCTAssertNil(s.backendConfiguration.ramBudgetGB)
+        s.useNVMeStreaming = true
+        XCTAssertNil(s.backendConfiguration.packedExpertsPath, "no manifest yet")
+        XCTAssertNotNil(s.nvmeLoadBlocker)
+        try FileManager.default.createDirectory(atPath: tmp + "/packed", withIntermediateDirectories: true)
+        try PackedManifest(layers: [:]).save(directory: tmp + "/packed")
+        XCTAssertEqual(s.backendConfiguration.packedExpertsPath, tmp + "/packed")
+        XCTAssertEqual(s.backendConfiguration.ramBudgetGB, 18)
+        XCTAssertNil(s.nvmeLoadBlocker)
+        s.useNVMeStreaming = false
+        XCTAssertNil(s.backendConfiguration.packedExpertsPath)
+        XCTAssertNil(s.backendConfiguration.ramBudgetGB)
+    }
+
+    func testLoadWithoutPackedExpertsShowsGuidance() async throws {
+        let s = makeState()
+        s.useNVMeStreaming = true
+        s.load()
+        guard case .failed(let msg) = s.loadState else { return XCTFail("\(s.loadState)") }
+        XCTAssertTrue(msg.contains("Pack Experts"))
+        XCTAssertTrue(created.isEmpty, "no backend is created")
+    }
+
+    func testDefaultPackedDirectoryIsApplicationSupport() {
+        let s = makeState()
+        s.packedExpertsPath = ""
+        XCTAssertEqual(s.resolvedPackedExpertsPath, AppStoragePaths.root.appendingPathComponent("packed/model").path)
+    }
+
+    func testPackStatusProbeAndSafeDelete() async throws {
+        let cfg = try writeModel()
+        let s = makeState()
+        s.useNVMeStreaming = true
+        s.nvmePackScope = .half
+        await s.refreshPackedCacheStatus().value
+        var st = try XCTUnwrap(s.packedCacheStatus)
+        XCTAssertEqual(st.totalMoELayerCount, 3)
+        XCTAssertEqual(st.packedLayerCount, 0)
+        XCTAssertGreaterThan(st.estimatedFullBytes, 0)
+        XCTAssertGreaterThan(st.freeDiskBytes, 0)
+        XCTAssertGreaterThanOrEqual(st.suggestedHotSlots, 16)
+        XCTAssertGreaterThan(st.estimatedFootprintBytes, Int64(PackedExperts.defaultHeadroomBytes))
+
+        let task = try XCTUnwrap(s.startPackingExperts())
+        XCTAssertTrue(s.isPacking)
+        XCTAssertNotNil(s.nvmeLoadBlocker)
+        await task.value
+        XCTAssertEqual(s.packState, .idle)
+        st = try XCTUnwrap(s.packedCacheStatus)
+        XCTAssertEqual(st.packedLayerCount, 2, "half of 3 MoE layers")
+        XCTAssertEqual(st.packedBytes, st.estimatedFullBytes / 3 * 2)
+        XCTAssertEqual(st.directory, tmp + "/packed")
+        XCTAssertLessThanOrEqual(st.suggestedHotSlots, cfg.nRoutedExperts)
+        XCTAssertTrue(s.nvmeStreamingReady)
+        XCTAssertNil(s.nvmeLoadBlocker)
+        try await loadAndWait(s)
+        XCTAssertEqual(s.loadedConfiguration?.packedExpertsPath, tmp + "/packed")
+
+        // a foreign file in the cache folder and the model checkpoint must survive deletion
+        try Data("keep".utf8).write(to: URL(fileURLWithPath: tmp + "/packed/notes.txt"))
+        await s.deletePackedCache().value
+        XCTAssertEqual(s.loadState, .idle, "a model streaming from the deleted cache is unloaded")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: tmp + "/packed"), ["notes.txt"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tmp + "/model/model.safetensors"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tmp + "/model/config.json"))
+        XCTAssertEqual(s.packedCacheStatus?.packedLayerCount, 0)
+        XCTAssertNil(s.backendConfiguration.packedExpertsPath)
+    }
+
+    func testCancelPackingReturnsToIdle() async throws {
+        _ = try writeModel()
+        let s = makeState()
+        s.nvmePackScope = .all
+        let task = try XCTUnwrap(s.startPackingExperts())
+        s.cancelPackingExperts()
+        await task.value
+        XCTAssertEqual(s.packState, .idle)
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: tmp + "/packed")) ?? []
+        XCTAssertFalse(files.contains { $0.hasSuffix(".tmp") })
+    }
+
+    func testPackFailureIsReported() async throws {
+        let s = makeState()   // no checkpoint on disk
+        let task = try XCTUnwrap(s.startPackingExperts())
+        await task.value
+        guard case .failed = s.packState else { return XCTFail("\(s.packState)") }
+    }
+
+    func testPackedCacheFileMatcher() {
+        for n in ["manifest.json", "layer_03.bin", "layer_27.bin", "layer_03.bin.tmp"] {
+            XCTAssertTrue(AppState.isPackedCacheFile(n), n)
+        }
+        for n in ["model.safetensors", "config.json", "layer_.bin", "layer_x.bin", "layer_03.bin.bak", "tokenizer.json"] {
+            XCTAssertFalse(AppState.isPackedCacheFile(n), n)
+        }
+    }
+
+    func testScopeLayers() {
+        let all = Array(0..<28)
+        XCTAssertEqual(NVMePackScope.quick4.layers(from: all).count, 4)
+        XCTAssertEqual(NVMePackScope.half.layers(from: all).count, 14)
+        XCTAssertEqual(NVMePackScope.all.layers(from: all).count, 28)
+        XCTAssertEqual(NVMePackScope.all.label(totalLayers: 28), "All 28")
+        XCTAssertEqual(NVMePackScope.half.label(totalLayers: 28), "14 layers")
+    }
+
+    func testStreamingSettingsPersist() {
+        let suite = "NVMeStreamingAppTests.persist.\(UUID().uuidString)"
+        let d = UserDefaults(suiteName: suite)!
+        let store = ConversationStore(directory: URL(fileURLWithPath: tmp + "/conv"))
+        let a = AppState(store: store, defaults: d, sampleMemory: false)
+        a.useNVMeStreaming = true
+        a.nvmePackScope = .all
+        a.ramBudgetGB = 20
+        let b = AppState(store: store, defaults: d, sampleMemory: false)
+        XCTAssertTrue(b.useNVMeStreaming)
+        XCTAssertEqual(b.nvmePackScope, .all)
+        XCTAssertEqual(b.ramBudgetGB, 20)
+    }
+
+    func testNativeStreamingStatsArePerLayer() {
+        var t = TelemetrySnapshot()
+        var c = CacheMetrics()
+        c.hits = 30; c.misses = 10; c.slots = 4 * 128
+        t.expertCache = c
+        t.streamedBytes = 4_000_000
+        t.streamedGBps = 2
+        let s = NativeMetalInferenceClient.streaming(t, totalExperts: 512, layers: 4, coldSlots: 80)
+        XCTAssertEqual(s?.hotSlots, 128)
+        XCTAssertEqual(s?.layers, 4)
+        XCTAssertEqual(s?.hitRate ?? 0, 0.75, accuracy: 1e-9)
+        XCTAssertEqual(s?.ioMs ?? 0, 2, accuracy: 1e-9)
+    }
+}

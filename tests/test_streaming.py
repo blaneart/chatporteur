@@ -17,9 +17,9 @@ from mlx.utils import tree_flatten
 import numpy as np
 import pytest
 
-from mistral_fast.models import loader as loader_mod
-from mistral_fast.models.moe import MistralLatentMoE, SwitchClampedReLU2MLP
-from mistral_fast.streaming import (
+from chatporteur.models import loader as loader_mod
+from chatporteur.models.moe import MistralLatentMoE, SwitchClampedReLU2MLP
+from chatporteur.streaming import (
     LFRUExpertCache,
     LFRUTracker,
     StreamFile,
@@ -36,7 +36,7 @@ from mistral_fast.streaming import (
     repack_remote_hf_experts,
     stream_native_available,
 )
-from mistral_fast.streaming.packed_experts import RangeClient, read_local_safetensors_header
+from chatporteur.streaming.packed_experts import RangeClient, read_local_safetensors_header
 
 from tests.test_model_and_speculative import _make_mini_nemochonk
 
@@ -542,8 +542,8 @@ def test_range_client_refuses_servers_ignoring_range(tmp_path: Path):
 
 @gpu_only
 def test_server_health_and_sse_expose_streaming_telemetry(tmp_path: Path):
-    from mistral_fast.models.tokenizer import MISTRAL5_CHAT_TEMPLATE, Mistral5Tokenizer
-    from mistral_fast.server import MistralServer, ServerConfig
+    from chatporteur.models.tokenizer import MISTRAL5_CHAT_TEMPLATE, Mistral5Tokenizer
+    from chatporteur.server import MistralServer, ServerConfig
 
     class _Tok:
         bos_token_id = 1

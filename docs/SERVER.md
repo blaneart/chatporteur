@@ -14,7 +14,7 @@ If you want to run without the app, unload the model in the app first.
 From the repository root, run the following after [setup](../README.md#chat-with-nano).
 
 ```bash
-swift/.build/release/mistral-fast-swift serve models/nemochonk-nano-oq2e \
+swift/.build/release/chatporteur-swift serve models/nemochonk-nano-oq2e \
   --host 127.0.0.1 --port 8766
 ```
 
@@ -58,6 +58,6 @@ curl -sS "$base/v1/messages" \
 
 The Swift server also implements `POST /v1/messages/count_tokens`. Both chat
 formats support streaming and tool-call messages. A client decides which tools
-to run and sends back the results. See the [wire formats](../swift/Sources/MistralFastCore/Server/APIProtocol.swift)
-and [request tests](../swift/Tests/MistralFastAppTests/ServerProtocolTests.swift)
+to run and sends back the results. See the [wire formats](../swift/Sources/ChatporteurCore/Server/APIProtocol.swift)
+and [request tests](../swift/Tests/ChatporteurAppTests/ServerProtocolTests.swift)
 for the supported fields.

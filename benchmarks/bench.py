@@ -6,7 +6,7 @@ seam-aware PLD + preset) across alternating pairs:
     (unless --allow-approx is set for lean/turbo presets).
   - Computes yukon.org/mlxfast composite score:
       composite = prefill_gain^0.25 * decode_gain^0.75
-  - Holds ~/.cache/mistral-fast/gpu.lock so no concurrent GPU job skews timings.
+  - Holds ~/.cache/chatporteur/gpu.lock so no concurrent GPU job skews timings.
 """
 
 from __future__ import annotations
@@ -20,10 +20,10 @@ import statistics
 import mlx.core as mx
 import mlx.nn as nn
 
-from mistral_fast.config import PRESETS, TextConfig, get_preset
-from mistral_fast.models.loader import load_model
-from mistral_fast.models.nemochonk import NemoChonkModel
-from mistral_fast.speculative import generate
+from chatporteur.config import PRESETS, TextConfig, get_preset
+from chatporteur.models.loader import load_model
+from chatporteur.models.nemochonk import NemoChonkModel
+from chatporteur.speculative import generate
 
 
 def _build_synthetic_mini_model() -> NemoChonkModel:
@@ -178,7 +178,7 @@ def _run_paired(
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="GPU-locked paired benchmark harness for mistral-fast")
+    ap = argparse.ArgumentParser(description="GPU-locked paired benchmark harness for chatporteur")
     ap.add_argument("--model", default=None, help="Path or HF repo for NemoChonk checkpoint")
     ap.add_argument("--synthetic", action="store_true", help="Run paired harness on a synthetic mini-NemoChonk model")
     ap.add_argument("--preset", choices=tuple(PRESETS), default="exact-fast-draft")
@@ -191,7 +191,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--offline", action="store_true")
     args = ap.parse_args(argv)
 
-    lock_path = Path.home() / ".cache" / "mistral-fast" / "gpu.lock"
+    lock_path = Path.home() / ".cache" / "chatporteur" / "gpu.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("w") as lf:
         fcntl.flock(lf.fileno(), fcntl.LOCK_EX)

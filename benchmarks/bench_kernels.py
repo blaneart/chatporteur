@@ -1,6 +1,6 @@
 """Full NemoChonk-Nano-95B-A7B dimension Metal kernel microbenchmarks on Apple Silicon.
 
-Measures exact wall-clock latency & effective DRAM bandwidth of every mistral-fast
+Measures exact wall-clock latency & effective DRAM bandwidth of every Chatporteur
 custom Metal kernel against stock MLX at exact production shapes:
   - hidden_size = 3072, num_residual_streams = 3
   - GDP: 24 heads, dk=128, dv=64, H=3 Householder steps, conv_dim=16896
@@ -20,7 +20,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx_lm.models.switch_layers import QuantizedSwitchLinear
 
-from mistral_fast.kernels import (
+from chatporteur.kernels import (
     clamped_relu2,
     fused_affine2_relu2_moe,
     fused_affine2_w2_weighted_sum,

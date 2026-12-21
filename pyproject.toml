@@ -3,7 +3,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "mistral-fast"
+name = "chatporteur"
 version = "0.1.0"
 description = "High-speed Apple Silicon MLX + Metal inference engine for Mistral 5 (NemoChonk-Nano-95B-A7B)"
 readme = "README.md"
@@ -23,17 +23,19 @@ dependencies = [
 dev = ["pytest>=8", "ruff>=0.9"]
 
 [project.urls]
-Repository = "https://github.com/blaneart/mistral-fast"
-Issues = "https://github.com/blaneart/mistral-fast/issues"
+Repository = "https://github.com/blaneart/chatporteur"
+Issues = "https://github.com/blaneart/chatporteur/issues"
 
 [project.scripts]
-mistral-fast = "mistral_fast.cli:main"
+chatporteur = "chatporteur.cli:main"
+# Compatibility with v0.1.0 scripts.
+mistral-fast = "chatporteur.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-mistral_fast = ["chat.html", "csrc/*.c"]
+chatporteur = ["chat.html", "csrc/*.c"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

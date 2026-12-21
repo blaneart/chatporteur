@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Chatporteur · Mistral 5 NemoChonk</title>
+<style>
+  :root { --bg:#0d1016; --panel:#161b24; --border:#252d3d; --fg:#e8edf5; --muted:#8c98ad; --accent:#ff7000; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif; display:flex; flex-direction:column; height:100vh; }
+  header { padding:12px 18px; border-bottom:1px solid var(--border); display:flex; align-items:center; justify-content:space-between; background:var(--panel); gap:12px; flex-wrap:wrap; }
+  .brand { font-weight:700; letter-spacing:-0.01em; display:flex; align-items:center; gap:8px; }
+  .dot { width:9px; height:9px; border-radius:50%; background:var(--accent); display:inline-block; }
+  .controls { display:flex; gap:10px; align-items:center; color:var(--muted); font-size:12px; }
+  select, button { background:#1e2533; color:var(--fg); border:1px solid var(--border); border-radius:7px; padding:5px 10px; font-size:12px; cursor:pointer; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#0d1016; font-weight:600; }
+  #log { flex:1; overflow:auto; padding:18px; display:flex; flex-direction:column; gap:14px; max-width:920px; width:100%; margin:0 auto; }
+  .msg { padding:12px 15px; border-radius:10px; border:1px solid var(--border); white-space:pre-wrap; word-break:break-word; }
+  .msg.user { background:#1a2232; align-self:flex-end; max-width:80%; }
+  .msg.assistant { background:var(--panel); align-self:stretch; }
+  .meta { margin-top:8px; font-size:11px; color:var(--muted); font-family:ui-monospace,SFMono-Regular,monospace; }
+  form { padding:12px 18px; border-top:1px solid var(--border); background:var(--panel); display:flex; gap:10px; max-width:920px; width:100%; margin:0 auto; }
+  textarea { flex:1; resize:none; background:#0d1016; color:var(--fg); border:1px solid var(--border); border-radius:8px; padding:10px 12px; font:inherit; min-height:44px; max-height:160px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><span class="dot"></span>Chatporteur · Mistral 5 (NemoChonk-Nano-95B-A7B)</div>
+  <div class="controls">
+    <label>Effort:
+      <select id="effort"><option value="low">low</option><option value="high" selected>high</option><option value="max">max</option></select>
+    </label>
+    <label>Speculative:
+      <select id="spec"><option value="true" selected>MTP + PLD</option><option value="false">Serial</option></select>
+    </label>
+    <button type="button" id="reset">Reset</button>
+  </div>
+</header>
+<main id="log"></main>
+<form id="form">
+  <textarea id="input" placeholder="Ask Mistral 5 NemoChonk..." rows="1"></textarea>
+  <button class="primary" type="submit">Send</button>
+</form>
+<script>
+const log = document.getElementById('log');
+const input = document.getElementById('input');
+const history = [];
+document.getElementById('reset').onclick = () => { history.length = 0; log.innerHTML = ''; };
+document.getElementById('form').onsubmit = async (e) => {
+  e.preventDefault();
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = '';
+  history.push({ role: 'user', content: text });
+  const uEl = document.createElement('div'); uEl.className = 'msg user'; uEl.textContent = text; log.appendChild(uEl);
+  const aEl = document.createElement('div'); aEl.className = 'msg assistant';
+  const body = document.createElement('div');
+  const meta = document.createElement('div'); meta.className = 'meta';
+  aEl.append(body, meta); log.appendChild(aEl); log.scrollTop = log.scrollHeight;
+
+  const res = await fetch('/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      messages: history,
+      stream: true,
+      reasoning_effort: document.getElementById('effort').value,
+      speculative: document.getElementById('spec').value === 'true',
+      max_tokens: 1024,
+    }),
+  });
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = '', full = '';
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    for (const line of buf.split('\n')) {
+      if (!line.startsWith('data: ') || line === 'data: [DONE]') continue;
+      try {
+        const obj = JSON.parse(line.slice(6));
+        const d = obj.choices?.[0]?.delta?.content;
+        if (d) { full += d; body.textContent = full; log.scrollTop = log.scrollHeight; }
+        if (obj.timings) {
+          const t = obj.timings;
+          meta.textContent = `${t.decode_tps} tok/s · TTFT ${t.ttft_ms} ms · ${t.tokens_per_round} tok/rd · cached ${t.cached_prefix_tokens}/${t.prompt_tokens} tok`;
+        }
+      } catch {}
+    }
+    buf = buf.slice(buf.lastIndexOf('\n') + 1);
+  }
+  history.push({ role: 'assistant', content: full });
+};
+</script>
+</body>
+</html>

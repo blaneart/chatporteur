@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Build, package and ad-hoc sign dist/MistralFast.app.
+# Build, package and ad-hoc sign dist/Chatporteur.app.
 #
-#   swift/Scripts/build_app.sh            # → <repo>/dist/MistralFast.app
+#   swift/Scripts/build_app.sh            # → <repo>/dist/Chatporteur.app
 #   DIST_DIR=/tmp/out swift/Scripts/build_app.sh
 set -euo pipefail
 
@@ -9,30 +9,31 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SWIFT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_DIR="$(cd "$SWIFT_DIR/.." && pwd)"
 DIST_DIR="${DIST_DIR:-$REPO_DIR/dist}"
-APP="$DIST_DIR/MistralFast.app"
+APP="$DIST_DIR/Chatporteur.app"
+# Keep the original preferences domain for existing installs.
 BUNDLE_ID="com.mistralfast.mac"
 VERSION="${VERSION:-0.1.0}"
 BUILD_NUMBER="${BUILD_NUMBER:-$(date +%Y%m%d%H%M)}"
 MIN_MACOS="15.0"
 
-echo "==> [1/4] swift build -c release --product MistralFastMac"
+echo "==> [1/4] swift build -c release --product Chatporteur"
 cd "$SWIFT_DIR"
-swift build -c release --product MistralFastMac
+swift build -c release --product Chatporteur
 BIN_DIR="$(swift build -c release --show-bin-path)"
-BIN="$BIN_DIR/MistralFastMac"
+BIN="$BIN_DIR/Chatporteur"
 [[ -x "$BIN" ]] || { echo "error: missing $BIN" >&2; exit 1; }
 
 echo "==> [2/4] Generating AppIcon.icns"
 ICON_WORK="$(mktemp -d)"
 trap 'rm -rf "$ICON_WORK"' EXIT
 cp "$SCRIPT_DIR/generate_icon.swift" "$ICON_WORK/main.swift"
-swiftc "$SWIFT_DIR/Sources/MistralFastMac/Tabby.swift" "$ICON_WORK/main.swift" -o "$ICON_WORK/generate_icon"
+swiftc "$SWIFT_DIR/Sources/Chatporteur/Tabby.swift" "$ICON_WORK/main.swift" -o "$ICON_WORK/generate_icon"
 "$ICON_WORK/generate_icon" "$ICON_WORK"
 
 echo "==> [3/4] Assembling $APP"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$BIN" "$APP/Contents/MacOS/MistralFastMac"
+cp "$BIN" "$APP/Contents/MacOS/Chatporteur"
 cp "$ICON_WORK/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 # SwiftPM resource bundles (none today, but keep packaging future-proof)
 for b in "$BIN_DIR"/*.bundle; do [[ -e "$b" ]] && cp -R "$b" "$APP/Contents/Resources/"; done
@@ -44,11 +45,11 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <plist version="1.0">
 <dict>
     <key>CFBundleDevelopmentRegion</key><string>en</string>
-    <key>CFBundleExecutable</key><string>MistralFastMac</string>
+    <key>CFBundleExecutable</key><string>Chatporteur</string>
     <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-    <key>CFBundleName</key><string>MistralFast</string>
-    <key>CFBundleDisplayName</key><string>Mistral Fast</string>
+    <key>CFBundleName</key><string>Chatporteur</string>
+    <key>CFBundleDisplayName</key><string>Chatporteur</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$VERSION</string>
     <key>CFBundleVersion</key><string>$BUILD_NUMBER</string>

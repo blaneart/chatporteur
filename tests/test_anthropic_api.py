@@ -12,7 +12,7 @@ import urllib.request
 import mlx.core as mx
 import pytest
 
-from mistral_fast.anthropic_api import (
+from chatporteur.anthropic_api import (
     AnthropicRequestError,
     StopSequenceFilter,
     ThinkSplitter,
@@ -23,7 +23,7 @@ from mistral_fast.anthropic_api import (
     translate_messages,
     translate_tools,
 )
-from mistral_fast.speculative import SpeculativeStats
+from chatporteur.speculative import SpeculativeStats
 
 gpu_only = pytest.mark.skipif(mx.default_device() != mx.gpu, reason="Metal GPU required")
 
@@ -98,7 +98,7 @@ def test_messages_tool_use_and_tool_result_roundtrip():
 
 
 def test_translated_history_renders_through_mistral_template():
-    from mistral_fast.models.tokenizer import Mistral5Tokenizer
+    from chatporteur.models.tokenizer import Mistral5Tokenizer
 
     tok = Mistral5Tokenizer(_ScriptTok())
     chat = anthropic_to_chat_payload(
@@ -337,7 +337,7 @@ class _ScriptTok:
     script = ""
 
     def __init__(self) -> None:
-        from mistral_fast.models.tokenizer import MISTRAL5_CHAT_TEMPLATE
+        from chatporteur.models.tokenizer import MISTRAL5_CHAT_TEMPLATE
 
         self.chat_template = MISTRAL5_CHAT_TEMPLATE
 
@@ -350,8 +350,8 @@ class _ScriptTok:
 
 @pytest.fixture(scope="module")
 def live():
-    from mistral_fast.models.tokenizer import Mistral5Tokenizer
-    from mistral_fast.server import MistralServer, ServerConfig
+    from chatporteur.models.tokenizer import Mistral5Tokenizer
+    from chatporteur.server import MistralServer, ServerConfig
     from tests.test_model_and_speculative import _make_mini_nemochonk
 
     inner = _ScriptTok()

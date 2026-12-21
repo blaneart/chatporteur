@@ -1,0 +1,341 @@
+import Darwin
+import Foundation
+import ChatporteurCore
+import XCTest
+@testable import ChatporteurAppCore
+
+/// Builds a tiny valid byte-level BPE `tokenizer.json` (vocab <= 512) so `LocalHTTPServer` + `AppState`
+/// end-to-end HTTP tests run standalone without requiring the 35 GB checkpoint on disk.
+private func makeSyntheticTokenizer(in dir: String) throws -> TekkenTokenizer {
+    try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    // GPT-2 byte-to-unicode mapping (matches TekkenTokenizer.byteEncoder).
+    var bs: [Int] = Array(33...126) + Array(161...172) + Array(174...255)
+    var cs = bs
+    var n = 0
+    for b in 0..<256 where !bs.contains(b) {
+        bs.append(b)
+        cs.append(256 + n)
+        n += 1
+    }
+    var vocab: [String: Int] = [:]
+    for (i, cp) in cs.enumerated() {
+        let s = String(UnicodeScalar(cp)!)
+        vocab[s] = 64 + i
+    }
+    let added: [[String: Any]] = [
+        ["id": 0, "content": "<unk>", "special": true],
+        ["id": 1, "content": "<s>", "special": true],
+        ["id": 2, "content": "</s>", "special": true],
+        ["id": 3, "content": "[INST]", "special": true],
+        ["id": 4, "content": "[/INST]", "special": true],
+        ["id": 5, "content": "[AVAILABLE_TOOLS]", "special": true],
+        ["id": 6, "content": "[/AVAILABLE_TOOLS]", "special": true],
+        ["id": 7, "content": "[TOOL_RESULTS]", "special": true],
+        ["id": 8, "content": "[/TOOL_RESULTS]", "special": true],
+        ["id": 9, "content": "[TOOL_CALLS]", "special": true],
+        ["id": 17, "content": "[SYSTEM_PROMPT]", "special": true],
+        ["id": 18, "content": "[/SYSTEM_PROMPT]", "special": true],
+        ["id": 32, "content": "[ARGS]", "special": true],
+        ["id": 33, "content": "[CALL_ID]", "special": true],
+        ["id": 34, "content": "[THINK]", "special": false],
+        ["id": 35, "content": "[/THINK]", "special": false],
+        ["id": 36, "content": "[MODEL_SETTINGS]", "special": true],
+        ["id": 37, "content": "[/MODEL_SETTINGS]", "special": true],
+    ]
+    for a in added {
+        if let key = a["content"] as? String, let id = a["id"] as? Int {
+            vocab[key] = id
+        }
+    }
+    let root: [String: Any] = [
+        "added_tokens": added,
+        "model": ["type": "BPE", "vocab": vocab, "merges": [String]()],
+    ]
+    let path = (dir as NSString).appendingPathComponent("tokenizer.json")
+    try JSONSerialization.data(withJSONObject: root).write(to: URL(fileURLWithPath: path))
+    return try TekkenTokenizer(tokenizerJSON: path)
+}
+
+private func makeTinyEngine(tokenizer: TekkenTokenizer? = nil) throws -> MistralEngine {
+    let ctx = try MetalContext.shared()
+    let cfg = MistralModelConfig.synthetic(pattern: "M-M*E", hidden: 256, vocab: 512, experts: 64, topK: 4)
+    let store = try SyntheticCheckpoint.build(config: cfg, context: ctx, seed: 7)
+    var opts = EngineOptions()
+    opts.maxContext = 256
+    return try MistralEngine(config: cfg, weights: store, tokenizer: tokenizer, options: opts, context: ctx)
+}
+
+/// Test backend that exposes a real tiny `MistralEngine` + `TekkenTokenizer` so `AppState` starts the real
+/// embedded `LocalHTTPServer` on an ephemeral port and serves live HTTP requests.
+private final class SyntheticEngineBackend: InferenceBackend, @unchecked Sendable {
+    private let lock = NSLock()
+    private let tokenizer: TekkenTokenizer
+    private var engine: MistralEngine?
+    private var _loads = 0, _unloads = 0
+    var loads: Int { lock.withLock { _loads } }
+    var unloads: Int { lock.withLock { _unloads } }
+
+    init(tokenizer: TekkenTokenizer) { self.tokenizer = tokenizer }
+
+    func loadedEngine() async -> (engine: MistralEngine, modelName: String)? {
+        lock.withLock { engine.map { ($0, "tiny-local-model") } }
+    }
+
+    func load(_ config: BackendConfiguration) async throws -> BackendInfo {
+        let e = try makeTinyEngine(tokenizer: tokenizer)
+        lock.withLock { engine = e; _loads += 1 }
+        return BackendInfo(modelName: "tiny-local-model", hasMTP: e.hasMTP, detail: "tiny synthetic", isDemo: false)
+    }
+
+    func unload() async {
+        let e: MistralEngine? = lock.withLock {
+            _unloads += 1
+            let old = engine
+            engine = nil
+            return old
+        }
+        e?.releaseResources()
+    }
+
+    func stream(_ request: InferenceRequest) async -> AsyncThrowingStream<InferenceEvent, Error> {
+        AsyncThrowingStream { $0.finish() }
+    }
+}
+
+final class LocalHTTPServerTests: XCTestCase {
+    var tmp = ""
+
+    override func setUp() async throws {
+        tmp = NSTemporaryDirectory() + "mf-local-http-\(UUID().uuidString)"
+        try FileManager.default.createDirectory(atPath: tmp, withIntermediateDirectories: true)
+    }
+
+    override func tearDown() async throws {
+        try? FileManager.default.removeItem(atPath: tmp)
+    }
+
+    private static func get(_ url: String) async throws -> (Int, Data) {
+        let (data, resp) = try await URLSession.shared.data(from: URL(string: url)!)
+        return ((resp as? HTTPURLResponse)?.statusCode ?? 0, data)
+    }
+
+    private static func post(_ url: String, body: Data) async throws -> (Int, Data) {
+        var req = URLRequest(url: URL(string: url)!)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = body
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        return ((resp as? HTTPURLResponse)?.statusCode ?? 0, data)
+    }
+
+    private static func jsonObject(_ data: Data) -> [String: Any] {
+        (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+    }
+
+    private static func jsonData(_ obj: [String: Any]) throws -> Data {
+        try JSONSerialization.data(withJSONObject: obj)
+    }
+
+    func testEphemeralStartEndpointsAndCleanStop() async throws {
+        let tok = try makeSyntheticTokenizer(in: tmp)
+        let engine = try makeTinyEngine(tokenizer: tok)
+        defer { engine.releaseResources() }
+
+        let server = try LocalHTTPServer(config: LocalServerConfig(port: 0, autoPickPort: false))
+        server.start()
+        defer { server.stop() }
+        let port = server.boundPort
+        XCTAssertGreaterThan(port, 0)
+        let base = "http://127.0.0.1:\(port)"
+
+        // Before attach: /health reports loading, /v1/messages returns 503.
+        let (c0, d0) = try await Self.get("\(base)/health")
+        let h0 = Self.jsonObject(d0)
+        XCTAssertEqual(c0, 200)
+        XCTAssertEqual(h0["status"] as? String, "loading")
+        XCTAssertEqual(h0["port"] as? Int, port)
+
+        server.attach(engine, name: "tiny-test")
+
+        let (c1, d1) = try await Self.get("\(base)/health")
+        let h1 = Self.jsonObject(d1)
+        XCTAssertEqual(c1, 200)
+        XCTAssertEqual(h1["status"] as? String, "ok")
+        XCTAssertEqual(h1["model"] as? String, "tiny-test")
+        XCTAssertEqual(h1["backend"] as? String, "swift-metal")
+
+        let (cm, dm) = try await Self.get("\(base)/v1/models")
+        let models = Self.jsonObject(dm)
+        XCTAssertEqual(cm, 200)
+        let list = try XCTUnwrap(models["data"] as? [[String: Any]])
+        XCTAssertEqual(list.first?["id"] as? String, "tiny-test")
+
+        let (ct, dt) = try await Self.post("\(base)/v1/messages/count_tokens",
+                                           body: try Self.jsonData(["model": "tiny-test", "messages": [["role": "user", "content": "hi"]]]))
+        let countResp = Self.jsonObject(dt)
+        XCTAssertEqual(ct, 200)
+        XCTAssertGreaterThan(countResp["input_tokens"] as? Int ?? 0, 0)
+
+        let (ca, da) = try await Self.post("\(base)/v1/messages?beta=true", body: try Self.jsonData([
+            "model": "tiny-test", "max_tokens": 3, "temperature": 0,
+            "messages": [["role": "user", "content": "hi"]],
+        ]))
+        let msgResp = Self.jsonObject(da)
+        XCTAssertEqual(ca, 200)
+        XCTAssertEqual(msgResp["type"] as? String, "message")
+        XCTAssertEqual(server.requestCount, 1)
+
+        let (co, doai) = try await Self.post("\(base)/v1/chat/completions", body: try Self.jsonData([
+            "model": "tiny-test", "max_tokens": 3, "temperature": 0,
+            "messages": [["role": "user", "content": "hi"]],
+        ]))
+        let oaiResp = Self.jsonObject(doai)
+        XCTAssertEqual(co, 200)
+        XCTAssertEqual(oaiResp["object"] as? String, "chat.completion")
+        XCTAssertEqual(server.requestCount, 2)
+
+        // Stop releases the listening socket cleanly.
+        server.stop()
+        var freed = false
+        for _ in 0..<100 {
+            if LocalHTTPServer.isPortFree(port: port) { freed = true; break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(freed, "listening port \(port) should be free after stop()")
+    }
+
+    func testAutoPickPortSkipsOccupiedAndFailFastRejectsOccupied() throws {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        defer { Darwin.close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let bound = withUnsafeMutablePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { p -> Bool in
+                Darwin.bind(fd, p, len) == 0 && Darwin.listen(fd, 1) == 0 && Darwin.getsockname(fd, p, &len) == 0
+            }
+        }
+        XCTAssertTrue(bound)
+        let busy = Int(UInt16(bigEndian: addr.sin_port))
+        XCTAssertFalse(LocalHTTPServer.isPortFree(port: busy))
+
+        XCTAssertThrowsError(try LocalHTTPServer(config: LocalServerConfig(port: busy, autoPickPort: false))) { err in
+            guard case LocalServerError.bindFailed(_, let p, _) = err else { return XCTFail("unexpected \(err)") }
+            XCTAssertEqual(p, busy)
+        }
+
+        let auto = try LocalHTTPServer(config: LocalServerConfig(port: busy, autoPickPort: true))
+        defer { auto.stop() }
+        XCTAssertNotEqual(auto.boundPort, busy)
+        XCTAssertTrue((busy + 1 ..< busy + 32).contains(auto.boundPort))
+    }
+
+    func testConcurrentEngineGenerationsSerializeSafely() throws {
+        let engine = try makeTinyEngine()
+        defer { engine.releaseResources() }
+        let prompt = [1, 10, 20, 30]
+        var o = GenerationOptions(maxTokens: 6, temperature: 0, useMTP: false)
+        o.stopOnEOS = false
+        let opts = o
+
+        final class Collector: @unchecked Sendable {
+            private let lock = NSLock()
+            var results: [[Int]] = []
+            var errors: [Error] = []
+            func addResult(_ r: [Int]) { lock.withLock { results.append(r) } }
+            func addError(_ e: Error) { lock.withLock { errors.append(e) } }
+        }
+        let collector = Collector()
+        let group = DispatchGroup()
+
+        for _ in 0..<2 {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { group.leave() }
+                do {
+                    let (toks, _) = try engine.generateTokens(prompt: prompt, options: opts)
+                    collector.addResult(toks)
+                } catch {
+                    collector.addError(error)
+                }
+            }
+        }
+        group.wait()
+        XCTAssertTrue(collector.errors.isEmpty, "concurrent errors: \(collector.errors)")
+        XCTAssertEqual(collector.results.count, 2)
+        XCTAssertEqual(collector.results[0], collector.results[1])
+        XCTAssertEqual(collector.results[0].count, 6)
+    }
+
+    func testEngineRejectsGenerationAfterReleaseResources() throws {
+        let engine = try makeTinyEngine()
+        engine.releaseResources()
+        XCTAssertThrowsError(try engine.generateTokens(prompt: [1, 2, 3], options: GenerationOptions(maxTokens: 2)))
+    }
+
+    @MainActor
+    func testAppStateEmbeddedServerLifecycleNeverUnloadsModelOnToggle() async throws {
+        let tok = try makeSyntheticTokenizer(in: tmp)
+        let suite = "LocalHTTPServerTests.\(UUID().uuidString)"
+        var created: [SyntheticEngineBackend] = []
+        let s = AppState(store: ConversationStore(directory: URL(fileURLWithPath: tmp + "/conv")),
+                         defaults: UserDefaults(suiteName: suite)!, sampleMemory: false) {
+            let b = SyntheticEngineBackend(tokenizer: tok)
+            created.append(b)
+            return b
+        }
+        s.nativeDemoMode = false
+        s.modelPath = tmp
+        s.apiServerEnabled = true
+        s.apiServerPort = 0 // ephemeral port for deterministic CI-safe test
+
+        s.load()
+        for _ in 0..<200 where !s.loadState.isReady { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(s.loadState.isReady)
+        let backend = try XCTUnwrap(created.last)
+
+        guard case .running(let port1, let reqs0) = s.apiServerStatus else {
+            return XCTFail("expected embedded API server to auto-start, got \(s.apiServerStatus)")
+        }
+        XCTAssertGreaterThan(port1, 0)
+        XCTAssertEqual(reqs0, 0)
+        XCTAssertEqual(s.apiBaseURL, "http://127.0.0.1:\(port1)")
+        XCTAssertEqual(s.claudeCodeCommand, "ANTHROPIC_BASE_URL=http://127.0.0.1:\(port1) ANTHROPIC_API_KEY=local claude")
+
+        // Hit live /health + /v1/messages on the app's embedded server.
+        let (ch, dh) = try await Self.get("http://127.0.0.1:\(port1)/health")
+        let health = Self.jsonObject(dh)
+        XCTAssertEqual(ch, 200)
+        XCTAssertEqual(health["model"] as? String, "tiny-local-model")
+        let body = try Self.jsonData([
+            "model": "tiny-local-model", "max_tokens": 2, "temperature": 0,
+            "messages": [["role": "user", "content": "hello"]],
+        ])
+        let (cm, _) = try await Self.post("http://127.0.0.1:\(port1)/v1/messages", body: body)
+        XCTAssertEqual(cm, 200)
+        for _ in 0..<100 where s.apiServerStatus.requests < 1 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(s.apiServerStatus.requests, 1)
+
+        // Toggling API server OFF stops the listener WITHOUT unloading the model.
+        s.apiServerEnabled = false
+        XCTAssertEqual(s.apiServerStatus, .stopped)
+        XCTAssertNil(s.apiBaseURL)
+        XCTAssertTrue(s.loadState.isReady)
+        XCTAssertEqual(backend.unloads, 0)
+
+        // Toggling back ON restarts the server WITHOUT reloading the model.
+        s.apiServerEnabled = true
+        XCTAssertTrue(s.apiServerStatus.isRunning)
+        XCTAssertEqual(backend.loads, 1)
+        XCTAssertEqual(backend.unloads, 0)
+
+        // Unloading the model cleanly stops the embedded API server.
+        await s.unload().value
+        XCTAssertEqual(s.apiServerStatus, .stopped)
+        XCTAssertEqual(backend.unloads, 1)
+    }
+}

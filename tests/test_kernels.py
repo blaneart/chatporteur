@@ -1,4 +1,4 @@
-"""Exhaustive numerical parity tests for all mistral-fast Metal kernels and NEON helpers."""
+"""Exhaustive numerical parity tests for all Chatporteur Metal kernels and NEON helpers."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import mlx.nn as nn
 import numpy as np
 import pytest
 
-from mistral_fast.kernels import (
+from chatporteur.kernels import (
     clamped_relu2,
     dequantize_kv,
     fused_affine2_relu2_moe,
@@ -29,8 +29,8 @@ from mistral_fast.kernels import (
     wide_read_rms_norm,
     wide_write,
 )
-import mistral_fast.native as native_mod
-from mistral_fast.native import fast_argmax_f32, native_available
+import chatporteur.native as native_mod
+from chatporteur.native import fast_argmax_f32, native_available
 
 
 def test_wide_residual_read_and_write_parity():

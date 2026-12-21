@@ -5,18 +5,20 @@
 import PackageDescription
 
 let package = Package(
-    name: "MistralFast",
+    name: "Chatporteur",
     platforms: [.macOS(.v15)],
     products: [
-        .library(name: "MistralFastCore", targets: ["MistralFastCore"]),
-        .executable(name: "mistral-fast-swift", targets: ["MistralFastCLI"]),
-        .library(name: "MistralFastAppCore", targets: ["MistralFastAppCore"]),
-        .executable(name: "MistralFastMac", targets: ["MistralFastMac"]),
+        .library(name: "ChatporteurCore", targets: ["ChatporteurCore"]),
+        .executable(name: "chatporteur-swift", targets: ["ChatporteurCLI"]),
+        // Keep the original CLI command available to existing scripts.
+        .executable(name: "mistral-fast-swift", targets: ["ChatporteurCLI"]),
+        .library(name: "ChatporteurAppCore", targets: ["ChatporteurAppCore"]),
+        .executable(name: "Chatporteur", targets: ["Chatporteur"]),
     ],
     targets: [
         // Tiny host tool that embeds `MistralShaders.metal` as a Swift string literal at build time,
         // so the runtime never depends on resource-bundle lookup (works from `swift test`, the CLI,
-        // copied binaries, and the future SwiftUI app alike).
+        // copied binaries, and the SwiftUI app alike).
         .executableTarget(
             name: "ShaderEmbedder",
             path: "Sources/ShaderEmbedder"
@@ -27,7 +29,7 @@ let package = Package(
             dependencies: ["ShaderEmbedder"]
         ),
         .target(
-            name: "MistralFastCore",
+            name: "ChatporteurCore",
             exclude: ["Metal/MistralShaders.metal"],
             linkerSettings: [
                 .linkedFramework("Metal"),
@@ -36,27 +38,27 @@ let package = Package(
             plugins: ["EmbedShadersPlugin"]
         ),
         .executableTarget(
-            name: "MistralFastCLI",
-            dependencies: ["MistralFastCore"]
+            name: "ChatporteurCLI",
+            dependencies: ["ChatporteurCore"]
         ),
         .testTarget(
-            name: "MistralFastCoreTests",
-            dependencies: ["MistralFastCore"]
+            name: "ChatporteurCoreTests",
+            dependencies: ["ChatporteurCore"]
         ),
         // Testable, UI-free app logic: persistence, markdown, telemetry, inference backends, root state.
         .target(
-            name: "MistralFastAppCore",
-            dependencies: ["MistralFastCore"]
+            name: "ChatporteurAppCore",
+            dependencies: ["ChatporteurCore"]
         ),
-        // Native macOS SwiftUI chat app (packaged into dist/MistralFast.app by Scripts/build_app.sh).
+        // Native macOS SwiftUI chat app (packaged into dist/Chatporteur.app by Scripts/build_app.sh).
         .executableTarget(
-            name: "MistralFastMac",
-            dependencies: ["MistralFastAppCore"],
+            name: "Chatporteur",
+            dependencies: ["ChatporteurAppCore"],
             linkerSettings: [.linkedFramework("AppKit"), .linkedFramework("SwiftUI")]
         ),
         .testTarget(
-            name: "MistralFastAppTests",
-            dependencies: ["MistralFastAppCore", "MistralFastCore"]
+            name: "ChatporteurAppTests",
+            dependencies: ["ChatporteurAppCore", "ChatporteurCore"]
         ),
     ]
 )

@@ -12,7 +12,7 @@
 
 Run under the GPU lock::
 
-    lockf -k ~/.cache/mistral-fast/gpu.lock .venv/bin/python benchmarks/bench_streaming.py
+    lockf -k ~/.cache/chatporteur/gpu.lock .venv/bin/python benchmarks/bench_streaming.py
 """
 
 from __future__ import annotations
@@ -30,12 +30,12 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from mistral_fast.config import ModelConfig
-from mistral_fast.models.loader import _strip_lang_prefix, quantize_model_for_weights
-from mistral_fast.models.moe import MistralLatentMoE
-from mistral_fast.models.nemochonk import NemoChonkModel
-from mistral_fast.models.tokenizer import load_tokenizer
-from mistral_fast.streaming import StreamFile, StreamingSwitchClampedReLU2MLP, pack_model_experts
+from chatporteur.config import ModelConfig
+from chatporteur.models.loader import _strip_lang_prefix, quantize_model_for_weights
+from chatporteur.models.moe import MistralLatentMoE
+from chatporteur.models.nemochonk import NemoChonkModel
+from chatporteur.models.tokenizer import load_tokenizer
+from chatporteur.streaming import StreamFile, StreamingSwitchClampedReLU2MLP, pack_model_experts
 
 TEXT_A = (
     "The history of computing spans centuries, from mechanical calculators built by Pascal and "

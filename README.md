@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="docs/assets/tabby.png" alt="Mistral Fast’s orange tabby" width="160">
+  <img src="docs/assets/chatporteur.png" alt="Chatporteur, an orange tabby with a blue beret and mailbag" width="160">
 </p>
 
-<h1 align="center">Mistral Fast</h1>
+<h1 align="center">Chatporteur</h1>
 
 <p align="center">
   <strong>Run Mistral 5 Nano locally on a 48 GB Mac.</strong><br>
@@ -21,10 +21,11 @@
   <a href="docs/SERVER.md">Local API</a> ·
   <a href="docs/BENCHMARKS.md">Benchmarks</a> ·
   <a href="docs/DESIGN.md">How it works</a> ·
-  <a href="docs/MLX.md">Python and MLX</a>
+  <a href="docs/MLX.md">Python and MLX</a> ·
+  <a href="#acknowledgements">Acknowledgements</a>
 </p>
 
-![Mistral Fast on macOS with Nano selected, an empty chat, and the live telemetry inspector](docs/assets/app.png)
+![Chatporteur on macOS with Nano selected, an empty chat, and the live telemetry inspector](docs/assets/app.png)
 
 [NemoChonk Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
 has 95 billion parameters, but only about 6.7 billion are active for each token.
@@ -32,7 +33,7 @@ The surprise is where the memory bandwidth goes. In the 2-bit expert checkpoint,
 the routed experts account for just **11%** of the estimated weight reads per token.
 Most of the work is reading the same dense weights and output head again and again.
 
-Mistral Fast uses the model’s own prediction head to draft several tokens, then
+Chatporteur uses the model’s own prediction head to draft several tokens, then
 checks them together in one pass. On a **48 GB M4 Pro**, the Swift runtime went
 from **37.3 to 47.2 tokens/s** on [one 128-token run](docs/BENCHMARKS.md).
 All 128 token IDs matched the serial run.
@@ -43,10 +44,10 @@ You need an Apple Silicon Mac, macOS 15 or newer, and a Swift 6.1+ toolchain.
 The Swift build has no external package dependencies.
 
 ```bash
-git clone https://github.com/blaneart/mistral-fast.git
-cd mistral-fast
+git clone https://github.com/blaneart/chatporteur.git
+cd chatporteur
 swift build --package-path swift -c release
-swift/.build/release/mistral-fast-swift synthetic-generate 16
+swift/.build/release/chatporteur-swift synthetic-generate 16
 ```
 
 This runs Metal kernels with small synthetic weights. Look for two lines with
@@ -65,7 +66,7 @@ uvx --from huggingface-hub hf download dsif2012/NemoChonk-Nano-95B-A7B-Preview-o
   --local-dir models/nemochonk-nano-oq2e
 
 swift/Scripts/build_app.sh
-open dist/MistralFast.app
+open dist/Chatporteur.app
 ```
 
 Select **Nano**. In **Inspector → Runtime & model**, use **Browse** if needed
@@ -81,7 +82,7 @@ share one copy of the weights.
 Unload the model in the app first. Each standalone process loads its own copy.
 
 ```bash
-swift/.build/release/mistral-fast-swift generate models/nemochonk-nano-oq2e \
+swift/.build/release/chatporteur-swift generate models/nemochonk-nano-oq2e \
   --prompt 'What is 37 * 43 + 19?' --modes opt --max-tokens 256
 ```
 
@@ -99,4 +100,24 @@ on an M4 Pro. The Flash 422B loader and NVMe expert streaming are experimental.
 The Nano measurements do not apply to Flash or to smaller-memory Macs.
 
 Weights are downloaded separately. See the [checkpoint license](https://huggingface.co/dsif2012/NemoChonk-Nano-95B-A7B-Preview-oQ2e-mtp/blob/main/LICENSE.md)
-and [implementation credits](docs/DESIGN.md#credits).
+for the terms that apply to the model.
+
+## Acknowledgements
+
+Special thanks to [drumih](https://github.com/drumih) for
+[TurboFieldfare](https://github.com/drumih/turbo-fieldfare). Its approach to
+reading experts directly from SSD, its live performance inspector, and the way
+it presents the project all helped shape Chatporteur.
+
+- [Mistral AI](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
+  released Nano. [dsif2012](https://huggingface.co/dsif2012/NemoChonk-Nano-95B-A7B-Preview-oQ2e-mtp)
+  published the quantized weights used in the benchmarks.
+- [Colibrì](https://github.com/JustVugg/colibri) informed how Chatporteur keeps
+  frequently used experts in memory. [oMLX](https://github.com/jundot/omlx)
+  informed the Metal kernels and how the runtime allocates that memory across layers.
+- The Python runtime uses [MLX](https://github.com/ml-explore/mlx) and
+  [MLX LM](https://github.com/ml-explore/mlx-lm). It adapts routing and cache
+  techniques from `loop-engine` and draws on [Yukon’s MLX.fast](https://yukon.org/mlxfast)
+  for speculative decoding and benchmarking.
+
+See the [implementation credits](docs/DESIGN.md#credits) for more detail.
