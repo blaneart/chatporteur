@@ -106,6 +106,17 @@ These apply to the local API server.
   to `high`. `reasoning_effort` accepts those names. `medium` becomes `high`,
   `xhigh` becomes `max`, and `none` or `minimal` become `low`. An Anthropic
   thinking budget below 4,096 tokens selects `low`, a larger one `high`.
+  Anthropic's `output_config.effort` takes the same names. It wins over a
+  thinking budget, but not over disabled thinking or `reasoning_effort`.
+- **Token limit.** OpenAI requests with a limit below 1, such as the -1 some
+  clients send for "no limit", get the server's default of 4,096 tokens or the
+  one you set. In Anthropic requests such a `max_tokens` returns HTTP 400.
+- **System messages.** An Anthropic message with the role `system` joins the user
+  turn it follows, ahead of the user's own text and in `<system-reminder>` tags.
+  Before the first turn, it joins the system prompt.
+- **Claude Code's billing header.** Claude Code starts its system prompt with an
+  `x-anthropic-billing-header` block that differs in every conversation. The
+  server drops it, so conversations can share a cached system prompt and tools.
 - **Context window.** `serve` defaults to 65,536 tokens for resident Nano and
   32,768 when experts stream from the SSD. Change it with `--max-context`.
 - **Long prompts.** A prompt that doesn't fit the context window returns HTTP

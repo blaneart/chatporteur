@@ -79,6 +79,37 @@ final class ToolCallingTests: XCTestCase {
         XCTAssertEqual(ToolCall(name: "f", argumentsJSON: "[1]").argumentsObjectJSON, #"{"value":[1]}"#)
     }
 
+    /// Half of an escaped emoji, followed by an escape that isn't its other half, used to overflow and take the app down.
+    /// The half becomes U+FFFD and the text after it is kept.
+    func testNormalizeArgumentsReplacesHalfAnEscapedEmoji() {
+        let cases: [(String, String)] = [
+            (#"a\ud83d\u0041"#, "a\u{FFFD}A"),
+            (#"a\ud83d\ue000b"#, "a\u{FFFD}\u{E000}b"),
+            (#"\ud83d\ud83d\ude80"#, "\u{FFFD}🚀"),
+            (#"\ud83d\n"#, "\u{FFFD}\n"),
+            (#"a\ud83dz"#, "a\u{FFFD}z"),
+            (#"a\ud83d"#, "a\u{FFFD}"),
+            (#"\ude80z"#, "\u{FFFD}z"),
+        ]
+        for (escaped, expected) in cases {
+            for (raw, note) in [(#"{"path": "\#(escaped)", "n": 1}"#, "whole"), (#"{"path": "\#(escaped)", "n": 1"#, "unclosed"),
+                                (#"{"path": "\#(escaped)", "n": 1} junk"#, "junk after it")] {
+                let fixed = ToolCall.normalizeArguments(raw)
+                XCTAssertEqual(JSONValue.parse(fixed), .object([("path", .string(expected)), ("n", .number("1"))]), "\(escaped), \(note)")
+                // Clients get the argument itself, not `_raw_arguments`: Foundation rejects the original escape.
+                XCTAssertEqual(ToolCall(name: "f", argumentsJSON: fixed).argumentsObject["path"] as? String, expected, "\(escaped), \(note)")
+            }
+        }
+        // A whole pair is left as the model wrote it, and an escape that isn't hexadecimal is still not JSON.
+        XCTAssertEqual(ToolCall.normalizeArguments(#"{"path":"\ud83d\ude80"}"#), #"{"path":"\ud83d\ude80"}"#)
+        for bad in [#"{"a": "\ud83d\u00"}"#, #"{"a": "\ud83d\uzzzz"}"#, #"{"a": "\u+12f"}"#] {
+            let fixed = ToolCall.normalizeArguments(bad)
+            XCTAssertEqual(ToolCall(name: "f", argumentsJSON: fixed).argumentsObject["_raw_arguments"] as? String, bad)
+        }
+        // The way it reached the server: as part of a reply.
+        XCTAssertEqual(collect([#"[TOOL_CALLS]f[ARGS]{"path": "a\ud83d\u0041"}"#]).calls, [call("f", "{\"path\": \"a\u{FFFD}A\"}")])
+    }
+
     // MARK: parser
 
     struct Cut: Equatable { var name: String, arguments: String }

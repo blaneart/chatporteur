@@ -84,11 +84,16 @@ public struct ParsedChatRequest: Sendable, Equatable {
         try tok.encodeMultimodal(segments(tok), config: config)
     }
 
+    /// The longest context the models support, so no reply needs a higher limit. The engine reserves memory for the limit
+    /// it is given, and one like 10^18 would crash it.
+    static let largestTokenLimit = 1_048_576
+
     /// Engine options for this request (both greedy and sampling keep MTP / PLD speculation).
     public func generationOptions(useMTP: Bool, usePrefixCache: Bool) -> GenerationOptions {
         let temp = max(0, temperature)
         let seed: UInt64 = temp > 0 ? UInt64.random(in: 1...UInt64.max) : 0
-        var o = GenerationOptions(maxTokens: max(1, maxTokens), temperature: temp, topP: topP, seed: seed,
+        let limit = min(max(1, maxTokens), Self.largestTokenLimit)
+        var o = GenerationOptions(maxTokens: limit, temperature: temp, topP: topP, seed: seed,
                                   reasoningEffort: reasoningEffort, useMTP: useMTP && speculative,
                                   repetitionPenalty: max(1.0, repetitionPenalty), loopBreaker: loopBreaker)
         o.usePrefixCache = usePrefixCache
@@ -115,9 +120,10 @@ public enum JSONText {
         return o
     }
 
+    /// Fractions are cut off. A number too large for `Int` is nil.
     static func int(_ v: Any?) -> Int? {
         if let i = v as? Int { return i }
-        if let d = v as? Double { return Int(d) }
+        if let d = v as? Double { return Int(exactly: d.rounded(.towardZero)) }
         if let s = v as? String { return Int(s) }
         return nil
     }
@@ -168,6 +174,22 @@ public enum AnthropicAPI {
         }
     }
 
+    /// The effort level a request asks for. A name in `reasoning_effort` (an extension of this server) or `output_config`
+    /// is more specific than a thinking budget, but `output_config` doesn't turn disabled thinking back on.
+    static func effort(request j: [String: Any], fallback: ReasoningEffort) -> ReasoningEffort {
+        if let e = reasoningEffort(named: j["reasoning_effort"] as? String) { return e }
+        let thinking = effort(thinking: j["thinking"], fallback: fallback)
+        if (j["thinking"] as? [String: Any])?["type"] as? String == "disabled" { return thinking }
+        return reasoningEffort(named: (j["output_config"] as? [String: Any])?["effort"] as? String) ?? thinking
+    }
+
+    /// `max_tokens`, or `fallback` if the request has none. As in Anthropic's API, there is no value for "no limit".
+    static func maxTokens(_ v: Any?, fallback: Int) throws -> Int {
+        if v == nil || v is NSNull { return fallback }
+        guard let n = JSONText.int(v), n >= 1 else { throw APIRequestError("max_tokens: expected an integer of at least 1") }
+        return n
+    }
+
     /// Text of a `string | [{"type": "text", "text": ...}]` field (system prompt or plain text fallback).
     static func text(_ v: Any?) -> String {
         if let s = v as? String { return s }
@@ -179,6 +201,53 @@ public enum AnthropicAPI {
             default: return nil
             }
         }.joined(separator: "\n\n")
+    }
+
+    /// Text of the `system` field. Claude Code puts a block for Anthropic's accounting first, and it differs in every
+    /// conversation. In the prompt it would keep conversations from sharing the cached system prompt and tools behind it.
+    static func systemText(_ v: Any?) -> String {
+        guard let blocks = v as? [[String: Any]] else { return text(v) }
+        return text(blocks.filter { ($0["text"] as? String)?.hasPrefix("x-anthropic-billing-header:") != true })
+    }
+
+    /// A turn, its place in the request and the system text that belongs to it.
+    private typealias Turn = (index: Int, message: [String: Any], notes: [String])
+
+    /// Moves the text of `role: "system"` messages to where the chat template has room for it. Before the first turn that is
+    /// the system prompt. Later it is the user turn the message follows, or else the one it precedes.
+    static func foldSystemMessages(_ messages: [[String: Any]]) -> (system: [String], turns: [(index: Int, message: [String: Any])]) {
+        var system: [String] = [], turns: [Turn] = []
+        var waiting: [String] = []   // text that follows a reply
+        for (i, m) in messages.enumerated() {
+            switch m["role"] as? String {
+            case "system":
+                let t = text(m["content"])
+                if t.isEmpty { continue }   // it only sets the effort
+                if turns.isEmpty { system.append(t) }
+                else if turns.last?.message["role"] as? String == "user" { turns[turns.count - 1].notes.append(t) }
+                else { waiting.append(t) }
+            case "user":
+                turns.append((i, m, waiting))
+                waiting = []
+            default:
+                if !waiting.isEmpty { turns.append((i, ["role": "user", "content": [[String: Any]]()], waiting)) }
+                waiting = []
+                turns.append((i, m, []))
+            }
+        }
+        if !waiting.isEmpty { turns.append((messages.count, ["role": "user", "content": [[String: Any]]()], waiting)) }
+        return (system, turns.map { ($0.index, addNotes($0.notes, to: $0.message)) })
+    }
+
+    /// Puts system text behind the tool results of a user turn and ahead of the user's own words, in the tags Claude Code
+    /// uses itself when a server rejects the system role.
+    private static func addNotes(_ notes: [String], to message: [String: Any]) -> [String: Any] {
+        let content = message["content"]
+        guard !notes.isEmpty, var blocks = (content as? String).map({ [["type": "text", "text": $0]] }) ?? content as? [[String: Any]]
+        else { return message }
+        let start = blocks.lastIndex { $0["type"] as? String == "tool_result" }.map { $0 + 1 } ?? 0
+        blocks.insert(contentsOf: notes.map { ["type": "text", "text": "<system-reminder>\n\($0)\n</system-reminder>"] }, at: start)
+        return message.merging(["content": blocks]) { $1 }
     }
 
     /// Parse an Anthropic `{"type": "image", "source": {"type": "base64"|"url", ...}}` content block.
@@ -272,12 +341,14 @@ public enum AnthropicAPI {
         let j = try JSONText.object(body)
         let oj = JSONValue.parse(body)
         var out: [ChatMessage] = []
-        let system = text(j["system"])
-        if !system.isEmpty { out.append(.system(system)) }
         guard let msgs = j["messages"] as? [[String: Any]], !msgs.isEmpty else {
             throw APIRequestError("messages: expected a non-empty array")
         }
-        for (i, m) in msgs.enumerated() {
+        let (leading, turns) = foldSystemMessages(msgs)
+        guard !turns.isEmpty else { throw APIRequestError("messages: expected a user message") }
+        let system = ([systemText(j["system"])] + leading).filter { !$0.isEmpty }.joined(separator: "\n\n")
+        if !system.isEmpty { out.append(.system(system)) }
+        for (i, m) in turns {
             let role = m["role"] as? String
             let content = m["content"]
             switch role {
@@ -345,15 +416,13 @@ public enum AnthropicAPI {
                 }
                 out.append(.assistant(textParts, reasoning: reasoning.isEmpty ? nil : reasoning, toolCalls: calls))
             default:
-                throw APIRequestError("messages[\(i)].role: expected \"user\" or \"assistant\"")
+                throw APIRequestError("messages[\(i)].role: expected \"user\", \"assistant\" or \"system\"")
             }
         }
-        var effort = effort(thinking: j["thinking"], fallback: defaultEffort)
-        if let e = reasoningEffort(named: j["reasoning_effort"] as? String) { effort = e }
         var r = ParsedChatRequest(model: j["model"] as? String, messages: out,
-                                  maxTokens: JSONText.int(j["max_tokens"]) ?? defaultMaxTokens,
+                                  maxTokens: try maxTokens(j["max_tokens"], fallback: defaultMaxTokens),
                                   temperature: JSONText.float(j["temperature"]) ?? 0, topP: JSONText.float(j["top_p"]) ?? 1,
-                                  reasoningEffort: effort, stream: j["stream"] as? Bool ?? false)
+                                  reasoningEffort: effort(request: j, fallback: defaultEffort), stream: j["stream"] as? Bool ?? false)
         if let rp = JSONText.float(j["repetition_penalty"]) { r.repetitionPenalty = max(1.0, rp) }
         if let lb = j["loop_breaker"] as? Bool { r.loopBreaker = lb }
         r.stopSequences = try JSONText.stops(j["stop_sequences"], field: "stop_sequences")
@@ -619,8 +688,9 @@ public enum OpenAIAPI {
             }
         }
         let effort = reasoningEffort(named: j["reasoning_effort"] as? String) ?? defaultEffort
-        var r = ParsedChatRequest(model: j["model"] as? String, messages: out,
-                                  maxTokens: JSONText.int(j["max_completion_tokens"]) ?? JSONText.int(j["max_tokens"]) ?? defaultMaxTokens,
+        // Some clients send -1 for "no limit". Like any limit below 1, it counts as not set.
+        let limit = [j["max_completion_tokens"], j["max_tokens"]].lazy.compactMap(JSONText.int).first { $0 >= 1 }
+        var r = ParsedChatRequest(model: j["model"] as? String, messages: out, maxTokens: limit ?? defaultMaxTokens,
                                   temperature: JSONText.float(j["temperature"]) ?? 0, topP: JSONText.float(j["top_p"]) ?? 1,
                                   reasoningEffort: effort, stream: j["stream"] as? Bool ?? false)
         if let rp = JSONText.float(j["repetition_penalty"]) { r.repetitionPenalty = max(1.0, rp) }
