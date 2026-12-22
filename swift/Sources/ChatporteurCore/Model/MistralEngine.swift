@@ -463,8 +463,19 @@ public final class MistralEngine: @unchecked Sendable {
     private var livePrefixStateProfile: PrefixStateProfile?
     /// CPU snapshots for multi-turn / multi-chat prefix reuse (see `HotSessionCache.swift`).
     public let sessionPool: HotSessionPool
+    /// Serializes changes to the disk cache settings. They don't wait for a running generation.
+    private let diskConfigLock = NSLock()
     private let diskStoreLock = NSLock()
     private var _diskSessionStore: DiskSessionStore?
+    /// Moves on when the disk cache is cleared or switched on. State made before then stays in RAM.
+    private var _diskPeriod: UInt64 = 0
+    private var _onDiskSessionCacheChange: (@Sendable () -> Void)?
+    /// `_diskPeriod` when the request that made the live state began.
+    private var liveDiskPeriod: UInt64 = 0
+    /// Chat the live state belongs to.
+    private var liveOwner: String?
+    /// Deleted chats: nothing made for them is kept or saved any more. Guarded by `diskStoreLock`.
+    private var _forgottenOwners = Set<String>()
     private var _diskCacheDirectory: URL
     private var _poolChecksum: UInt64?
     private let sessionChecksumBase: UInt64
@@ -624,7 +635,11 @@ public final class MistralEngine: @unchecked Sendable {
                 avgHotSlots = hotSlotsByLayer.values.reduce(0, +) / hotSlotsByLayer.count
             }
         }
-        // Validate the plan before copying any weights or allocating the staging slab.
+        // Validate the plan and the pack before copying any weights or allocating the staging slab. Excluding the
+        // checkpoint's experts leaves the pack as their only source, so it has to be this checkpoint's pack.
+        var packOnly: [PackedLayer] = []
+        if let st = streamer { packOnly = try PackedExperts.verify(st.manifest, in: st.directory, against: w) }
+        let weightsID = try CheckpointIdentity.fingerprint(weights: w, packDirectory: streamer?.directory, packOnly: packOnly)
         if let store = w as? SafetensorsWeightStore {
             if let st = streamer { store.reader.exclude(PackedExperts.streamedTensorNames(st.manifest)) }
             try store.reader.prefetchAlignedCopies(context: ctx) { name in options.loadMTP || !name.hasPrefix("mtp.") }
@@ -774,7 +789,8 @@ public final class MistralEngine: @unchecked Sendable {
         } else {
             mtp = nil
         }
-        self.sessionChecksumBase = Self.computeSessionChecksumBase(config: config, hasMTP: mtp != nil, layerCount: layers.count)
+        self.sessionChecksumBase = Self.computeSessionChecksumBase(config: config, weightsID: weightsID,
+                                                                   hasMTP: mtp != nil, layerCount: layers.count)
 
         // Scratch
         let R = maxRows
@@ -1244,50 +1260,94 @@ public final class MistralEngine: @unchecked Sendable {
         diskStoreLock.unlock()
     }
 
-    private func wireDiskEvictionHook() {
-        sessionPool.onEvict = { [weak self] snapshot in
-            guard let self, let store = self.currentDiskStore(),
-                  snapshot.kind != .rewind, !snapshot.tokens.isEmpty,
-                  let checksum = self.currentPoolChecksum() else { return }
-            store.saveAsync(snapshot, checksum: checksum)
-        }
+    private func currentDiskPeriod() -> UInt64 {
+        diskStoreLock.lock(); defer { diskStoreLock.unlock() }
+        return _diskPeriod
     }
 
-    /// Reconfigure the bounded on-disk session cache live without reloading weights.
+    private func isForgotten(_ owner: String?) -> Bool {
+        guard let owner else { return false }
+        diskStoreLock.lock(); defer { diskStoreLock.unlock() }
+        return _forgottenOwners.contains(owner)
+    }
+
+    /// Keep a snapshot in RAM unless its chat was deleted.
+    private func keepInPool(_ s: SessionSnapshot) {
+        guard !isForgotten(s.owner) else { return }
+        sessionPool.insert(s)
+        if let owner = s.owner, isForgotten(owner) { sessionPool.remove(owner: owner) }   // deleted just now
+    }
+
+    /// Delete everything kept for a chat, in RAM and on disk, and stop saving it. Returns without waiting for a running
+    /// reply or for the SSD.
+    public func forgetSessions(owner: String) {
+        diskStoreLock.lock()
+        _forgottenOwners.insert(owner)
+        let store = _diskSessionStore
+        diskStoreLock.unlock()
+        store?.forget(owner: owner)
+        sessionPool.remove(owner: owner)
+    }
+
+    /// Queue a snapshot for the disk cache, unless its chat was deleted, or the cache was cleared or switched on after the
+    /// request that made it began. Holding the lock keeps any of these from slipping in between the check and the save.
+    private func saveToDisk(_ snapshot: SessionSnapshot, checksum: UInt64) {
+        diskStoreLock.lock(); defer { diskStoreLock.unlock() }
+        guard snapshot.diskPeriod == _diskPeriod, snapshot.owner.map(_forgottenOwners.contains) != true else { return }
+        _diskSessionStore?.saveAsync(snapshot, checksum: checksum)
+    }
+
+    private func wireDiskEvictionHook() {
+        sessionPool.onEvict = { [weak self] snapshot in
+            guard let self, let checksum = self.currentPoolChecksum() else { return }
+            self.saveToDisk(snapshot, checksum: checksum)
+        }
+        if let store = currentDiskStore() { observe(store) }
+    }
+
+    /// Called on a background queue after sessions were saved to disk or removed from it.
+    public var onDiskSessionCacheChange: (@Sendable () -> Void)? {
+        get { diskStoreLock.lock(); defer { diskStoreLock.unlock() }; return _onDiskSessionCacheChange }
+        set { diskStoreLock.lock(); _onDiskSessionCacheChange = newValue; diskStoreLock.unlock() }
+    }
+
+    private func observe(_ store: DiskSessionStore) {
+        store.onChange = { [weak self] in self?.onDiskSessionCacheChange?() }
+    }
+
+    /// Reconfigure the bounded on-disk session cache live without reloading weights. Chats from before it was switched on
+    /// are not saved until they are continued. Can wait for session files being written, so call it off the main thread.
     public func configureDiskSessionCache(enabled: Bool, maxBytes: Int, directory: String? = nil) {
-        generationLock.lock(); defer { generationLock.unlock() }
+        diskConfigLock.lock(); defer { diskConfigLock.unlock() }
         let targetDir = directory.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? DiskSessionStore.defaultDirectory
         let old = currentDiskStore()
+        var next: DiskSessionStore?
         if enabled && maxBytes > 0 {
-            if let old,
-               old.directory.standardizedFileURL == targetDir.standardizedFileURL,
-               old.maxBytes == maxBytes {
-                diskStoreLock.lock()
-                _diskCacheDirectory = targetDir
-                diskStoreLock.unlock()
+            if let old, old.directory.standardizedFileURL == targetDir.standardizedFileURL {
+                // The same store still knows which pages are on disk already.
+                if old.maxBytes != maxBytes { old.setMaxBytes(maxBytes); old.flush() }
                 return
             }
             old?.flush()
-            let next = DiskSessionStore(directory: targetDir, maxBytes: maxBytes)
-            diskStoreLock.lock()
-            _diskCacheDirectory = targetDir
-            _diskSessionStore = next
-            diskStoreLock.unlock()
-        } else {
-            old?.flush()
-            diskStoreLock.lock()
-            _diskCacheDirectory = targetDir
-            _diskSessionStore = nil
-            diskStoreLock.unlock()
+            let store = DiskSessionStore(directory: targetDir, maxBytes: maxBytes)
+            observe(store)
+            next = store
         }
-        wireDiskEvictionHook()
+        diskStoreLock.lock()
+        if old == nil && next != nil { _diskPeriod += 1 }
+        _diskCacheDirectory = targetDir
+        _diskSessionStore = next
+        diskStoreLock.unlock()
+        old?.flush()
     }
 
-    /// Remove all cached on-disk session files and reset disk-cache usage counters.
+    /// Remove all cached on-disk session files and reset disk-cache usage counters. What RAM still holds of them is not
+    /// saved again unless the chat is continued. Can wait for a session file being written, so call it off the main thread.
     public func clearDiskSessionCache() {
-        generationLock.lock(); defer { generationLock.unlock() }
+        diskConfigLock.lock(); defer { diskConfigLock.unlock() }
         let (store, dir): (DiskSessionStore?, URL) = {
             diskStoreLock.lock(); defer { diskStoreLock.unlock() }
+            _diskPeriod += 1
             return (_diskSessionStore, _diskCacheDirectory)
         }()
         if let store {
@@ -1402,15 +1462,26 @@ public final class MistralEngine: @unchecked Sendable {
                         pages.append(dBlob.pages[p])
                     } else {
                         let ptr = base.advanced(by: rowStart * entry.rowBytes)
-                        pages.append(SnapshotPage(data: Data(bytes: ptr, count: pageLen)))
+                        pages.append(SnapshotPage(data: Data(bytes: ptr, count: pageLen), isShareable: isFull))
                     }
                 }
                 out.append(SnapshotBlob(pages: pages))
             }
             return out
         }
-        return SessionSnapshot(kind: kind, tokens: tokens, mediaSpans: mediaSpans,
-                               mtpPosition: mtpRows, mtpAligned: aligned, pagedBlobs: pagedBlobs)
+        var snapshot = SessionSnapshot(kind: kind, tokens: tokens, mediaSpans: mediaSpans,
+                                       mtpPosition: mtpRows, mtpAligned: aligned, pagedBlobs: pagedBlobs)
+        snapshot.diskPeriod = liveDiskPeriod
+        snapshot.owner = liveOwner
+        return snapshot
+    }
+
+    /// Whether this engine can hold a snapshot. Another one with the same weights may use larger batches or contexts.
+    private func canRestore(_ s: SessionSnapshot) -> Bool {
+        guard s.tokens.count < options.maxContext, s.mtpPosition <= s.tokens.count,
+              s.pendingMTPRows <= maxRows, !s.mtpAligned || mtp != nil else { return false }
+        let layout = snapshotLayout(rows: s.tokens.count, mtpRows: s.mtpPosition, pendingRows: s.pendingMTPRows)
+        return layout.count == s.pagedBlobs.count && zip(layout, s.pagedBlobs).allSatisfy { $0.0.bytes == $0.1.byteCount }
     }
 
     /// Copy a snapshot back into the GPU buffers (validated against this engine's layout before anything changes).
@@ -1418,11 +1489,7 @@ public final class MistralEngine: @unchecked Sendable {
         guard s.tokens.count < options.maxContext, s.mtpPosition <= s.tokens.count else {
             throw SessionFileError.corrupt("\(s.tokens.count) tokens exceed context \(options.maxContext)")
         }
-        let layout = snapshotLayout(rows: s.tokens.count, mtpRows: s.mtpPosition, pendingRows: s.pendingMTPRows)
-        guard layout.count == s.pagedBlobs.count, zip(layout, s.pagedBlobs).allSatisfy({ $0.0.bytes == $0.1.byteCount }),
-              s.pendingMTPRows <= maxRows, !s.mtpAligned || mtp != nil else {
-            throw SessionFileError.corrupt("state layout does not match this engine")
-        }
+        guard canRestore(s) else { throw SessionFileError.corrupt("state layout does not match this engine") }
         activeGDPBuf = 0
         activeWideBank = 0
         pendingGDPReplay = nil
@@ -1453,12 +1520,16 @@ public final class MistralEngine: @unchecked Sendable {
         liveContainsThink = false
     }
 
+    /// Tokens a disk snapshot must save over the best one in RAM to be worth reading. On an M4 Pro, Nano restores 1,500 to
+    /// 6,500 tokens from the SSD in 40 to 60 ms, and reads 32 prompt tokens in about 125 ms.
+    private static let minDiskPrefixGain = 32
+
     /// Position the engine at the longest exactly reusable prefix of `prompt`: the live GPU state in place (zero copy),
-    /// a restored pool snapshot, or a restored disk snapshot; otherwise reset. The displaced live state is snapshotted into
+    /// or the longer of a pool snapshot and a disk snapshot; otherwise reset. The displaced live state is snapshotted into
     /// the pool (and persisted to disk when enabled) first unless it contains `[THINK]` reasoning tokens (which would
     /// overwrite the retained pre-`[THINK]` anchor).
     private func resumeFromCache(_ prompt: [Int], mediaSpans: [MediaSpan] = [],
-                                 profile: PrefixStateProfile,
+                                 profile: PrefixStateProfile, owner: String?, diskPeriod: UInt64,
                                  requireMTP: Bool) throws -> (tokens: Int, source: String, snapshot: SessionSnapshot?) {
         let checksum = sessionChecksum(for: profile)
         if !liveTokens.isEmpty, liveTokens.count < prompt.count, !requireMTP || liveMTPAligned,
@@ -1467,41 +1538,51 @@ public final class MistralEngine: @unchecked Sendable {
             sessionPool.record(live: true, cached: liveTokens.count)
             return (liveTokens.count, "live", nil)
         }
-        if !liveTokens.isEmpty && !liveContainsThink {
+        if !liveTokens.isEmpty && !liveContainsThink && !isForgotten(liveOwner) {
             let displaced = try captureSnapshot(kind: .session, tokens: liveTokens,
                                                 mediaSpans: liveMediaSpans, mtpAligned: liveMTPAligned)
-            sessionPool.insert(displaced)
-            currentDiskStore()?.saveAsync(displaced, checksum: checksum)
+            keepInPool(displaced)
+            saveToDisk(displaced, checksum: checksum)
         }
-        if let s = sessionPool.bestMatch(for: prompt, mediaSpans: mediaSpans, requireMTP: requireMTP) {
+        let pooled = sessionPool.bestMatch(for: prompt, mediaSpans: mediaSpans, requireMTP: requireMTP)
+        // The pool may only have a short shared prefix left of a chat that is on disk in full.
+        let atLeast = pooled.map { $0.tokens.count + Self.minDiskPrefixGain } ?? 0
+        if let store = currentDiskStore(),
+           var s = store.bestMatch(for: prompt, mediaSpans: mediaSpans, checksum: checksum, requireMTP: requireMTP,
+                                   longerThan: atLeast, accepts: canRestore) {
+            try restoreSnapshot(s)
+            // Keep it at hand: the next snapshot shares its pages instead of copying and saving them again. They are
+            // mapped from the SSD, so the system can reclaim that memory.
+            s.owner = owner
+            s.diskPeriod = diskPeriod
+            keepInPool(s)
+            sessionPool.record(disk: true, cached: s.tokens.count)
+            return (s.tokens.count, "disk", s)
+        }
+        if let s = pooled {
             try restoreSnapshot(s)
             sessionPool.record(pool: true, cached: s.tokens.count)
             return (s.tokens.count, "pool", s)
-        }
-        if let store = currentDiskStore(),
-           let s = store.bestMatch(for: prompt, mediaSpans: mediaSpans, checksum: checksum, requireMTP: requireMTP) {
-            try restoreSnapshot(s)
-            sessionPool.record(disk: true, cached: s.tokens.count)
-            return (s.tokens.count, "disk", s)
         }
         reset()
         sessionPool.record(cached: 0)
         return (0, "", nil)
     }
 
-    private static func computeSessionChecksumBase(config: MistralModelConfig, hasMTP: Bool, layerCount: Int) -> UInt64 {
+    private static func computeSessionChecksumBase(config: MistralModelConfig, weightsID: String, hasMTP: Bool,
+                                                   layerCount: Int) -> UInt64 {
         let enc = JSONEncoder()
         enc.outputFormatting = .sortedKeys
         let cfg = (try? enc.encode(config)) ?? Data()
-        return SessionFile.fnv1a(Array(cfg) + Array("|mtp=\(hasMTP)|layers=\(layerCount)|profile=".utf8))
+        return SessionFile.fnv1a(Array(cfg) + Array("|weights=\(weightsID)|mtp=\(hasMTP)|layers=\(layerCount)|profile=".utf8))
     }
 
-    /// FNV-1a of the model config + MTP presence + layer count + `PrefixStateProfile`.
+    /// FNV-1a of the model config + learned weights + MTP presence + layer count + `PrefixStateProfile`.
     func sessionChecksum(for profile: PrefixStateProfile) -> UInt64 {
         SessionFile.fnv1a(profile.canonicalKey.utf8, seed: sessionChecksumBase)
     }
 
-    /// FNV-1a of the model config + MTP presence + active prefix state profile.
+    /// FNV-1a of the model config + learned weights + MTP presence + active prefix state profile.
     var sessionChecksum: UInt64 {
         sessionChecksum(for: livePrefixStateProfile ?? PrefixStateProfile(GenerationOptions()))
     }
@@ -1527,15 +1608,17 @@ public final class MistralEngine: @unchecked Sendable {
         if let prior = livePrefixStateProfile, prior != expectedProfile {
             // Never mix snapshots from different profiles inside `sessionPool` or persist them under the wrong checksum.
             sessionPool.removeAll()
-        } else if !liveTokens.isEmpty && !liveContainsThink {
+        } else if !liveTokens.isEmpty && !liveContainsThink && !isForgotten(liveOwner) {
             let displaced = try captureSnapshot(kind: .session, tokens: liveTokens,
                                                 mediaSpans: liveMediaSpans, mtpAligned: liveMTPAligned)
-            sessionPool.insert(displaced)
+            keepInPool(displaced)
             if let prior = livePrefixStateProfile {
-                currentDiskStore()?.saveAsync(displaced, checksum: sessionChecksum(for: prior))
+                saveToDisk(displaced, checksum: sessionChecksum(for: prior))
             }
         }
         try restoreSnapshot(s)
+        liveDiskPeriod = currentDiskPeriod()
+        liveOwner = nil
         livePrefixStateProfile = expectedProfile
         setPoolChecksum(expectedChecksum)
         sessionPool.setLiveTokens(liveTokens.count)
@@ -1887,38 +1970,44 @@ public final class MistralEngine: @unchecked Sendable {
                     // Only pause background prefetcher when >= 4 urgent misses saturate NVMe QD alone.
                     if jobs.count >= 4 { usedPF?.setUrgentIO(true) }
                     let ioHandle = st.streamer.loadAsync(layer: st.layerIdx, jobs: jobs, hotSlab: slab, coldSlab: coldSlab)
-
-                    // CB_B: GDP/MQA attention + wideWrite + ffnWR + m.down + Hadamard + shared_experts (overlaps pread!)
-                    try encodeOverlapCB_B()
-                    // Only split the command buffer when there are actual NVMe preads (or in-flight prefetches) to wait for!
-                    if ioHandle != nil || !claimedInFlight.isEmpty {
-                        try s.commitAsync()
-                        if let io = ioHandle {
-                            defer { usedPF?.setUrgentIO(false) }
-                            try io.wait()
-                        }
-                        if let pf = usedPF, !claimedInFlight.isEmpty {
-                            let failed = pf.waitInFlight(layer: st.layerIdx, experts: Array(claimedInFlight.keys))
-                            if !failed.isEmpty {
-                                var fixJobs: [PreadExpertStreamer.LoadJob] = []
-                                for e in failed {
-                                    if let dp = deferredPromotes.first(where: { $0.expert == e }) {
-                                        fixJobs.append(.init(expert: e, slot: dp.hotSlot, isCold: false))
-                                    } else if let pfSlot = claimedInFlight[e] {
-                                        fixJobs.append(.init(expert: e, slot: pfSlot, isCold: true))
+                    do {
+                        // CB_B: GDP/MQA attention + wideWrite + ffnWR + m.down + Hadamard + shared_experts (overlaps pread!)
+                        try encodeOverlapCB_B()
+                        // Only split the command buffer when there are actual NVMe preads (or in-flight prefetches) to wait for!
+                        if ioHandle != nil || !claimedInFlight.isEmpty {
+                            try s.commitAsync()
+                            if let io = ioHandle {
+                                defer { usedPF?.setUrgentIO(false) }
+                                try io.wait()
+                            }
+                            if let pf = usedPF, !claimedInFlight.isEmpty {
+                                let failed = pf.waitInFlight(layer: st.layerIdx, experts: Array(claimedInFlight.keys))
+                                if !failed.isEmpty {
+                                    var fixJobs: [PreadExpertStreamer.LoadJob] = []
+                                    for e in failed {
+                                        if let dp = deferredPromotes.first(where: { $0.expert == e }) {
+                                            fixJobs.append(.init(expert: e, slot: dp.hotSlot, isCold: false))
+                                        } else if let pfSlot = claimedInFlight[e] {
+                                            fixJobs.append(.init(expert: e, slot: pfSlot, isCold: true))
+                                        }
+                                    }
+                                    if !fixJobs.isEmpty {
+                                        try st.streamer.load(layer: st.layerIdx, jobs: fixJobs, hotSlab: slab, coldSlab: coldSlab)
                                     }
                                 }
-                                if !fixJobs.isEmpty {
-                                    try st.streamer.load(layer: st.layerIdx, jobs: fixJobs, hotSlab: slab, coldSlab: coldSlab)
-                                }
-                            }
-                            if let cs = coldSlab {
-                                let failedSet = Set(failed)
-                                for dp in deferredPromotes where !failedSet.contains(dp.expert) {
-                                    memcpy(slab.pointer(slot: dp.hotSlot), cs.pointer(slot: dp.coldSlot), lay.readBytes(expert: dp.expert))
+                                if let cs = coldSlab {
+                                    let failedSet = Set(failed)
+                                    for dp in deferredPromotes where !failedSet.contains(dp.expert) {
+                                        memcpy(slab.pointer(slot: dp.hotSlot), cs.pointer(slot: dp.coldSlot), lay.readBytes(expert: dp.expert))
+                                    }
                                 }
                             }
                         }
+                    } catch {
+                        // Other reads may still be filling these slots, so let them finish before the slots are reused.
+                        try? ioHandle?.wait()
+                        st.discardLatestPromotions()
+                        throw error
                     }
 
                     // CB_C: routed oQh2 experts + wsum/norm + m.up(accumulate into ffnOut) + ffnWR.wideWrite
@@ -1944,18 +2033,22 @@ public final class MistralEngine: @unchecked Sendable {
                     let w0 = waves[0]
                     for i in 0..<w0.slots.count { slotsP[i] = w0.slots[i] }
                     let ioHandle = st.streamer.loadAsync(layer: st.layerIdx, jobs: w0.jobs, hotSlab: slab, coldSlab: coldSlab)
-                    try encodeOverlapCB_B()
-                    if let io = ioHandle {
-                        try s.commitAsync()
-                        try io.wait()
+                    do {
+                        try encodeOverlapCB_B()
+                        if let io = ioHandle {
+                            try s.commitAsync()
+                            try io.wait()
+                        }
+                    } catch {
+                        try? ioHandle?.wait()
+                        st.discardLatestPromotions()
+                        throw error
                     }
                     try encodeOqhWave(passIndicesToHadamard: true)
                     for wIdx in 1..<waves.count {
                         try s.sync()
                         let wave = waves[wIdx]
-                        if !wave.jobs.isEmpty {
-                            try st.streamer.load(layer: st.layerIdx, jobs: wave.jobs, hotSlab: slab, coldSlab: coldSlab)
-                        }
+                        try st.load(wave.jobs)
                         for i in 0..<wave.slots.count { slotsP[i] = wave.slots[i] }
                         try encodeOqhWave(passIndicesToHadamard: true)
                     }
@@ -2510,9 +2603,7 @@ public final class MistralEngine: @unchecked Sendable {
                     let waves = st.planResolveWaves(expertIds: all, scores: scores, forcePromote: promoteNow)
                     for (wIdx, wave) in waves.enumerated() {
                         if wIdx > 0 { try s.sync() }
-                        if !wave.jobs.isEmpty {
-                            try st.streamer.load(layer: st.layerIdx, jobs: wave.jobs, hotSlab: st.slab, coldSlab: st.sharedColdSlab)
-                        }
+                        try st.load(wave.jobs)
                         for i in 0..<wave.slots.count { slots[i] = wave.slots[i] }
                         try experts(rows: 0..<T, indices: sc.moeSlotIds, skipInputHadamard: wIdx > 0, passIndicesToHadamard: true)
                     }
@@ -3276,6 +3367,7 @@ public final class MistralEngine: @unchecked Sendable {
         }
         let requestedPrefixStateProfile = PrefixStateProfile(o)
         let requestedChecksum = sessionChecksum(for: requestedPrefixStateProfile)
+        let requestDiskPeriod = currentDiskPeriod()
         if let prior = livePrefixStateProfile, prior != requestedPrefixStateProfile {
             // These options change model math/routing. A token-identical prefix is not a valid state match across
             // profiles, so discard both the live GPU state and all snapshots made from it before cache lookup.
@@ -3442,7 +3534,8 @@ public final class MistralEngine: @unchecked Sendable {
             if o.stopOnEOS && t == config.eosTokenId { finish = .eos; return false }
             if generated.count >= o.maxTokens { finish = .maxTokens; return false }
             if cancel?() == true { finish = .cancelled; return false }
-            if position + 1 >= maxCtx { finish = .contextFull; return false }
+            // Count tokens, not `position`: a verified batch has already moved it past the tokens emitted here one by one.
+            if prompt.count + generated.count >= maxCtx { finish = .contextFull; return false }
             if o.telemetryInterval > 0 && generated.count % o.telemetryInterval == 0 {
                 // live NVMe / LFRU counters (cumulative since load), not only at `.finished`
                 updateStreamingTelemetry()
@@ -3535,7 +3628,8 @@ public final class MistralEngine: @unchecked Sendable {
         if o.usePrefixCache && prompt.count > 1 {
             let tc = now()
             (resume, tel.prefixCacheSource, resumedSnapshot) = try resumeFromCache(
-                prompt, mediaSpans: mediaSpans, profile: requestedPrefixStateProfile, requireMTP: useMTP)
+                prompt, mediaSpans: mediaSpans, profile: requestedPrefixStateProfile, owner: o.sessionOwner,
+                diskPeriod: requestDiskPeriod, requireMTP: useMTP)
             cacheNs += now() - tc
         } else {
             reset()
@@ -3545,6 +3639,8 @@ public final class MistralEngine: @unchecked Sendable {
         try trimContext(for: prompt.count)
         try reserveContext(rows: prompt.count + contextMargin)
         invalidateLive()   // the state now diverges from any recorded token sequence until generation completes
+        liveDiskPeriod = requestDiskPeriod
+        liveOwner = o.sessionOwner
 
         // Encode only images whose tokens are not already fully covered by the cached KV/GDP prefix.
         if !scheduledImages.isEmpty, let venc = visionEncoder {
@@ -3571,6 +3667,16 @@ public final class MistralEngine: @unchecked Sendable {
             }
         }
 
+        // The draft layer's entry for a row depends on the token after it. State kept at the end of a prompt chunk may be
+        // resumed by a prompt with another token there, so it leaves the last row unfed.
+        var fedRows = 0   // rows of the last feed. Their hidden states are still in `scratch.hidden`.
+        func takeBackLastFeed() {
+            guard useMTP, fedRows > 0, mtpPosition == position else { return }
+            let hidden = scratch.hidden.contents()
+            if fedRows > 1 { memmove(hidden, hidden + (fedRows - 1) * D * 4, D * 4) }
+            fedRows = 1
+            mtpPosition -= 1
+        }
         if useMTP && position > mtpPosition {
             // Feed the resumed state's pending (hidden_j, token_{j+1}) MTP pairs: the next tokens come from this prompt,
             // exactly as a cold prefill feeds them.
@@ -3581,6 +3687,7 @@ public final class MistralEngine: @unchecked Sendable {
                           rows: n, tokenStartPos: mtpPosition + 1)
             try finishSession(s)
             mtpPosition += n
+            fedRows = n
         }
 
         // ---- prefill (interior chunks up to `chunkRows`, while keeping the rewind snapshot aligned at 8-token
@@ -3629,6 +3736,7 @@ public final class MistralEngine: @unchecked Sendable {
                 if mediaSpans.contains(where: { $0.position < i && i < $0.position + $0.count }) {
                     reset()   // half an image can't be resumed
                 } else {
+                    takeBackLastFeed()
                     liveTokens = Array(prompt[..<i])
                     liveMediaSpans = prefixMedia
                     liveMTPAligned = useMTP
@@ -3645,9 +3753,12 @@ public final class MistralEngine: @unchecked Sendable {
                 if i > resume || !rewindMatches {
                     // Rewind point: Retry / Stop + resend of this prompt re-prefills only the final chunk.
                     let tc = now()
+                    let fed = mtpPosition
+                    takeBackLastFeed()
                     let snap = try captureSnapshot(kind: .rewind, tokens: Array(prompt[..<i]),
                                                    mediaSpans: prefixMedia, mtpAligned: useMTP)
-                    sessionPool.insert(snap)
+                    mtpPosition = fed   // for this prompt the entry is right
+                    keepInPool(snap)
                     promptAnchorSnapshot = snap
                     cacheNs += now() - tc
                 } else {
@@ -3689,7 +3800,10 @@ public final class MistralEngine: @unchecked Sendable {
                     }
                 }
             }
-            if !isLast && useMTP { mtpPosition += isCheckpointEnd ? chunk.count - 1 : chunk.count }
+            if !isLast && useMTP {
+                mtpPosition += isCheckpointEnd ? chunk.count - 1 : chunk.count
+                fedRows = isCheckpointEnd ? 1 : chunk.count
+            }
             if isCheckpointEnd {
                 // Capture sparse interior checkpoint before feeding `prompt[end]` into MTP row `end - 1`,
                 // so a later prompt sharing `prompt[..<end]` with a different `prompt[end]` stays bit-exact.
@@ -3701,8 +3815,8 @@ public final class MistralEngine: @unchecked Sendable {
                 let cpMedia = mediaSpans.filter { $0.position + $0.count <= end }
                 let cp = try captureSnapshot(kind: .checkpoint, tokens: Array(prompt[..<end]),
                                              mediaSpans: cpMedia, mtpAligned: useMTP)
-                sessionPool.insert(cp)
-                currentDiskStore()?.saveAsync(cp, checksum: requestedChecksum)
+                keepInPool(cp)
+                saveToDisk(cp, checksum: requestedChecksum)
                 cacheNs += now() - tc
                 if useMTP {
                     writeTokens([Int32(prompt[end])], to: scratch.mtpTokens)
@@ -4251,6 +4365,9 @@ public final class MistralEngine: @unchecked Sendable {
                         let bBMax = max(1, min(2, o.treeMTPBranchB))
                         let canTree: Bool = {
                             guard pureGreedy && effectiveTreeMTP && !effectiveAdaptive && !diagnose && useFastDraftHead && fastHead != nil else { return false }
+                            // Both branches occupy KV rows until the losing one is rolled back, and rows of one batch.
+                            let rows = 1 + min(depth, 7 - bBMax) + min(bBMax, budget, ctxRoom)
+                            guard position + rows <= maxCtx, rows <= maxRows else { return false }
                             if case .affine(let b, _, _) = head.kind, b == 4 || b == 8 { return min(depth, 7 - bBMax) >= 2 && min(bBMax, budget, ctxRoom) >= 1 }
                             return false
                         }()
@@ -4723,8 +4840,10 @@ public final class MistralEngine: @unchecked Sendable {
             // cannot evict the reusable anchor when clients strip `[THINK]` or when decode routing differs.
             var s = anchor
             s.kind = .session
-            sessionPool.insert(s)
-            currentDiskStore()?.saveAsync(s, checksum: requestedChecksum)
+            s.diskPeriod = requestDiskPeriod
+            s.owner = o.sessionOwner
+            keepInPool(s)
+            saveToDisk(s, checksum: requestedChecksum)
         }
         if o.decodeRoutingDiffersFromPrompt && !committed.isEmpty {
             // Reusing these reply rows would make the next answer depend on whether the cache survived. Leave the live

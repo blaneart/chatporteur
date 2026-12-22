@@ -198,6 +198,9 @@ final class NativeDemoBackendTests: XCTestCase {
         XCTAssertTrue(mixed.fastDraftHead && mixed.usePLD && mixed.lowLatencyScheduling)
         XCTAssertFalse(mixed.fastMoEKernel || mixed.adaptiveMTP)
         // speculation off = plain serial decode, no PLD drafts
+        let chat = UUID()
+        XCTAssertEqual(NativeMetalInferenceClient.generationOptions(
+            for: InferenceRequest(messages: msgs, conversationID: chat)).sessionOwner, chat.uuidString)
         let serial = NativeMetalInferenceClient.generationOptions(for: InferenceRequest(messages: msgs, speculative: false))
         XCTAssertFalse(serial.useMTP || serial.usePLD)
     }

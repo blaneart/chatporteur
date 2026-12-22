@@ -22,7 +22,7 @@ public struct LocalServerConfig: Sendable, Equatable {
     public var pingInterval: Double
 
     public init(host: String = "127.0.0.1", port: Int = 8766, autoPickPort: Bool = false, useMTP: Bool = true,
-                usePrefixCache: Bool = true, defaultEffort: ReasoningEffort = .medium, defaultMaxTokens: Int = 4096,
+                usePrefixCache: Bool = true, defaultEffort: ReasoningEffort = .high, defaultMaxTokens: Int = 4096,
                 forceGreedy: Bool = false, logToStderr: Bool = false, pingInterval: Double = 10) {
         self.host = host; self.port = port; self.autoPickPort = autoPickPort; self.useMTP = useMTP
         self.usePrefixCache = usePrefixCache; self.defaultEffort = defaultEffort
@@ -258,6 +258,19 @@ public final class LocalHTTPServer: @unchecked Sendable {
         get { stateLock.withLock { _optionsTransform } }
         set { stateLock.withLock { _optionsTransform = newValue } }
     }
+
+    /// Updates the request defaults in the server's configuration before each request, so a host app's settings apply
+    /// without a restart. What a client asks for explicitly still wins. The address and port can't change.
+    public var configTransform: (@Sendable (inout LocalServerConfig) -> Void)? {
+        get { stateLock.withLock { _configTransform } }
+        set { stateLock.withLock { _configTransform = newValue } }
+    }
+
+    private var requestConfig: LocalServerConfig {
+        var c = config
+        configTransform?(&c)
+        return c
+    }
     /// Optional completion hook `(telemetry, totalCompletedRequests)` for live UI telemetry.
     public var onRequestCompleted: (@Sendable (TelemetrySnapshot, Int) -> Void)? {
         get { stateLock.withLock { _onRequestCompleted } }
@@ -276,6 +289,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
     private var _requestCount = 0
     private var _active: [ObjectIdentifier: HTTPConnection] = [:]
     private var _optionsTransform: (@Sendable (inout GenerationOptions) -> Void)?
+    private var _configTransform: (@Sendable (inout LocalServerConfig) -> Void)?
     private var _onRequestCompleted: (@Sendable (TelemetrySnapshot, Int) -> Void)?
 
     private let acceptQueue = DispatchQueue(label: "chatporteur.http.accept", qos: .userInitiated)
@@ -612,7 +626,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
             "uptime_s": Int(Date().timeIntervalSince(started)), "requests": requestCount,
             "gpu_allocated_gib": Double(e.context.device.currentAllocatedSize) / Double(1 << 30),
             "prefix_cache": [
-                "enabled": config.usePrefixCache, "session_slots": h.sessionSlots,
+                "enabled": requestConfig.usePrefixCache, "session_slots": h.sessionSlots,
                 "max_session_slots": h.maxSessionSlots, "checkpoint_slots": h.checkpointSlots,
                 "rewind_slot": h.hasRewindSlot,
                 "bytes": h.bytes, "live_tokens": h.liveTokens, "live_hits": h.liveHits,
@@ -628,7 +642,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
             let st = e.streamer?.stats
             out["streaming"] = [
                 "enabled": true, "layers": n, "hot_slots": (c?.slots ?? (e.plannedHotSlots * n)) / max(1, n),
-                "cold_slots": e.options.coldSlots ?? e.config.numExpertsPerTok * 8,
+                "cold_slots": e.plannedColdSlots,
                 "total_experts": e.config.nRoutedExperts,
                 "hits": c?.hits ?? 0, "misses": c?.misses ?? 0, "hit_rate": c?.hitRate ?? 0,
                 "promotions": c?.promotions ?? 0, "evictions": c?.evictions ?? 0, "cold_loads": c?.misses ?? 0,
@@ -639,7 +653,8 @@ public final class LocalHTTPServer: @unchecked Sendable {
         return out
     }
 
-    private func prepare(_ p: ParsedChatRequest, engine e: MistralEngine) throws -> (prompt: MultimodalPrompt, options: GenerationOptions)? {
+    private func prepare(_ p: ParsedChatRequest, engine e: MistralEngine,
+                         config: LocalServerConfig) throws -> (prompt: MultimodalPrompt, options: GenerationOptions)? {
         guard let tok = e.tokenizer else { return nil }
         if p.hasImages && !e.supportsVision { throw VisionImageError.visionUnsupported }
         var p = p
@@ -680,6 +695,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
     // MARK: OpenAI
 
     private func chatCompletions(_ r: HTTPRequest, _ c: HTTPConnection) {
+        let config = requestConfig
         let req: ParsedChatRequest
         do { req = try OpenAIAPI.parseRequest(r.body, defaultEffort: config.defaultEffort, defaultMaxTokens: config.defaultMaxTokens) }
         catch { c.respond(400, json: OpenAIAPI.error("\(error)")); return }
@@ -687,7 +703,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
             c.respond(503, json: OpenAIAPI.error("model not loaded")); return
         }
         let prepared: (prompt: MultimodalPrompt, options: GenerationOptions)?
-        do { prepared = try prepare(req, engine: e) }
+        do { prepared = try prepare(req, engine: e, config: config) }
         catch { c.respond(400, json: OpenAIAPI.error("\(error)")); return }
         guard let (prompt, o) = prepared else {
             c.respond(503, json: OpenAIAPI.error("model not loaded")); return
@@ -727,15 +743,17 @@ public final class LocalHTTPServer: @unchecked Sendable {
             if finish == .cancelled && t.generatedTokens == 0 { return }   // the client left before the reply began
             recordCompletion(t, toolCalls: calls)
             if !calls.isEmpty && finish == .eos { finish = .toolCalls }
+            // The last token allowed can complete a stop sequence. The reply then ends there, not at the limit.
+            let reason = OpenAIAPI.finishReason(stop.matched != nil ? .eos : finish)
             if req.stream {
-                var last = OpenAIAPI.chunk(id: id, model: model, created: created, finishReason: OpenAIAPI.finishReason(finish))
+                var last = OpenAIAPI.chunk(id: id, model: model, created: created, finishReason: reason)
                 last["usage"] = OpenAIAPI.usage(t)
                 last["timings"] = OpenAIAPI.timings(t)
                 c.write(OpenAIAPI.sse(last))
                 c.write(OpenAIAPI.done)
             } else {
                 c.respond(200, json: OpenAIAPI.completion(id: id, model: model, created: created, content: content, reasoning: reasoning,
-                                                          toolCalls: calls, finishReason: OpenAIAPI.finishReason(finish), telemetry: t))
+                                                          toolCalls: calls, finishReason: reason, telemetry: t))
             }
         } catch {
             if req.stream { c.write(OpenAIAPI.sse(OpenAIAPI.error("\(error)", type: "server_error"))); c.write(OpenAIAPI.done) }
@@ -746,6 +764,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
     // MARK: Anthropic
 
     private func messages(_ r: HTTPRequest, _ c: HTTPConnection) {
+        let config = requestConfig
         let req: ParsedChatRequest
         do { req = try AnthropicAPI.parseRequest(r.body, defaultEffort: config.defaultEffort, defaultMaxTokens: config.defaultMaxTokens) }
         catch { c.respond(400, json: AnthropicAPI.error("invalid_request_error", "\(error)")); return }
@@ -753,7 +772,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
             c.respond(503, json: AnthropicAPI.error("api_error", "model not loaded")); return
         }
         let prepared: (prompt: MultimodalPrompt, options: GenerationOptions)?
-        do { prepared = try prepare(req, engine: e) }
+        do { prepared = try prepare(req, engine: e, config: config) }
         catch { c.respond(400, json: AnthropicAPI.error("invalid_request_error", "\(error)")); return }
         guard let (prompt, o) = prepared else {
             c.respond(503, json: AnthropicAPI.error("api_error", "model not loaded")); return
@@ -803,7 +822,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
 
     private func countTokens(_ r: HTTPRequest, _ c: HTTPConnection) {
         do {
-            let req = try AnthropicAPI.parseRequest(r.body, defaultEffort: config.defaultEffort)
+            let req = try AnthropicAPI.parseRequest(r.body, defaultEffort: requestConfig.defaultEffort)
             guard let (e, _) = currentEngine(), let tok = e.tokenizer else {
                 c.respond(503, json: AnthropicAPI.error("api_error", "model not loaded")); return
             }

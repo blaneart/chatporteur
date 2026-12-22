@@ -91,7 +91,6 @@ final class Metal3PrefillTests: XCTestCase {
                         let ref = TS.read(outRef, T * kvLen)
                         let got = TS.read(outSmall, T * kvLen)
                         let b0 = kvLen - T
-                        var maxErr: Float = 0
                         for t in 0..<T {
                             let qPos = b0 + t
                             for j in 0..<kvLen {
@@ -101,17 +100,66 @@ final class Metal3PrefillTests: XCTestCase {
                                     XCTAssertEqual(got[k], -Float.infinity,
                                                    "small_t masked H=\(H) K=\(kvLen) T=\(T) split=\(treeSplit) t=\(t) j=\(j)")
                                     XCTAssertEqual(ref[k], -Float.infinity)
-                                } else {
-                                    maxErr = max(maxErr, abs(got[k] - ref[k]))
                                 }
                             }
                         }
-                        XCTAssertLessThan(maxErr, 1e-5,
-                                          "small_t parity H=\(H) K=\(kvLen) T=\(T) split=\(treeSplit) maxErr=\(maxErr)")
+                        XCTAssertEqual(got.map(\.bitPattern), ref.map(\.bitPattern),
+                                       "small_t must be bit-exact H=\(H) K=\(kvLen) T=\(T) split=\(treeSplit)")
                     }
                 }
             }
         }
+    }
+
+    /// The engine scores blocks of 1-7 rows with one kernel and longer ones with another. A token must select the same
+    /// keys whichever block it lands in, or speculative and serial decoding drift apart.
+    func testIndexerKernelsAgreeBitForBitAcrossRowCounts() throws {
+        let D = 128, K = 3000
+        for H in [1, 4, 6, 8] {
+            let kc = TS.buf(TS.randn(K * D, amp: 1, seed: UInt64(900 + H)))
+            for T in [1, 6, 7, 8, 9, 32] {
+                let q = TS.buf(TS.randn(T * H * D, amp: 1, seed: UInt64(910 + H * 40 + T)))
+                let w = TS.buf(TS.randn(T * H, amp: 1, seed: UInt64(920 + H * 40 + T)))
+                let p = IndexerParams(nHeads: UInt32(H), headDim: UInt32(D), kvLen: UInt32(K), qLen: UInt32(T),
+                                      kvStride: UInt32(D), qStride: UInt32(H * D), wStride: UInt32(H),
+                                      wScale: 1 / (Float(D).squareRoot() * Float(H).squareRoot()))
+                let ref = TS.zeros(T * K), fast = TS.zeros(T * K)
+                try ctx.run { e in
+                    try e.indexerScores(q: q, keys: kc, weights: w, out: ref, params: p)
+                    if T < 8 {
+                        try e.indexerScoresSmallT(q: q, keys: kc, weights: w, out: fast, params: p)
+                    } else {
+                        try e.indexerScoresTiled(q: q, keys: kc, weights: w, out: fast, params: p)
+                    }
+                }
+                XCTAssertEqual(TS.read(fast, T * K).map(\.bitPattern), TS.read(ref, T * K).map(\.bitPattern), "H=\(H) T=\(T)")
+            }
+        }
+    }
+
+    /// Two keys tie at the top-k cutoff in the reference order, but not if heads 1 and 5 are added together first.
+    func testSmallTIndexerSelectsTheReferenceKeyOnATie() throws {
+        let dim = 128, heads = 8, count = 4096, topK = 2048
+        var q = [Float](repeating: 0, count: heads * dim)
+        for h in 0..<heads { q[h * dim + h] = 1 }
+        var keys = [Float](repeating: 0, count: count * dim)
+        for j in 0..<(topK - 1) { keys[j * dim] = 2 }
+        keys[(topK - 1) * dim] = 1
+        keys[topK * dim] = 1
+        keys[topK * dim + 1] = 0x1.8p-25
+        keys[topK * dim + 5] = 0x1.8p-25
+        let query = TS.buf(q), kc = TS.buf(keys), weights = TS.buf([Float](repeating: 32, count: heads))
+        let scalar = TS.zeros(count), fast = TS.zeros(count), a = TS.zeros(topK), b = TS.zeros(topK)
+        let p = IndexerParams(nHeads: UInt32(heads), headDim: UInt32(dim), kvLen: UInt32(count), qLen: 1,
+                              kvStride: UInt32(dim), qStride: UInt32(heads * dim), wStride: UInt32(heads),
+                              wScale: 1 / (Float(dim).squareRoot() * Float(heads).squareRoot()))
+        try ctx.run { e in
+            try e.indexerScores(q: query, keys: kc, weights: weights, out: scalar, params: p)
+            try e.indexerScoresSmallT(q: query, keys: kc, weights: weights, out: fast, params: p)
+            try e.indexerTopKRadix(scores: scalar, outSel: a, rows: 1, kvLen: count, topK: topK)
+            try e.indexerTopKRadix(scores: fast, outSel: b, rows: 1, kvLen: count, topK: topK)
+        }
+        XCTAssertEqual(TS.readI32(b, topK), TS.readI32(a, topK))
     }
 
     func testSimdgroupSparseAndDenseMQAMatchesScalarAndBenchmarks() throws {

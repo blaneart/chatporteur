@@ -49,6 +49,9 @@ public struct GenerationOptions: Sendable {
     /// Optional token offsets inside the prompt at which to capture sparse interior `.checkpoint` snapshots
     /// (for example, the end of a shared system + tools prefix).
     public var checkpointPositions: [Int] = []
+    /// Chat this request belongs to. What is saved for it can later be deleted with `MistralEngine.forgetSessions(owner:)`.
+    /// Nil for API clients.
+    public var sessionOwner: String?
     /// Shortcut-MoE async GPU+NVMe overlap: hoist router + start cold `pread`s before GDP/MQA attention & shared experts.
     /// 100% zero-loss (bit-exact with serial execution).
     public var asyncExpertOverlap: Bool = true

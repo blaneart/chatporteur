@@ -47,6 +47,7 @@ struct ChatporteurApp: App {
                 .frame(minWidth: 1008, minHeight: 620)
                 .onAppear {
                     delegate.state = state
+                    state.pruneDiskSessionCache()
                     appearanceMode.apply()
                 }
                 .onChange(of: appearanceModeRaw) { _, _ in

@@ -5,8 +5,12 @@ public enum TokenizerError: Error, CustomStringConvertible {
     public var description: String { switch self { case .load(let s): return "tokenizer: \(s)" } }
 }
 
+/// Mistral 5 documents `low`, `high` (the default) and `max`.
 public enum ReasoningEffort: String, Sendable, CaseIterable, Codable {
-    case none, low, medium, high
+    case none, low, high, max
+    /// Not a documented level. The template passes any label through, so the CLI keeps it to reproduce benchmark runs
+    /// recorded with it. The app and the API use `.high` in its place.
+    case medium
 
     /// Value written into `[MODEL_SETTINGS]` (the official template maps none/minimal -> low).
     public var templateValue: String { self == .none ? "low" : rawValue }

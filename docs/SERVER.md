@@ -29,7 +29,8 @@ swift/.build/release/chatporteur-swift serve models/nemochonk-nano-oq2e \
 ```
 
 For Flash, `serve` auto-detects an embedded `packed_experts/manifest.json`
-(and still accepts `--packed-experts` to override the path). It also supports
+(and still accepts `--packed-experts` to override the path, as long as the pack
+[belongs to the model](DESIGN.md#streaming-flash-from-ssd)). It also supports
 `--ram-budget <GB>`, `--early-boost <F>`, and `--flash-turbo` (experimental
 approximate mode) to match `generate`.
 
@@ -101,6 +102,10 @@ These apply to the local API server.
   a tool call, so the model skips reasoning. Naming a tool that isn't in the
   request returns HTTP 400. So does requiring one of Anthropic's own server
   tools, such as `web_search`, which can't run here.
+- **Reasoning effort.** The models document `low`, `high` and `max`, and default
+  to `high`. `reasoning_effort` accepts those names. `medium` becomes `high`,
+  `xhigh` becomes `max`, and `none` or `minimal` become `low`. An Anthropic
+  thinking budget below 4,096 tokens selects `low`, a larger one `high`.
 - **Context window.** `serve` defaults to 65,536 tokens for resident Nano and
   32,768 when experts stream from the SSD. Change it with `--max-context`.
 - **Long prompts.** A prompt that doesn't fit the context window returns HTTP

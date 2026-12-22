@@ -3,16 +3,21 @@ import ChatporteurCore
 
 // MARK: - Settings enums
 
-/// No "off" level: the Mistral 5 models always reason (the official template maps none/minimal -> low).
+/// The levels Mistral 5 documents. No "off": the models always reason (the official template maps none/minimal -> low).
 public enum ReasoningEffortLevel: String, Codable, CaseIterable, Sendable, Identifiable {
-    case low, medium, high
+    case low, high, max
     public var id: String { rawValue }
     public var label: String {
-        switch self { case .low: return "Low"; case .medium: return "Med"; case .high: return "High" }
+        switch self { case .low: return "Low"; case .high: return "High"; case .max: return "Max" }
     }
-    /// Parses a persisted value; legacy "none" (the removed Off option) maps to `.low`.
+    /// Parses a persisted value. Removed options map to the nearest documented level: "none" to `.low` and "medium",
+    /// the old default, to `.high`, the documented one.
     public init?(stored s: String) {
-        if s == "none" { self = .low } else { self.init(rawValue: s) }
+        switch s {
+        case "none": self = .low
+        case "medium": self = .high
+        default: self.init(rawValue: s)
+        }
     }
     /// Value for the Mistral 5 chat template.
     public var templateValue: String { rawValue }
@@ -266,15 +271,19 @@ public struct BackendConfiguration: Sendable, Equatable {
     public var diskSessionCacheEnabled: Bool
     /// Disk session cache cap in bytes (LRU eviction).
     public var diskSessionCacheMaxBytes: Int
+    /// Folder of the disk session cache (nil: the default one).
+    public var diskSessionCacheDirectory: String?
 
     public init(modelPath: String, packedExpertsPath: String? = nil, ramBudgetGB: Double? = nil,
                 maxContext: Int = 32_768, demoMode: Bool = false,
                 diskSessionCacheEnabled: Bool = false,
-                diskSessionCacheMaxBytes: Int = 8 * 1_073_741_824) {
+                diskSessionCacheMaxBytes: Int = 8 * 1_073_741_824,
+                diskSessionCacheDirectory: String? = nil) {
         self.modelPath = modelPath; self.packedExpertsPath = packedExpertsPath
         self.ramBudgetGB = ramBudgetGB; self.maxContext = maxContext; self.demoMode = demoMode
         self.diskSessionCacheEnabled = diskSessionCacheEnabled
         self.diskSessionCacheMaxBytes = diskSessionCacheMaxBytes
+        self.diskSessionCacheDirectory = diskSessionCacheDirectory
     }
 
     /// Look for a local checkpoint when launched from dist/, SwiftPM, or an installed app.
@@ -381,13 +390,17 @@ public struct InferenceRequest: Sendable, Equatable {
     public var maxTokens: Int
     public var speculative: Bool
     public var optimizations: ZeroLossOptimizations
+    /// Chat this turn belongs to, so its saved sessions can be deleted together with it.
+    public var conversationID: UUID?
 
-    public init(messages: [PromptMessage], reasoningEffort: ReasoningEffortLevel = .medium, temperature: Double = 0,
+    public init(messages: [PromptMessage], reasoningEffort: ReasoningEffortLevel = .high, temperature: Double = 0,
                 topP: Double = 1.0, repetitionPenalty: Double = 1.0, loopBreaker: Bool = true,
-                maxTokens: Int = 1024, speculative: Bool = true, optimizations: ZeroLossOptimizations = .allOn) {
+                maxTokens: Int = 1024, speculative: Bool = true, optimizations: ZeroLossOptimizations = .allOn,
+                conversationID: UUID? = nil) {
         self.messages = messages; self.reasoningEffort = reasoningEffort; self.temperature = temperature
         self.topP = topP; self.repetitionPenalty = repetitionPenalty; self.loopBreaker = loopBreaker
         self.maxTokens = maxTokens; self.speculative = speculative; self.optimizations = optimizations
+        self.conversationID = conversationID
     }
 }
 
@@ -462,6 +475,7 @@ public actor NativeMetalInferenceClient: InferenceBackend {
         o.maxContext = max(1024, c.maxContext)
         o.diskSessionCacheEnabled = c.diskSessionCacheEnabled
         o.diskSessionCacheMaxBytes = c.diskSessionCacheMaxBytes
+        o.diskSessionCacheDirectory = c.diskSessionCacheDirectory
         if let p = c.packedExpertsPath, !p.isEmpty {
             o.packedExpertsDirectory = p
             o.ramBudgetGB = c.ramBudgetGB
@@ -533,6 +547,7 @@ public actor NativeMetalInferenceClient: InferenceBackend {
         // "Speculative MTP + PLD" off means plain serial decode: no prompt-lookup or self-spec drafts either.
         if !r.speculative { o.usePLD = false; o.selfSpeculate = false }
         o.telemetryInterval = 8
+        o.sessionOwner = r.conversationID?.uuidString
         return o
     }
 

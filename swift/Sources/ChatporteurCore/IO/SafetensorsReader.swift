@@ -71,6 +71,8 @@ public final class MappedShard: @unchecked Sendable {
     public let mappedLength: Int
     public let fileLength: Int
     public let headerLength: Int
+    /// `FileStamp` of the mapped file when it was opened.
+    let stamp: String
     private var gpuBuffer: MTLBuffer?
     private let lock = NSLock()
 
@@ -82,6 +84,7 @@ public final class MappedShard: @unchecked Sendable {
         var st = stat()
         guard fstat(fd, &st) == 0 else { throw SafetensorsError.io("fstat \(path)") }
         fileLength = Int(st.st_size)
+        stamp = FileStamp.of(st, path: path)
         guard fileLength >= 8 else { throw SafetensorsError.badHeader("\(path) too small") }
         let ps = MetalContext.pageSize
         mappedLength = (fileLength + ps - 1) / ps * ps
@@ -129,22 +132,12 @@ public final class MappedShard: @unchecked Sendable {
     /// Read `count` bytes at absolute file `offset` into `dst` (uncached `pread`, so the copy does not also
     /// leave the source pages in the unified-memory file cache).
     public func read(into dst: UnsafeMutableRawPointer, offset: Int, count: Int) throws {
-        let fd = open(path, O_RDONLY)
-        guard fd >= 0 else { throw SafetensorsError.io("open \(path): \(String(cString: strerror(errno)))") }
-        defer { close(fd) }
-        _ = fcntl(fd, F_NOCACHE, 1)
-        var done = 0
-        while done < count {
-            let n = pread(fd, dst + done, min(count - done, 1 << 28), off_t(offset + done))
-            if n < 0 && errno == EINTR { continue }
-            guard n > 0 else { throw SafetensorsError.io("pread \(path) @\(offset + done): \(n < 0 ? String(cString: strerror(errno)) : "EOF")") }
-            done += n
-        }
+        try readUncached(path, offset: offset, count: count, into: dst)
     }
 }
 
 /// Zero-copy safetensors reader: single file or multi-shard `model.safetensors.index.json` checkpoints.
-public final class SafetensorsReader: @unchecked Sendable {
+public final class SafetensorsReader: TensorSource, @unchecked Sendable {
     public static let visionPrefixes = ["vision_tower.", "multi_modal_projector.",
                                         "language_model.vision_tower.", "model.vision_tower."]
 
@@ -261,11 +254,26 @@ public final class SafetensorsReader: @unchecked Sendable {
     }
 
     public var tensorNames: [String] { tensors.keys.sorted() }
+    /// Every file this checkpoint reads tensors from, vision weights included.
+    public var files: [String] { Set(shards.values.map(\.path) + visionShardPaths.values).sorted() }
     public var totalBytes: Int { tensors.values.reduce(0) { $0 + $1.byteCount } }
 
     public func info(_ name: String) throws -> TensorInfo {
         guard let t = tensors[name] else { throw SafetensorsError.missingTensor(name) }
         return t
+    }
+
+    public func tensorShape(_ name: String) -> (dtype: TensorDType, shape: [Int])? {
+        tensors[name].map { ($0.dtype, $0.shape) }
+    }
+
+    public func readBytes(_ name: String, offset: Int, count: Int, into dst: UnsafeMutableRawPointer) throws {
+        let t = try info(name)
+        guard let shard = shards[t.shard] else { throw SafetensorsError.io("shard \(t.shard) not mapped") }
+        guard offset >= 0, count >= 0, offset + count <= t.byteCount else {
+            throw SafetensorsError.io("\(name): bytes \(offset)..<\(offset + count) are outside the tensor")
+        }
+        try shard.read(into: dst, offset: t.fileOffset + offset, count: count)
     }
 
     /// Raw host pointer to a tensor's bytes (inside the mmap).

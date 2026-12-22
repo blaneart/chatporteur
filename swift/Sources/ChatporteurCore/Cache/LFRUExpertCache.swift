@@ -141,6 +141,17 @@ public final class LFRUExpertCache: @unchecked Sendable {
         return victim
     }
 
+    /// Empty slot `s` because its contents are unknown. Returns the expert it was assigned to (-1 = none).
+    @discardableResult
+    public func invalidate(slot s: Int) -> Int {
+        let e = expert(in: s)
+        if e >= 0 {
+            slotToExpert[s] = -1
+            expertToSlot[e] = -1
+        }
+        return e
+    }
+
     /// One routing step over UNIQUE expert ids (optional per-expert token `counts` weights multi-token prefill chunks;
     /// `forcePromote` bypasses the +4 hysteresis gate during prefill/topic warming so a new prompt's experts immediately
     /// claim cold tail slots while preserving higher-heat global core slots).
@@ -254,6 +265,9 @@ public final class StreamedExpertLayer: @unchecked Sendable {
     /// Per-hot-slot atomic hit accumulator written on GPU during zero-sync decode (folded back into LFRU on CPU).
     public let slotHitsBuffer: MTLBuffer
     private var residentCount = 0
+    /// Hot slots the latest plan assigned to new experts. The cache lists those experts as resident before their bytes
+    /// arrive, so a load that fails must be followed by `discardLatestPromotions`.
+    private var promotedSlots: [Int] = []
 
     public init(context: MetalContext, streamer: PreadExpertStreamer, layer: Int, hotSlots: Int, coldSlots: Int,
                 decayInterval: Int = 512, sharedColdSlab: SharedColdSlab? = nil) throws {
@@ -303,6 +317,43 @@ public final class StreamedExpertLayer: @unchecked Sendable {
     private func setSlotLUT(_ expert: Int, slot: Int32) {
         guard expert >= 0 && expert < cache.numExperts else { return }
         slotLUTBuffer.contents().assumingMemoryBound(to: Int32.self)[expert] = slot
+    }
+
+    /// Publish the slots a cache access just reassigned.
+    private func recordPromotions(_ access: LFRUExpertCache.AccessResult, of experts: [Int]) {
+        promotedSlots.removeAll(keepingCapacity: true)
+        for (i, e) in experts.enumerated() where access.promoted[i] >= 0 {
+            if access.evicted[i] >= 0 {
+                setSlotLUT(Int(access.evicted[i]), slot: -1)
+            } else {
+                residentCount += 1
+            }
+            setSlotLUT(e, slot: access.promoted[i])
+            promotedSlots.append(Int(access.promoted[i]))
+        }
+    }
+
+    /// Forget every expert the latest plan promoted, because loading them failed: their slots may hold old, partial or no
+    /// data. Call it only once no read is still writing into the slab.
+    public func discardLatestPromotions() {
+        for s in promotedSlots {
+            let e = cache.invalidate(slot: s)
+            guard e >= 0 else { continue }
+            setSlotLUT(e, slot: -1)
+            residentCount -= 1
+        }
+        promotedSlots.removeAll(keepingCapacity: true)
+    }
+
+    /// Run the reads of the latest plan. If one fails, nothing that plan promoted stays resident.
+    public func load(_ jobs: [PreadExpertStreamer.LoadJob]) throws {
+        guard !jobs.isEmpty else { return }
+        do {
+            try streamer.load(layer: layerIdx, jobs: jobs, hotSlab: slab, coldSlab: sharedColdSlab)
+        } catch {
+            discardLatestPromotions()
+            throw error
+        }
     }
 
     /// Count of unique active experts (`scores == nil || scores[i] != 0`) NOT currently resident in the LFRU hot tier.
@@ -384,6 +435,7 @@ public final class StreamedExpertLayer: @unchecked Sendable {
             counts = occ
         }
         let res = cache.access(orderedUnique, counts: counts, forcePromote: forcePromote)
+        recordPromotions(res, of: orderedUnique)
         var mapping: [Int: Int32] = [:]
         var jobs: [PreadExpertStreamer.LoadJob] = []
         var deferredPromotes: [(expert: Int, hotSlot: Int, coldSlot: Int)] = []
@@ -404,16 +456,11 @@ public final class StreamedExpertLayer: @unchecked Sendable {
                 } else {
                     jobs.append(.init(expert: e, slot: s, isCold: false))
                 }
-                if res.evicted[i] >= 0 {
-                    setSlotLUT(Int(res.evicted[i]), slot: -1)
-                } else {
-                    residentCount += 1
-                }
-                setSlotLUT(e, slot: Int32(s))
             } else if let pfSlot = prefetchedReady[e] ?? prefetchedInFlight[e], useShared {
                 mapping[e] = Int32(hotSlots + pfSlot)
             } else {
                 guard cold < effectiveColdCap else {
+                    discardLatestPromotions()
                     throw SafetensorsError.io("layer \(layerIdx): more cold misses than \(effectiveColdCap) staging slots")
                 }
                 let globalSlot = hotSlots + cold
@@ -502,6 +549,7 @@ public final class StreamedExpertLayer: @unchecked Sendable {
         }
 
         let res = cache.access(orderedUnique, counts: counts, forcePromote: forcePromote)
+        recordPromotions(res, of: orderedUnique)
         var hotMapping: [Int: Int32] = [:]
         hotMapping.reserveCapacity(orderedUnique.count)
         var hotJobs: [PreadExpertStreamer.LoadJob] = []
@@ -513,12 +561,6 @@ public final class StreamedExpertLayer: @unchecked Sendable {
                 let s = Int(res.promoted[i])
                 hotMapping[e] = Int32(s)
                 hotJobs.append(.init(expert: e, slot: s, isCold: false))
-                if res.evicted[i] >= 0 {
-                    setSlotLUT(Int(res.evicted[i]), slot: -1)
-                } else {
-                    residentCount += 1
-                }
-                setSlotLUT(e, slot: Int32(s))
             } else {
                 coldMisses.append(e)
             }
@@ -571,9 +613,7 @@ public final class StreamedExpertLayer: @unchecked Sendable {
     /// Map routed expert ids to slab slots, streaming every miss synchronously.
     public func resolve(expertIds: [Int32], scores: [Float]? = nil, forcePromote: Bool = false) throws -> [Int32] {
         let (mapped, jobs) = try planResolve(expertIds: expertIds, scores: scores, forcePromote: forcePromote)
-        if !jobs.isEmpty {
-            try streamer.load(layer: layerIdx, jobs: jobs, hotSlab: slab, coldSlab: sharedColdSlab)
-        }
+        try load(jobs)
         return mapped
     }
 
@@ -592,20 +632,23 @@ public final class StreamedExpertLayer: @unchecked Sendable {
         let pick = Array(experts.filter { $0 >= 0 && $0 < cache.numExperts }.prefix(hotSlots))
         guard !pick.isEmpty else { return }
         var jobs: [PreadExpertStreamer.LoadJob] = []
+        var heats: [UInt32] = []
+        var seen = Set<Int>()
         var slot = 0
         for (idx, e) in pick.enumerated() {
-            if cache.slot(of: e) >= 0 { continue }
+            if cache.slot(of: e) >= 0 || !seen.insert(e).inserted { continue }
             while slot < hotSlots && cache.expert(in: slot) >= 0 { slot += 1 }
             guard slot < hotSlots else { break }
-            let initHeat = UInt32(max(1, 8 - (idx * 7) / max(1, pick.count - 1)))
-            _ = cache.insert(expert: e, slot: slot, initialHeat: initHeat)
-            setSlotLUT(e, slot: Int32(slot))
-            residentCount += 1
+            heats.append(UInt32(max(1, 8 - (idx * 7) / max(1, pick.count - 1))))
             jobs.append(.init(expert: e, slot: slot, isCold: false))
             slot += 1
         }
-        if !jobs.isEmpty {
-            try streamer.load(layer: layerIdx, jobs: jobs, hotSlab: slab, coldSlab: nil)
+        guard !jobs.isEmpty else { return }
+        try streamer.load(layer: layerIdx, jobs: jobs, hotSlab: slab, coldSlab: nil)
+        for (job, heat) in zip(jobs, heats) {
+            _ = cache.insert(expert: job.expert, slot: job.slot, initialHeat: heat)
+            setSlotLUT(job.expert, slot: Int32(job.slot))
+            residentCount += 1
         }
     }
 }

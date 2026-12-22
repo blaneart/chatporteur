@@ -499,6 +499,12 @@ final class IOTests: XCTestCase {
             prefetchedInFlight: [:], coldCap: pf.fallbackSlots)
         XCTAssertEqual(plan.jobs.filter(\.isCold).count, 26)
         XCTAssertTrue(plan.jobs.allSatisfy { !$0.isCold || $0.slot < pf.fallbackSlots })
+
+        // A plan that doesn't fit loads nothing, so none of its experts may count as resident.
+        let small = try StreamedExpertLayer(context: TS.ctx, streamer: st, layer: 0, hotSlots: 2, coldSlots: 3)
+        XCTAssertThrowsError(try small.planResolve(expertIds: (0..<6).map(Int32.init)))
+        XCTAssertEqual(small.residentExpertsByHeat(), [])
+        XCTAssertEqual(small.warmFraction, 0)
     }
 }
 

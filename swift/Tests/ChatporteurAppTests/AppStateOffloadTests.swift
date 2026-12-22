@@ -417,7 +417,7 @@ final class AppStateOffloadTests: XCTestCase {
         let s = AppState(store: store, defaults: UserDefaults(suiteName: suite)!, sampleMemory: false) { MockBackend() }
         s.nativeDemoMode = false
         s.modelPath = testNanoModelDirectory
-        s.reasoningEffort = .medium
+        s.reasoningEffort = .max
         s.systemPrompt = ""
 
         // 1. Empty chat + unsent draft
@@ -426,14 +426,14 @@ final class AppStateOffloadTests: XCTestCase {
         XCTAssertTrue(u1.isExact)
         XCTAssertEqual(u1.conversationTokens, 0)
         XCTAssertEqual(u1.usedTokens,
-                       tok.encodeChat([.user("Write an actor in Swift 6")], reasoningEffort: .medium).count)
+                       tok.encodeChat([.user("Write an actor in Swift 6")], reasoningEffort: .max).count)
 
         // 2. System prompt + unsent draft
         s.systemPrompt = "Be concise and accurate."
         let u2 = s.computeContextUsage(tokenizer: tok, config: cfg)
         XCTAssertEqual(u2.usedTokens,
                        tok.encodeChat([.system("Be concise and accurate."),
-                                       .user("Write an actor in Swift 6")], reasoningEffort: .medium).count)
+                                       .user("Write an actor in Swift 6")], reasoningEffort: .max).count)
 
         // 3. Multi-turn multimodal history + unsent multimodal follow-up draft
         let png1 = makePNG(w: 56, h: 28)
@@ -530,7 +530,7 @@ final class AppStateOffloadTests: XCTestCase {
         XCTAssertFalse(make().diskSessionCacheEnabled)
     }
 
-    func testClearDiskSessionCacheEmptiesDirectoryAndResetsCounters() throws {
+    func testClearDiskSessionCacheEmptiesDirectoryAndResetsCounters() async throws {
         let suite = "AppStateOffloadTests.diskClear.\(UUID().uuidString)"
         let storeDir = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
         let cacheDir = FileManager.default.temporaryDirectory.appendingPathComponent(suite + ".cache", isDirectory: true)
@@ -556,7 +556,7 @@ final class AppStateOffloadTests: XCTestCase {
         XCTAssertEqual(s.diskSessionCacheEntries, 1)
         XCTAssertEqual(s.diskSessionCacheBytes, payload.count)
 
-        s.clearDiskSessionCache()
+        await s.clearDiskSessionCache().value
         XCTAssertEqual(s.diskSessionCacheEntries, 0)
         XCTAssertEqual(s.diskSessionCacheBytes, 0)
         XCTAssertFalse(FileManager.default.fileExists(atPath: entryFile.path))

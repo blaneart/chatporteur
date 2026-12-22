@@ -68,7 +68,20 @@ Rolling back a draft therefore requires restoring recurrent state as well as
 the attention cache. The [Metal kernels](../swift/Sources/ChatporteurCore/Metal/MistralShaders.metal)
 handle the recurrent updates, quantized projections and expert reductions.
 Across turns, the [session cache](../swift/Sources/ChatporteurCore/Cache/HotSessionCache.swift)
-can reuse a matching token prefix.
+can reuse a matching token prefix. With the optional
+[disk cache](../swift/Sources/ChatporteurCore/Cache/DiskSessionStore.swift) on,
+it takes whichever saved prefix is longer, in memory or on the SSD. Saved
+sessions are filed under a fingerprint of the learned weights, so another
+revision of the same model never picks them up. Clearing the disk cache or
+switching it on also covers chats still held in memory: they are saved only if
+you continue them. The app and `serve` can share the folder. They lock it while
+updating its manifest, and the size limit applies to the total.
+
+On disk, full pages of the attention cache go into page files that later turns of
+the same chat refer to, so each save writes only the new part. The latest turn
+replaces earlier ones. Loading maps the files instead of copying them first.
+Deleting a chat in the app deletes its saved sessions, and switching the disk
+cache off deletes all of them.
 
 - **Fused in-register GDP replay and ping-pong state.** Recurrent Gated
   DeltaProduct layers (`gdp_t1_impl` and `gdp_conv1d_silu` in
@@ -118,7 +131,9 @@ The packed files are required for inference.
 
 A [cache](../swift/Sources/ChatporteurCore/Cache/LFRUExpertCache.swift)
 tracks both frequency and recency, and the [reader](../swift/Sources/ChatporteurCore/IO/PreadExpertStreamer.swift)
-fetches missing experts from storage.
+fetches missing experts from storage. If a read fails, the reply stops with an
+error and the affected cache slots are emptied, so the next request reads those
+experts again.
 Flash shares a 104-slot staging buffer for incoming reads across the 36 layers,
 and processes cold prompt chunks in 32-row waves (`planResolveWaves`) so large
 miss batches stay batched rather than falling back to serial 1-row reads. The
@@ -141,6 +156,20 @@ For Nano, packing all 28 layers writes about 26.25 GiB alongside the original
 checkpoint. The writer checks the target volume first. Only the original Nano
 checkpoint can regenerate its cache. Flash stores the experts themselves in
 `packed_experts/`, so the app disables cache deletion for Flash.
+
+Before a pack replaces the checkpoint's own experts, the engine
+[compares the two](../swift/Sources/ChatporteurCore/IO/CheckpointIdentity.swift)
+and refuses a pack made from other weights. Samples of up to 64 experts per layer
+find a pack of another model at once. They can miss a change to a few experts, so
+`verified.json` in the pack folder records the size and times of the files that
+matched. If any of them changed, or the pack is older than this record, the
+affected layers are compared byte for byte at the next load. Flash
+has no second copy to compare with, so its pack must be the `packed_experts/`
+folder inside the model folder (a symbolic link works) or name that model folder
+as its source. The samples and the fingerprint add 0.1 to 0.2 seconds to loading.
+
+Packing again after the checkpoint changed first deletes the outdated layer
+files, so the new pack fits where the old one was.
 
 A lower memory budget can mean more reads and lower throughput. Measure the
 cache hit rate and I/O time in the inspector before comparing settings.

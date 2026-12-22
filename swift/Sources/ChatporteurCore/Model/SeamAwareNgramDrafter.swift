@@ -57,7 +57,8 @@ public final class SeamAwareNgramDrafter: @unchecked Sendable {
         for t in tokens { history.append(Int32(truncatingIfNeeded: t)) }
         // Python indexes end positions [max(min_n, old_len), new_len): the newest token is indexed only once
         // something follows it, so a proposal source always has at least one continuation token.
-        for end in max(minN, old)..<history.count { indexAt(end) }
+        let first = max(minN, old)
+        if first < history.count { for end in first..<history.count { indexAt(end) } }
     }
 
     private func indexAt(_ end: Int) {

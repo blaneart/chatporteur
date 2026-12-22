@@ -121,6 +121,91 @@ final class APIRequestHandlingTests: XCTestCase {
         XCTAssertEqual(bad.status, 400)
     }
 
+    /// The token limit and the stop sequence are reached together. The stop is why the text ends where it does.
+    func testStopOnTheLastAllowedTokenIsReportedAsAStop() async throws {
+        func choice(_ r: [String: Any]) -> (text: String, reason: String?) {
+            let c = (r["choices"] as? [[String: Any]])?.first
+            return ((c?["message"] as? [String: Any])?["content"] as? String ?? "", c?["finish_reason"] as? String)
+        }
+        var tested = false
+        for limit in 3...20 {
+            let whole = choice(try await post(chatPath, body("hi", ["max_tokens": limit])).json)
+            guard whole.reason == "length", let last = whole.text.last, last.isASCII, !last.isWhitespace,
+                  whole.text.firstIndex(of: last) == whole.text.index(before: whole.text.endIndex) else { continue }
+            tested = true
+            let extra: [String: Any] = ["max_tokens": limit, "stop": String(last)]
+            let stopped = choice(try await post(chatPath, body("hi", extra)).json)
+            XCTAssertEqual(stopped.text, String(whole.text.dropLast()))
+            XCTAssertEqual(stopped.reason, "stop", "limit \(limit)")
+            let stream = try await post(chatPath, body("hi", extra.merging(["stream": true]) { $1 }))
+            XCTAssertTrue(stream.text.contains(#""finish_reason":"stop""#), stream.text)
+            XCTAssertFalse(stream.text.contains(#""finish_reason":"length""#), stream.text)
+        }
+        XCTAssertTrue(tested, "no reply ended in a new printable character")
+    }
+
+    // MARK: Defaults and health
+
+    func testRequestDefaultsFollowTheHostsSettings() async throws {
+        final class Settings: @unchecked Sendable {
+            let lock = NSLock()
+            var config = LocalServerConfig()
+        }
+        let settings = Settings()
+        func set(_ effort: ReasoningEffort, mtp: Bool, maxTokens: Int) {
+            settings.lock.withLock {
+                settings.config.defaultEffort = effort; settings.config.useMTP = mtp; settings.config.defaultMaxTokens = maxTokens
+            }
+        }
+        server.configTransform = { c in
+            settings.lock.withLock {
+                c.defaultEffort = settings.config.defaultEffort
+                c.useMTP = settings.config.useMTP
+                c.defaultMaxTokens = settings.config.defaultMaxTokens
+            }
+        }
+        func ask(_ extra: [String: Any] = [:]) async throws -> (prompt: Int, drafted: Int, tokens: Int) {
+            var b = body("hello", extra)
+            b["max_tokens"] = nil
+            let r = try await post(chatPath, b).json
+            let t = try XCTUnwrap(r["timings"] as? [String: Any], "\(r)")
+            return (t["prompt_tokens"] as! Int, t["proposed_draft_tokens"] as! Int, t["generated_tokens"] as! Int)
+        }
+        set(.low, mtp: false, maxTokens: 12)
+        let low = try await ask()
+        XCTAssertLessThanOrEqual(low.tokens, 12)
+        set(.high, mtp: true, maxTokens: 24)
+        let high = try await ask()
+        XCTAssertEqual(high.prompt, low.prompt + 1, "\"high\" is one letter longer than \"low\"")
+        XCTAssertGreaterThan(high.drafted, low.drafted)
+        XCTAssertGreaterThan(high.tokens, 12)
+        let explicit = try await ask(["reasoning_effort": "low", "speculative": false])
+        XCTAssertEqual(explicit.prompt, low.prompt)
+        XCTAssertEqual(explicit.drafted, 0)
+    }
+
+    func testHealthReportsTheStagingSlotsInUse() throws {
+        let cfg = MistralModelConfig.synthetic(pattern: "M-M*EME*E", hidden: 256, vocab: 512, experts: 64, topK: 4)
+        let model = directory + "/model"
+        try FileManager.default.createDirectory(atPath: model, withIntermediateDirectories: true)
+        try SyntheticCheckpoint.build(config: cfg, context: try MetalContext.shared(), seed: 3)
+            .writeSafetensors(path: model + "/model.safetensors")
+        try PackedExpertsWriter.packCheckpoint(modelDirectory: model, to: model + "/packed")
+        var o = EngineOptions()
+        o.maxContext = 512
+        o.maxBatchRows = 4
+        o.hotSlots = 6
+        o.packedExpertsDirectory = model + "/packed"
+        let streamed = try MistralEngine.load(reader: SafetensorsReader(path: model), config: cfg, options: o,
+                                              context: try MetalContext.shared())
+        defer { streamed.releaseResources() }
+        server.attach(streamed, name: "streamed")
+        let slots = (server.health()["streaming"] as? [String: Any])?["cold_slots"] as? Int
+        XCTAssertEqual(slots, streamed.plannedColdSlots)
+        XCTAssertEqual(slots, 16)
+        server.attach(engine, name: "tiny")
+    }
+
     // MARK: Tool choice
 
     private let openAITools: [[String: Any]] = [["type": "function", "function": ["name": "f", "parameters": [:]]]]

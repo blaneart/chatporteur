@@ -44,16 +44,14 @@ private final class SnapshotPageID: @unchecked Sendable {
 
 /// Immutable append-only KV page shared by reference across prefix-related snapshots.
 final class SnapshotPage: @unchecked Sendable {
-    let id: UInt64
+    let id = SnapshotPageID.next()
     let data: Data
+    /// True for full KV pages, which later snapshots of the conversation reuse. `DiskSessionStore` writes them once.
+    let isShareable: Bool
 
-    init(id: UInt64, data: Data) {
-        self.id = id
+    init(data: Data, isShareable: Bool = false) {
         self.data = data
-    }
-
-    convenience init(data: Data) {
-        self.init(id: SnapshotPageID.next(), data: data)
+        self.isShareable = isShareable
     }
 }
 
@@ -106,6 +104,11 @@ public struct SessionSnapshot: Sendable {
     /// Flattened view of `pagedBlobs` for backwards compatibility and `.m5session` serialization.
     var blobs: [Data] { pagedBlobs.map(\.flatData) }
     public var lastUsed: UInt64 = 0
+    /// Which period of the disk cache this state was made in. Clearing the cache or switching it on starts a new one, and
+    /// nothing from an earlier period is written to disk (see `MistralEngine.saveToDisk`).
+    var diskPeriod: UInt64 = 0
+    /// Chat it was made for (`GenerationOptions.sessionOwner`).
+    var owner: String?
 
     public init(kind: Kind, tokens: [Int], mediaSpans: [MediaSpan] = [], mtpPosition: Int, mtpAligned: Bool,
                 blobs: [Data], lastUsed: UInt64 = 0) {
@@ -363,6 +366,14 @@ public final class HotSessionPool: @unchecked Sendable {
 
     public var rewindTokens: [Int]? { lock.lock(); defer { lock.unlock() }; return rewind?.tokens }
     public var rewindMediaSpans: [MediaSpan]? { lock.lock(); defer { lock.unlock() }; return rewind?.mediaSpans }
+
+    /// Drop everything made for one chat, without reporting it to `onEvict`.
+    func remove(owner: String) {
+        lock.lock(); defer { lock.unlock() }
+        sessions.removeAll { $0.owner == owner }
+        checkpoints.removeAll { $0.owner == owner }
+        if rewind?.owner == owner { rewind = nil }
+    }
 
     public func removeAll() {
         lock.lock(); defer { lock.unlock() }

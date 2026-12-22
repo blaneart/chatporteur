@@ -445,12 +445,7 @@ final class FlashOqh2Tests: XCTestCase {
             try e.indexerScoresTiled(q: TS.buf(q), keys: TS.buf(k), weights: TS.buf(w), out: outTiled, params: p)
         }
         let r = TS.read(outRef, M * N), t = TS.read(outTiled, M * N)
-        var maxDiff: Float = 0
-        for i in 0..<(M * N) {
-            if r[i] == -.infinity { XCTAssertEqual(t[i], -.infinity); continue }
-            maxDiff = max(maxDiff, abs(r[i] - t[i]))
-        }
-        XCTAssertLessThan(maxDiff, 1e-4, "indexer_scores_tiled H=8 maxDiff=\(maxDiff)")
+        XCTAssertEqual(t.map(\.bitPattern), r.map(\.bitPattern), "indexer_scores_tiled H=8 must be bit-exact")
     }
 
     // MARK: 5. Flash 422B config.json parsing (index_sharing + flat MTP + omlx_oqh)
@@ -664,6 +659,24 @@ final class FlashOqh2Tests: XCTestCase {
         let (stGen, stTel) = try stEngine.generateTokens(prompt: prompt, options: genOpts)
         XCTAssertEqual(stGen, refGen, "pruned + unpruned NVMe streamed oQh2 MTP generation must match resident!")
         XCTAssertGreaterThan(stTel.streamedBytes, 0)
+
+        // A read that fails while the GPU works on attention must not leave its experts marked as loaded.
+        for overlap in [true, false] {
+            let file = URL(fileURLWithPath: (packDir as NSString).appendingPathComponent("layer_03.bin"))
+            let good = try Data(contentsOf: file)
+            let engine = try MistralEngine.load(modelDirectory: tmp.path, options: stOpts, context: ctx)
+            var o = genOpts
+            o.asyncExpertOverlap = overlap
+            let handle = try FileHandle(forWritingTo: file)
+            try handle.truncate(atOffset: 0)
+            for _ in 0..<2 { XCTAssertThrowsError(try engine.generateTokens(prompt: prompt, options: o)) }
+            if case .streamed(let layer, _)? = engine.layers[3].moe?.experts {
+                XCTAssertEqual(layer.residentExpertsByHeat(), [], "overlap \(overlap)")
+            }
+            try handle.write(contentsOf: good)
+            try handle.close()
+            XCTAssertEqual(try engine.generateTokens(prompt: prompt, options: o).tokens, refGen, "overlap \(overlap)")
+        }
 
         // Exercise both the overlapping and synchronous paths with a limited hot tier.
         // Each run starts empty so the available expert set is identical.

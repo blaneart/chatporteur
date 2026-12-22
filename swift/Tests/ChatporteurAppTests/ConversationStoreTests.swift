@@ -115,9 +115,17 @@ final class ConversationStoreTests: XCTestCase {
         XCTAssertTrue(ConversationStore(directory: dir).loadAll().isEmpty)
 
         state.apiServerPort = 8799
-        state.reasoningEffort = .high
-        let again = AppState(store: ConversationStore(directory: dir), defaults: defaults, sampleMemory: false)
-        XCTAssertEqual(again.apiServerPort, 8799)
-        XCTAssertEqual(again.reasoningEffort, .high)
+        XCTAssertEqual(state.reasoningEffort, .high, "the models' documented default")
+        state.reasoningEffort = .max
+        func reopened() -> AppState {
+            AppState(store: ConversationStore(directory: dir), defaults: defaults, sampleMemory: false)
+        }
+        XCTAssertEqual(reopened().apiServerPort, 8799)
+        XCTAssertEqual(reopened().reasoningEffort, .max)
+        // Settings saved by versions that offered Off and Med.
+        for (old, new) in [("none", ReasoningEffortLevel.low), ("medium", .high)] {
+            defaults.set(old, forKey: "reasoningEffort")
+            XCTAssertEqual(reopened().reasoningEffort, new, old)
+        }
     }
 }

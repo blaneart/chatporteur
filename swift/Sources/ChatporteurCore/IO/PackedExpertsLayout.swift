@@ -18,6 +18,8 @@ public enum PackedExperts {
     }
     public static let pageSize = 4096
     public static let manifestName = "manifest.json"
+    /// `PackRecord`, next to the manifest.
+    public static let verificationName = "verified.json"
     public static let formatName = "mfpack"
     public static let formatVersion = 1
     public static let segmentOrder = ["w1.weight", "w1.scales", "w1.biases", "w2.weight", "w2.scales", "w2.biases"]
@@ -437,7 +439,7 @@ public enum PackedExpertsWriter {
                                           offset: off, nbytes: per))
                 off += per
             }
-            return PackedLayer(layerIdx: layerIdx, file: String(format: "layer_%02d.bin", layerIdx), numExperts: E,
+            return PackedLayer(layerIdx: layerIdx, file: fileName(layer: layerIdx), numExperts: E,
                                recordBytes: PackedExperts.roundUp(off), payloadBytes: off, mode: mode, bits: bits,
                                groupSize: groupSize, inputDims: w2.shape[1], hiddenDims: w1.shape[1], segments: segs)
         }
@@ -458,7 +460,7 @@ public enum PackedExpertsWriter {
                                       offset: off, nbytes: per))
             off += per
         }
-        return PackedLayer(layerIdx: layerIdx, file: String(format: "layer_%02d.bin", layerIdx), numExperts: E,
+        return PackedLayer(layerIdx: layerIdx, file: fileName(layer: layerIdx), numExperts: E,
                            recordBytes: PackedExperts.roundUp(off), payloadBytes: off, mode: mode, bits: bits,
                            groupSize: groupSize, inputDims: s1.shape[2] * groupSize, hiddenDims: w1.shape[1],
                            segments: segs)
@@ -508,7 +510,9 @@ public enum PackedExpertsWriter {
     ///
     /// Zero-copy: expert bytes are read straight from the safetensors `mmap` one record (~2 MB) at a time, and the
     /// source pages are released after every layer, so RAM stays bounded regardless of checkpoint size. Layers already
-    /// in an existing manifest there (whose files are present) are kept, and the manifest is saved after every layer,
+    /// in an existing manifest there are kept if their files are present and still match this checkpoint. A new revision
+    /// may have replaced the weights in the same folder: files of the old one are deleted first, since they can't be used
+    /// and the new ones need their space. The manifest is saved after every layer,
     /// so a cancelled run keeps its completed layers. Throws `PackCancelled` when `isCancelled` fires.
     @discardableResult
     public static func packCheckpoint(modelDirectory: String, to outputDirectory: String, layers: [Int]? = nil,
@@ -522,6 +526,7 @@ public enum PackedExpertsWriter {
             throw SafetensorsError.missingTensor("model.layers.\(bad).mlp.switch_mlp (not a MoE layer)")
         }
         var out: [Int: PackedLayer] = [:]
+        var outdated: [(file: String, bytes: Int)] = []
         let folder = URL(fileURLWithPath: outputDirectory)
         if FileManager.default.fileExists(atPath: folder.appendingPathComponent(PackedExperts.manifestName).path) {
             let old = try PackedManifest.load(directory: outputDirectory)
@@ -529,25 +534,33 @@ public enum PackedExpertsWriter {
                 URL(fileURLWithPath: reader.directory).resolvingSymlinksInPath().path else {
                 throw SafetensorsError.io("This expert folder belongs to a different checkpoint. Choose a new folder.")
             }
-            for li in old.layerIndices {
-                guard let l = old.layer(li) else { continue }
+            func fileSize(_ l: PackedLayer) -> Int? {
                 let p = (outputDirectory as NSString).appendingPathComponent(l.file)
-                let size = (try? FileManager.default.attributesOfItem(atPath: p)[.size] as? Int) ?? nil
-                if size == l.fileBytes { out[li] = l }
+                guard let attrs = try? FileManager.default.attributesOfItem(atPath: p),
+                      attrs[.type] as? FileAttributeType == .typeRegular else { return nil }
+                return attrs[.size] as? Int
+            }
+            for li in old.layerIndices {
+                if let l = old.layer(li), fileSize(l) == l.fileBytes { out[li] = l }
+            }
+            // Layers about to be replaced need no full comparison. If packing stops early, loading still does it.
+            let kept = PackedManifest(layers: out, source: old.source)
+            for li in try CheckpointIdentity.compare(kept, in: outputDirectory, with: reader,
+                                                     complete: Set(out.keys).subtracting(todo)).foreign { out[li] = nil }
+            // Only files this packer wrote and can write again. A layer the checkpoint has no copy of is never removed.
+            for li in old.layerIndices where out[li] == nil && all.contains(li) {
+                guard let l = old.layer(li), l.file == fileName(layer: li), let bytes = fileSize(l) else { continue }
+                outdated.append((l.file, bytes))
             }
         }
         try FileManager.default.createDirectory(atPath: outputDirectory, withIntermediateDirectories: true)
-        // A replacement needs room for its temporary file until rename releases the old one.
-        // Include only newly allocated bytes. Existing files are already excluded from free space.
-        var additional = 0, peak = 0
-        for li in todo {
+        let sizes = try todo.map { li -> (old: Int, new: Int) in
             guard let geometry = PackedExperts.geometry(reader: reader, layer: li) else {
                 throw SafetensorsError.missingTensor("Cannot determine the size of expert layer \(li).")
             }
-            let bytes = geometry.recordBytes * geometry.numExperts
-            peak = max(peak, additional + bytes)
-            additional += max(0, bytes - (out[li]?.fileBytes ?? 0))
+            return (out[li]?.fileBytes ?? 0, geometry.recordBytes * geometry.numExperts)
         }
+        let peak = peakNewBytes(replacing: sizes, freed: outdated.reduce(0) { $0 + $1.bytes })
         let capacity = try folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
         guard let free = capacity.volumeAvailableCapacityForImportantUsage else {
             throw SafetensorsError.io("Cannot check disk space for the expert cache.")
@@ -555,6 +568,13 @@ public enum PackedExpertsWriter {
         guard free >= Int64(peak) else {
             let extra = Int(ceil(Double(Int64(peak) - free) / 1_073_741_824))
             throw SafetensorsError.io("Free at least \(extra) more GiB on the cache disk to pack these experts.")
+        }
+        var record = PackRecord.load(directory: outputDirectory)
+        record.layers = record.layers.filter { key, _ in Int(key).map { out[$0] != nil } ?? false }
+        if !outdated.isEmpty {
+            if isCancelled?() == true { throw PackCancelled() }
+            try PackedManifest(layers: out, source: reader.directory).save(directory: outputDirectory)
+            for old in outdated { try FileManager.default.removeItem(at: folder.appendingPathComponent(old.file)) }
         }
         var written: Int64 = 0
         for (i, li) in todo.enumerated() {
@@ -580,12 +600,28 @@ public enum PackedExpertsWriter {
             out[li] = lay
             written += Int64(lay.fileBytes)
             try PackedManifest(layers: out, source: reader.directory).save(directory: outputDirectory)
+            // The reader stamped its files when it opened them, so a change since then is noticed at the next load.
+            record.layers[String(li)] = PackRecord.entry(for: lay, li, in: outputDirectory, tensors: reader)
+            record.save(directory: outputDirectory)
         }
         let m = PackedManifest(layers: out, source: reader.directory)
         try m.save(directory: outputDirectory)
         onProgress?(PackProgress(completedLayers: todo.count, totalLayers: todo.count, currentLayer: todo.last ?? -1,
                                  bytesWritten: written))
         return m
+    }
+
+    static func fileName(layer: Int) -> String { String(format: "layer_%02d.bin", layer) }
+
+    /// The most disk space packing needs at any moment, beyond what the folder already takes. Each layer is written to a
+    /// temporary file before it replaces the old one, and `freed` bytes of outdated files are deleted up front.
+    static func peakNewBytes(replacing layers: [(old: Int, new: Int)], freed: Int) -> Int {
+        var added = -freed, peak = 0
+        for layer in layers {
+            peak = max(peak, added + layer.new)
+            added += layer.new - layer.old
+        }
+        return peak
     }
 
     /// Pack every `layers.N.mlp.switch_mlp.*` tensor of a (zero-copy) safetensors checkpoint.
