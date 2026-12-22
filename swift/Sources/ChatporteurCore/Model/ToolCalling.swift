@@ -15,7 +15,7 @@ public struct ToolCall: Codable, Sendable, Equatable {
     public var id: String
     public var name: String
     /// Arguments as JSON text (always a valid JSON object for parsed model output; malformed output is repaired or
-    /// wrapped as `{"_raw_arguments": "..."}`).
+    /// wrapped as `{"_raw_arguments": "..."}`). A call the reply was cut off in never becomes a `ToolCall`.
     public var argumentsJSON: String
 
     public init(id: String = ToolCall.newID(), name: String, argumentsJSON: String) {
@@ -44,7 +44,7 @@ public struct ToolCall: Codable, Sendable, Equatable {
         return JSONValue.from(foundation: argumentsObject).serialized(style: .compact)
     }
 
-    /// Repair truncated / slightly malformed model JSON (unterminated strings, missing closers, trailing junk).
+    /// Repair slightly malformed model JSON (unterminated strings, missing closers, trailing junk).
     /// Returns valid JSON text, or `{"_raw_arguments": raw}` when nothing sensible can be recovered.
     public static func normalizeArguments(_ raw: String) -> String {
         let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -348,12 +348,15 @@ public indirect enum JSONValue: Sendable, Equatable {
 /// Streaming-safe splitter of raw Mistral 5 output into reasoning (`[THINK]…[/THINK]`), visible content and tool
 /// calls (`[TOOL_CALLS]name[ARGS]{json}`, optionally `name[CALL_ID]id[ARGS]`). Tags may arrive as special-token
 /// text or literal text and may be split across chunks; nested braces and brackets/quotes inside JSON strings are
-/// handled; multiple calls per turn are supported. Truncated / malformed arguments are repaired at `finish()`.
+/// handled; multiple calls per turn are supported. Malformed arguments are repaired, but only when the model ended its
+/// turn: a call the reply was cut off in comes out as `incompleteToolCall`, which must not be executed.
 public struct MistralOutputParser: Sendable {
     public enum Piece: Sendable, Equatable {
         case reasoning(String)
         case content(String)
         case toolCall(ToolCall)
+        /// The raw text of a call the reply was cut off in. The name may be partial or empty.
+        case incompleteToolCall(name: String, arguments: String)
     }
 
     static let thinkOpen = "[THINK]", thinkClose = "[/THINK]"
@@ -440,22 +443,32 @@ public struct MistralOutputParser: Sendable {
         }
     }
 
-    public mutating func finish() -> [Piece] {
+    /// `turnEnded`: the model ended its turn, so an open call is all it meant to write and is repaired. Otherwise the
+    /// reply was cut off (token limit, full context, cancellation) and an open call is reported as incomplete.
+    public mutating func finish(turnEnded: Bool) -> [Piece] {
         var out: [Piece] = []
         switch state {
         case .content: if !buffer.isEmpty { out.append(.content(buffer)) }
         case .think: if !buffer.isEmpty { out.append(.reasoning(buffer)) }
         case .name, .callID:
             let n = (name + (state == .name ? buffer : "")).trimmingCharacters(in: .whitespacesAndNewlines)
-            if let calls = Self.parseJSONStyleCalls(n, makeID: makeID) {
+            if !turnEnded {
+                finishCutOffName(n, &out)
+            } else if let calls = Self.parseJSONStyleCalls(n, makeID: makeID) {
                 out.append(contentsOf: calls.map(Piece.toolCall)); toolCallCount += calls.count
             } else if !n.isEmpty {
-                // `[TOOL_CALLS]name` with no arguments (truncated): still a call
+                // `[TOOL_CALLS]name` with no arguments: still a call
                 out.append(.toolCall(ToolCall(id: makeID(), name: n, argumentsJSON: "{}"))); toolCallCount += 1
             }
         case .args:
             argText += buffer
-            emitCall(&out)
+            if turnEnded {
+                emitCall(&out)
+            } else {
+                // Arguments that closed were already emitted by `scanArgs`, so these are unfinished.
+                out.append(.incompleteToolCall(name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+                                               arguments: argText.trimmingCharacters(in: .whitespacesAndNewlines)))
+            }
         }
         buffer = ""
         state = .content
@@ -463,6 +476,46 @@ public struct MistralOutputParser: Sendable {
     }
 
     // MARK: internals
+
+    /// The reply was cut off before [ARGS]. A plain name may be partial, so it is never a call. In a JSON-style payload,
+    /// the calls that closed before the cut are complete.
+    private mutating func finishCutOffName(_ n: String, _ out: inout [Piece]) {
+        guard n.hasPrefix("[") || n.hasPrefix("{") else {
+            out.append(.incompleteToolCall(name: n, arguments: ""))
+            return
+        }
+        var rest = n
+        if let closed = Self.closedJSON(n), let calls = Self.parseJSONStyleCalls(closed.json, makeID: makeID) {
+            out.append(contentsOf: calls.map(Piece.toolCall)); toolCallCount += calls.count
+            rest = closed.rest
+        }
+        if !rest.isEmpty { out.append(.incompleteToolCall(name: "", arguments: rest)) }
+    }
+
+    /// Splits a cut-off JSON value into the part that closed and the unfinished rest. The closed part is the whole
+    /// value, or an array of the items before the cut.
+    private static func closedJSON(_ s: String) -> (json: String, rest: String)? {
+        var depth = 0, inString = false, escape = false
+        var itemEnd: String.Index?
+        for i in s.indices {
+            let c = s[i]
+            if inString {
+                if escape { escape = false } else if c == "\\" { escape = true } else if c == "\"" { inString = false }
+                continue
+            }
+            switch c {
+            case "\"": inString = true
+            case "{", "[": depth += 1
+            case "}", "]":
+                depth -= 1
+                if depth == 0 { return (String(s[...i]), "") }
+                if depth == 1, s.hasPrefix("[") { itemEnd = i }
+            default: break
+            }
+        }
+        guard let itemEnd else { return nil }
+        return (s[...itemEnd] + "]", String(s[s.index(after: itemEnd)...].drop { $0 == "," || $0.isWhitespace }))
+    }
 
     /// A JSON-array style call (`[TOOL_CALLS][{"name": …, "arguments": …}]`) never sees [ARGS]; it is resolved in
     /// `finish()`. Any other name that grows absurdly long was prose: give it back as content.

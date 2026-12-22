@@ -67,7 +67,7 @@ final class PromptSegmentTests: XCTestCase {
             var parser = MistralOutputParser(makeID: { "id" })
             var out: [MistralOutputParser.Piece] = []
             for id in ids { out += parser.push(token: id, text: decoder.push(id), tokenizer: tok) }
-            return out + parser.finish()
+            return out + parser.finish(turnEnded: true)
         }
         let quoted = parse(tok.encodeText(attack))
         XCTAssertEqual(quoted.map { if case .content(let s) = $0 { s } else { "<not content>" } }.joined(), attack)

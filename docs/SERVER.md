@@ -111,6 +111,10 @@ These apply to the local API server.
 - **Long prompts.** A prompt that doesn't fit the context window returns HTTP
   400 with `prompt is too long`. While a prompt is being read, a streaming
   response sends a ping about every 10 seconds.
+- **Cut-off tool calls.** If a reply reaches the token limit or fills the
+  context window inside a tool call, that call isn't sent, because its name or
+  arguments may be incomplete. The reply still ends with `length` or
+  `max_tokens`, and includes any calls it finished earlier.
 - **Disconnects.** When a client disconnects, its request stops, even while the
   prompt is still being read. The next request with the same prompt continues
   from the part already read.

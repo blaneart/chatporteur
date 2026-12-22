@@ -298,8 +298,11 @@ public enum GenerationEvent: Sendable {
     case reasoning(String)
     /// Visible answer text.
     case content(String)
-    /// A complete `[TOOL_CALLS]name[ARGS]{json}` call (emitted as soon as its JSON closes, or at end of stream).
+    /// A complete `[TOOL_CALLS]name[ARGS]{json}` call (emitted as soon as its JSON closes, or when the model ends its turn).
     case toolCall(ToolCall)
+    /// A call the reply was cut off in, by the token limit, a full context or cancellation. For display only: the name
+    /// may be partial or empty, and the arguments are unfinished text.
+    case incompleteToolCall(name: String, arguments: String)
     case telemetry(TelemetrySnapshot)
     case finished(reason: FinishReason, telemetry: TelemetrySnapshot)
 }

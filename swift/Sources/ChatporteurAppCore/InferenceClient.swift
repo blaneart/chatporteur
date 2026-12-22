@@ -447,6 +447,12 @@ public actor NativeMetalInferenceClient: InferenceBackend {
 
     public init() {}
 
+    /// Tests only: start with a loaded engine.
+    init(engine: MistralEngine, modelName: String) {
+        self.engine = engine
+        loadedModelName = modelName
+    }
+
     public func loadedEngine() async -> (engine: MistralEngine, modelName: String)? {
         engine.map { ($0, loadedModelName) }
     }
@@ -662,6 +668,9 @@ public actor NativeMetalInferenceClient: InferenceBackend {
                         case .toolCall(let tc) where !demo:
                             if reasoningStart != nil && reasoningEnd == nil { reasoningEnd = Date() }
                             continuation.yield(.content(Self.formatToolCall(tc)))
+                        case .incompleteToolCall(let name, let arguments) where !demo:
+                            if reasoningStart != nil && reasoningEnd == nil { reasoningEnd = Date() }
+                            continuation.yield(.content(Self.formatIncompleteToolCall(name: name, arguments: arguments)))
                         case .telemetry(let t):
                             if let s = Self.streaming(t, totalExperts: totalExperts, layers: streamedLayers,
                                                       coldSlots: coldSlots) { continuation.yield(.streaming(s)) }
@@ -696,6 +705,13 @@ public actor NativeMetalInferenceClient: InferenceBackend {
             args = String(decoding: d, as: UTF8.self)
         }
         return "\n\n**Tool call** `\(tc.name)`\n\n```json\n\(args)\n```\n"
+    }
+
+    /// Markdown for a call the reply was cut off in. It shows the text the model wrote, unrepaired.
+    public static func formatIncompleteToolCall(name: String, arguments: String) -> String {
+        "\n\n**Tool call cut off**" + (name.isEmpty ? "" : " `\(name)`")
+            + "\n\nThe reply ended before the model finished this call."
+            + (arguments.isEmpty ? "" : "\n\n```json\n\(arguments)\n```") + "\n"
     }
 
     /// Split into word tokens that keep their trailing whitespace/newlines so concatenation is lossless.

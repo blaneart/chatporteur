@@ -437,6 +437,8 @@ public final class MistralEngine: @unchecked Sendable {
     private var activePrefetcher: SelfSpecPrefetcher?
     /// Tests only: replaces prompt-lookup proposals with `(generatedCount, maxDrafts) -> drafts` (still verified).
     var testDraftProvider: ((Int, Int) -> [Int])?
+    /// Tests only: replaces the first tokens of each reply as they are emitted. The model state keeps its own tokens.
+    var testReply: [Int] = []
     /// Tests only: runs inside each self-speculation draft pass, after the prefetcher started; may throw.
     var testSelfSpecDraftFault: (() throws -> Void)?
     /// Tests only: the background prefetcher still has a live worker.
@@ -3510,7 +3512,8 @@ public final class MistralEngine: @unchecked Sendable {
         let outProbP = scratch.outProb.contents().assumingMemoryBound(to: Float.self)
 
         var emittedThink = false
-        func emitToken(_ t: Int) -> Bool {
+        func emitToken(_ sampled: Int) -> Bool {
+            let t = generated.count < testReply.count ? testReply[generated.count] : sampled
             generated.append(t)
             if (useFastDraftHead || useFastVerifyHead), let f = fastHead, t >= f.draftVocabLimit && t < config.vocabSize,
                fastHeadExtraCount < f.maxExtraCands, fastHeadExtraSet.insert(t).inserted {
@@ -3560,6 +3563,7 @@ public final class MistralEngine: @unchecked Sendable {
             case .reasoning(let s): emittedThink = true; emit(.reasoning(s))
             case .content(let s): emit(.content(s))
             case .toolCall(let c): emit(.toolCall(c))
+            case .incompleteToolCall(let name, let arguments): emit(.incompleteToolCall(name: name, arguments: arguments))
             }
         }
         func sampleLast(_ s: GPUSession, row: Int) throws {
@@ -4808,7 +4812,7 @@ public final class MistralEngine: @unchecked Sendable {
             tel.decodeSeconds = Double(now() - t1) / 1e9
         }
         if var d = decoder { let tail = d.flush(); if !tail.isEmpty { for p in think.push(tail) { emitPiece(p) } } }
-        for p in think.finish() { emitPiece(p) }
+        for p in think.finish(turnEnded: finish == .eos) { emitPiece(p) }
         if finish == .eos && think.toolCallCount > 0 { finish = .toolCalls }
         tel.generatedTokens = generated.count
         tel.decodeSeconds = Double(now() - t1) / 1e9

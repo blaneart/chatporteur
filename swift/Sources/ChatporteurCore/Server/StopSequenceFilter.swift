@@ -14,7 +14,7 @@ struct StopSequenceFilter {
         case .content(let text):
             let visible = push(text)
             return visible.isEmpty ? [] : [.content(visible)]
-        case .reasoning, .toolCall:
+        case .reasoning, .toolCall, .incompleteToolCall:
             if matched != nil { return [] }
             return flush() + [event]
         case .finished:

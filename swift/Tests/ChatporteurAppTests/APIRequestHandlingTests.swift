@@ -244,9 +244,137 @@ final class APIRequestHandlingTests: XCTestCase {
 
     func testNamedToolChoiceReturnsThatCall() async throws {
         let choice: [String: Any] = ["type": "tool", "name": "f"]
+        script(#"{"a": 1}"#, ended: true)
         let r = try await post(messagesPath, body("hi", ["tools": anthropicTools, "tool_choice": choice]))
         let block = try XCTUnwrap((r.json["content"] as? [[String: Any]])?.first { $0["type"] as? String == "tool_use" }, r.text)
         XCTAssertEqual(block["name"] as? String, "f")
+        XCTAssertEqual(block["input"] as? [String: Int], ["a": 1])
+    }
+
+    // MARK: Replies cut off inside a tool call
+
+    /// Make the tiny model's next replies start with `text`, then end its turn if `ended`. Returns the token count.
+    @discardableResult
+    private func script(_ text: String, ended: Bool) -> Int {
+        let tok = engine.tokenizer!
+        engine.testReply = tok.encode(text) + (ended ? [tok.eosTokenId] : [])
+        return engine.testReply.count
+    }
+
+    private struct Reply: Equatable { var calls: [String], stop: String? }
+
+    /// The tool calls (`name arguments`) and stop reason a client of either API receives. Tests name the cut-off tool `qqq`.
+    private func reply(_ path: String, _ content: String = "hi", stream: Bool, maxTokens: Int) async throws -> Reply {
+        let r = try await post(path, body(content, ["stream": stream, "max_tokens": maxTokens,
+                                                 "tools": path == chatPath ? openAITools : anthropicTools]))
+        XCTAssertEqual(r.status, 200, r.text)
+        XCTAssertFalse(r.text.contains("qqq"), "the fragment is not sent in any form: \(r.text)")
+        func openAICalls(_ message: Any?) -> [String] {
+            ((message as? [String: Any])?["tool_calls"] as? [[String: Any]] ?? []).map {
+                let f = $0["function"] as? [String: Any]
+                return "\(f?["name"] as? String ?? "?") \(f?["arguments"] as? String ?? "?")"
+            }
+        }
+        guard stream else {
+            if path == chatPath {
+                let choice = (r.json["choices"] as? [[String: Any]])?.first
+                return Reply(calls: openAICalls(choice?["message"]), stop: choice?["finish_reason"] as? String)
+            }
+            let blocks = (r.json["content"] as? [[String: Any]] ?? []).filter { $0["type"] as? String == "tool_use" }
+            return Reply(calls: blocks.map { "\($0["name"] as? String ?? "?") \(JSONText.encode($0["input"] ?? [:]))" },
+                         stop: r.json["stop_reason"] as? String)
+        }
+        var out = Reply(calls: [], stop: nil)
+        for line in r.text.split(separator: "\n") where line.hasPrefix("data: {") {
+            let event = try JSONText.object(Data(line.dropFirst(6).utf8))
+            if path == chatPath {
+                let choice = (event["choices"] as? [[String: Any]])?.first
+                out.calls += openAICalls(choice?["delta"])
+                out.stop = choice?["finish_reason"] as? String ?? out.stop
+            } else {
+                let block = event["content_block"] as? [String: Any], delta = event["delta"] as? [String: Any]
+                if block?["type"] as? String == "tool_use" { out.calls.append("\(block?["name"] as? String ?? "?") ") }
+                if let part = delta?["partial_json"] as? String, !out.calls.isEmpty { out.calls[out.calls.count - 1] += part }
+                out.stop = delta?["stop_reason"] as? String ?? out.stop
+            }
+        }
+        return out
+    }
+
+    private func assertReplies(to content: String = "hi", calls: [String], openAI: String, anthropic: String, maxTokens: Int,
+                               _ message: String, line: UInt = #line) async throws {
+        for (path, stop) in [(chatPath, openAI), (messagesPath, anthropic)] {
+            for stream in [false, true] {
+                let got = try await reply(path, content, stream: stream, maxTokens: maxTokens)
+                XCTAssertEqual(got, Reply(calls: calls, stop: stop), "\(message), \(path), stream \(stream)", line: line)
+            }
+        }
+    }
+
+    func testCallCutOffByTheLimitIsNotSentToClients() async throws {
+        for cut in ["qqq", "qqq[CALL_ID]ab", #"qqq[ARGS]{"p":"/t"#] {
+            let alone = script("A[TOOL_CALLS]" + cut, ended: false)
+            try await assertReplies(calls: [], openAI: "length", anthropic: "max_tokens", maxTokens: alone, cut)
+            // A call completed earlier in the reply is still delivered, with the same stop reason.
+            let second = script(#"[TOOL_CALLS]f[ARGS]{"a":1}[TOOL_CALLS]"# + cut, ended: false)
+            try await assertReplies(calls: [#"f {"a":1}"#], openAI: "length", anthropic: "max_tokens", maxTokens: second, cut)
+        }
+    }
+
+    func testCallCutOffByAFullContextIsNotSentToClients() async throws {
+        // The engine's context is 256 tokens and this tokenizer writes about one per character. The long message leaves
+        // room for a few dozen reply tokens, far fewer than the scripted call or `maxTokens`.
+        let long = String(repeating: "a", count: 60)
+        script(#"[TOOL_CALLS]qqq[ARGS]{"n": ["# + (0..<200).map(String.init).joined(separator: ","), ended: false)
+        try await assertReplies(to: long, calls: [], openAI: "length", anthropic: "max_tokens", maxTokens: 1000, "context")
+    }
+
+    func testMalformedCallIsStillRepairedWhenTheModelEndsItsTurn() async throws {
+        script(#"[TOOL_CALLS]f[ARGS]{"a":[1,2"#, ended: true)
+        try await assertReplies(calls: [#"f {"a":[1,2]}"#], openAI: "tool_calls", anthropic: "tool_use", maxTokens: 200, "repair")
+        script("[TOOL_CALLS]f", ended: true)
+        try await assertReplies(calls: ["f {}"], openAI: "tool_calls", anthropic: "tool_use", maxTokens: 200, "no arguments")
+        script(#"[TOOL_CALLS][{"name":"f","arguments":{"a": 1}}]"#, ended: true)
+        let got = try await reply(messagesPath, stream: false, maxTokens: 200)
+        XCTAssertEqual(got, Reply(calls: [#"f {"a":1}"#], stop: "tool_use"), "JSON-array style")
+    }
+
+    func testCancelledReplyReportsItsOpenCallAsIncomplete() throws {
+        let n = script(#"[TOOL_CALLS]f[ARGS]{"a": 1"#, ended: false)
+        nonisolated(unsafe) var tokens = 0
+        var calls: [ToolCall] = [], incomplete: [String] = [], reason: FinishReason?
+        _ = try engine.generateTokens(prompt: Array(70..<80), options: GenerationOptions(maxTokens: 200),
+                                      isCancelled: { tokens >= n }) { event in
+            switch event {
+            case .token: tokens += 1
+            case .toolCall(let c): calls.append(c)
+            case .incompleteToolCall(let name, let arguments): incomplete.append(name + " " + arguments)
+            case .finished(let r, _): reason = r
+            default: break
+            }
+        }
+        XCTAssertEqual(reason, .cancelled)
+        XCTAssertEqual(calls, [])
+        XCTAssertEqual(incomplete, [#"f {"a": 1"#])
+    }
+
+    func testAppShowsThatACallWasCutOff() async throws {
+        let client = NativeMetalInferenceClient(engine: engine, modelName: "tiny")
+        func shown(_ text: String, ended: Bool) async throws -> String {
+            let n = script(text, ended: ended)
+            var content = ""
+            let request = InferenceRequest(messages: [PromptMessage(role: .user, content: "hi")], maxTokens: n)
+            for try await case .content(let s) in await client.stream(request) { content += s }
+            return content
+        }
+        let cut = try await shown(#"Sure.[TOOL_CALLS]f[ARGS]{"path": "/tmp"#, ended: false)
+        XCTAssertEqual(cut, "Sure.\n\n**Tool call cut off** `f`\n\nThe reply ended before the model finished this call."
+                       + "\n\n```json\n{\"path\": \"/tmp\n```\n")
+        XCTAssertEqual(MarkdownParser.parse(cut).last?.kind, .code(language: "json", code: #"{"path": "/tmp"#, isComplete: true))
+        let nameless = try await shown("[TOOL_CALLS]", ended: false)
+        XCTAssertEqual(nameless, "\n\n**Tool call cut off**\n\nThe reply ended before the model finished this call.\n")
+        let whole = try await shown(#"[TOOL_CALLS]f[ARGS]{"a": 1}"#, ended: true)
+        XCTAssertTrue(whole.contains("**Tool call** `f`"), whole)
     }
 
     // MARK: Long prompts, pings, disconnects
