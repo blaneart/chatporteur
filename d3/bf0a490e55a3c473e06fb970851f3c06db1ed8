@@ -1,0 +1,36 @@
+docs/DESIGN.md
+  h_ca21110fe80032 131-139
+docs/SERVER.md
+  h_ca21110fe80032 104-105
+swift/Sources/Chatporteur/InspectorView.swift
+  h_ca21110fe80032 436
+swift/Sources/ChatporteurAppCore/AppState.swift
+  h_ca21110fe80032 993-998,1070-1071,1525
+swift/Sources/ChatporteurCLI/HTTPServer.swift
+  h_ca21110fe80032 47-49
+swift/Sources/ChatporteurCLI/main.swift
+  h_ca21110fe80032 1587,1589
+swift/Sources/ChatporteurCore/Cache/ContextRowBuffer.swift
+  h_ca21110fe80032 1-37
+swift/Sources/ChatporteurCore/Cache/HotSessionCache.swift
+  h_ca21110fe80032 88-89,96,98,119,121-129,170
+swift/Sources/ChatporteurCore/Model/MistralEngine.swift
+  h_ca21110fe80032 5,7-8,65-66,130-133,137-139,239-240,247-249,317-319,493-500,506-507,604-605,608-612,1133-1169,1219,1241,1243-1246,1345,1347-1351,1920,3298-3300
+swift/Tests/ChatporteurAppTests/AppStateOffloadTests.swift
+  h_ca21110fe80032 32,35,250-252
+swift/Tests/ChatporteurCoreTests/ContextGrowthTests.swift
+  h_ca21110fe80032 1-124
+swift/Tests/ChatporteurCoreTests/HotSessionTests.swift
+  h_ca21110fe80032 46-65
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d3bf0a490e55a3c473e06fb970851f3c06db1ed8",
+  "prompts": {},
+  "humans": {
+    "h_ca21110fe80032": {
+      "author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
