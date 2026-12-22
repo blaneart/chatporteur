@@ -5770,6 +5770,136 @@ kernel void indexer_scores_tiled(device const float* q [[buffer(0)]],
     }
 }
 
+// ---- 11a2. Coalesced SIMDgroup DSA Indexer for small q_len (1 <= q_len <= 7, D=128, any n_heads).
+//      128 threads/TG = 4 SIMDgroups; cooperatively loads 32 keys x 128 dims into bank-conflict-free
+//      TG memory ONCE (100% coalesced float4 loads across all 32 lanes), then assigns 1 SIMDgroup
+//      per head-group (sg = 0..3, h = sg, sg+4, ...) with 1 key per lane — zero simd_sum()!
+//      Grid: threadgroups ((kv_len + 31) / 32, 1, 1), threads (128, 1, 1).
+kernel void indexer_scores_small_t(device const float* q [[buffer(0)]],
+                                   device const float* kc [[buffer(1)]],
+                                   device const float* w [[buffer(2)]],
+                                   device float* out [[buffer(3)]],
+                                   constant IndexerParams& p [[buffer(4)]],
+                                   uint lane [[thread_index_in_simdgroup]],
+                                   uint sg [[simdgroup_index_in_threadgroup]],
+                                   uint tgp [[threadgroup_position_in_grid]]) {
+    const uint j_base = tgp * 32u;
+    if (j_base >= p.kv_len) return;
+
+    threadgroup float sh_k[128][33];
+    threadgroup float sh_scores[4][7][32];
+
+    // 1. Load 32 keys x 128 dims ONCE: each SIMDgroup reads 1 full key (512 contiguous bytes).
+    const uint d4 = lane * 4u;
+    for (uint r = 0u; r < 8u; ++r) {
+        const uint k = sg + r * 4u;
+        const uint j_load = j_base + k;
+        if (j_load < p.kv_len) {
+            const float4 kv = *(const device float4*)(kc + ulong(j_load) * p.kv_stride + d4);
+            sh_k[d4 + 0u][k] = kv.x;
+            sh_k[d4 + 1u][k] = kv.y;
+            sh_k[d4 + 2u][k] = kv.z;
+            sh_k[d4 + 3u][k] = kv.w;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 2. Each SIMDgroup handles heads h = sg, sg+4, ... across all 32 keys (lane = key 0..31).
+    float scores[7] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const uint q_len = p.q_len;
+    const uint q_stride = p.q_stride;
+    const uint w_stride = p.w_stride;
+    const float w_scale = p.w_scale;
+
+    if (q_len == 1u) {
+        float s0 = 0.0f;
+        for (uint h = sg; h < p.n_heads; h += 4u) {
+            const device float* q0 = q + h * 128u;
+            float a0 = 0.0f;
+            for (uint d = 0u; d < 128u; ++d) {
+                a0 = fma(sh_k[d][lane], q0[d], a0);
+            }
+            s0 = fma(max(a0, 0.0f), w[h] * w_scale, s0);
+        }
+        scores[0] = s0;
+    } else if (q_len <= 4u) {
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        for (uint h = sg; h < p.n_heads; h += 4u) {
+            const uint hOff = h * 128u;
+            const device float* q0 = q + hOff;
+            const device float* q1 = q + ulong(q_len > 1u ? 1u : 0u) * q_stride + hOff;
+            const device float* q2 = q + ulong(q_len > 2u ? 2u : 0u) * q_stride + hOff;
+            const device float* q3 = q + ulong(q_len > 3u ? 3u : 0u) * q_stride + hOff;
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            for (uint d = 0u; d < 128u; ++d) {
+                const float kv = sh_k[d][lane];
+                a0 = fma(kv, q0[d], a0);
+                a1 = fma(kv, q1[d], a1);
+                a2 = fma(kv, q2[d], a2);
+                a3 = fma(kv, q3[d], a3);
+            }
+            s0 = fma(max(a0, 0.0f), w[h] * w_scale, s0);
+            if (q_len > 1u) s1 = fma(max(a1, 0.0f), w[ulong(w_stride) + h] * w_scale, s1);
+            if (q_len > 2u) s2 = fma(max(a2, 0.0f), w[ulong(2u * w_stride) + h] * w_scale, s2);
+            if (q_len > 3u) s3 = fma(max(a3, 0.0f), w[ulong(3u * w_stride) + h] * w_scale, s3);
+        }
+        scores[0] = s0; scores[1] = s1; scores[2] = s2; scores[3] = s3;
+    } else {
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f, s6 = 0.0f;
+        for (uint h = sg; h < p.n_heads; h += 4u) {
+            const uint hOff = h * 128u;
+            const device float* q0 = q + hOff;
+            const device float* q1 = q + ulong(q_stride) + hOff;
+            const device float* q2 = q + ulong(2u * q_stride) + hOff;
+            const device float* q3 = q + ulong(3u * q_stride) + hOff;
+            const device float* q4 = q + ulong(4u * q_stride) + hOff;
+            const device float* q5 = q + ulong(q_len > 5u ? 5u : 0u) * q_stride + hOff;
+            const device float* q6 = q + ulong(q_len > 6u ? 6u : 0u) * q_stride + hOff;
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f;
+            for (uint d = 0u; d < 128u; ++d) {
+                const float kv = sh_k[d][lane];
+                a0 = fma(kv, q0[d], a0);
+                a1 = fma(kv, q1[d], a1);
+                a2 = fma(kv, q2[d], a2);
+                a3 = fma(kv, q3[d], a3);
+                a4 = fma(kv, q4[d], a4);
+                a5 = fma(kv, q5[d], a5);
+                a6 = fma(kv, q6[d], a6);
+            }
+            s0 = fma(max(a0, 0.0f), w[h] * w_scale, s0);
+            s1 = fma(max(a1, 0.0f), w[ulong(w_stride) + h] * w_scale, s1);
+            s2 = fma(max(a2, 0.0f), w[ulong(2u * w_stride) + h] * w_scale, s2);
+            s3 = fma(max(a3, 0.0f), w[ulong(3u * w_stride) + h] * w_scale, s3);
+            s4 = fma(max(a4, 0.0f), w[ulong(4u * w_stride) + h] * w_scale, s4);
+            if (q_len > 5u) s5 = fma(max(a5, 0.0f), w[ulong(5u * w_stride) + h] * w_scale, s5);
+            if (q_len > 6u) s6 = fma(max(a6, 0.0f), w[ulong(6u * w_stride) + h] * w_scale, s6);
+        }
+        scores[0] = s0; scores[1] = s1; scores[2] = s2; scores[3] = s3;
+        scores[4] = s4; scores[5] = s5; scores[6] = s6;
+    }
+
+    // 3. Reduce across the 4 head-group SIMDgroups and write with causal + tree_split mask.
+    for (uint t = 0u; t < q_len; ++t) {
+        sh_scores[sg][t][lane] = scores[t];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+        const uint j = j_base + lane;
+        if (j < p.kv_len) {
+            const int b0 = int(p.kv_len) - int(q_len);
+            for (uint t = 0u; t < q_len; ++t) {
+                const int q_pos = b0 + int(t);
+                const bool masked = (int(j) > q_pos) ||
+                    (p.tree_split > 0u && t >= p.tree_split && int(j) > b0 && int(j) < b0 + int(p.tree_split));
+                const float total = (sh_scores[0][t][lane] + sh_scores[1][t][lane])
+                                  + (sh_scores[2][t][lane] + sh_scores[3][t][lane]);
+                out[ulong(t) * p.kv_len + j] = masked ? -INFINITY : total;
+            }
+        }
+    }
+}
+
 // ---- 11b. Metal 3 simdgroup_matrix Gather-in-Place Sparse & Dense MQA Attention (D=256, 16 heads/TG).
 //      4 simdgroups (128 threads = 2 head-groups x 2 D-halves), BK=16 in pure FP32:
 //      overlaid KV buffer (24 KB) + score exchange (2 KB) = 26 KB < 32 KB.

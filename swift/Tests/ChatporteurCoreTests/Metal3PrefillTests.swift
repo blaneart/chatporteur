@@ -68,6 +68,52 @@ final class Metal3PrefillTests: XCTestCase {
         XCTAssertLessThan(tTiled, tScalar, "tiled Metal 3 indexer should beat scalar")
     }
 
+    func testIndexerScoresSmallTMatchesReference() throws {
+        let D = 128
+        for H in [4, 8] {
+            let ws: Float = 1 / (Float(D).squareRoot() * Float(H).squareRoot())
+            for kvLen in [63, 256, 4097] {
+                for T in [1, 2, 4, 7] {
+                    for treeSplit in [0, 3] {
+                        let seedBase = UInt64(H * 100_000 + kvLen * 10 + T * 3 + treeSplit)
+                        let q = TS.buf(TS.randn(T * H * D, amp: 1.0, seed: seedBase + 1))
+                        let kc = TS.buf(TS.randn(kvLen * D, amp: 1.0, seed: seedBase + 2))
+                        let w = TS.buf(TS.randn(T * H, amp: 1.0, seed: seedBase + 3))
+                        let outRef = TS.zeros(T * kvLen)
+                        let outSmall = TS.zeros(T * kvLen)
+                        let p = IndexerParams(nHeads: UInt32(H), headDim: UInt32(D), kvLen: UInt32(kvLen), qLen: UInt32(T),
+                                              kvStride: UInt32(D), qStride: UInt32(H * D), wStride: UInt32(H),
+                                              wScale: ws, treeSplit: UInt32(treeSplit))
+                        try ctx.run { e in
+                            try e.indexerScores(q: q, keys: kc, weights: w, out: outRef, params: p)
+                            try e.indexerScoresSmallT(q: q, keys: kc, weights: w, out: outSmall, params: p)
+                        }
+                        let ref = TS.read(outRef, T * kvLen)
+                        let got = TS.read(outSmall, T * kvLen)
+                        let b0 = kvLen - T
+                        var maxErr: Float = 0
+                        for t in 0..<T {
+                            let qPos = b0 + t
+                            for j in 0..<kvLen {
+                                let k = t * kvLen + j
+                                let masked = (j > qPos) || (treeSplit > 0 && t >= treeSplit && j > b0 && j < b0 + treeSplit)
+                                if masked {
+                                    XCTAssertEqual(got[k], -Float.infinity,
+                                                   "small_t masked H=\(H) K=\(kvLen) T=\(T) split=\(treeSplit) t=\(t) j=\(j)")
+                                    XCTAssertEqual(ref[k], -Float.infinity)
+                                } else {
+                                    maxErr = max(maxErr, abs(got[k] - ref[k]))
+                                }
+                            }
+                        }
+                        XCTAssertLessThan(maxErr, 1e-5,
+                                          "small_t parity H=\(H) K=\(kvLen) T=\(T) split=\(treeSplit) maxErr=\(maxErr)")
+                    }
+                }
+            }
+        }
+    }
+
     func testSimdgroupSparseAndDenseMQAMatchesScalarAndBenchmarks() throws {
         let H = 16, D = 256
         let qStride = H * D + 2 * D // matches real QKV packed row stride

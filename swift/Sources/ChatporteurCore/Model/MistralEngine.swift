@@ -2195,6 +2195,9 @@ public final class MistralEngine: @unchecked Sendable {
                 if fastMoEKernel && ix.dim == 128 && T >= 8 {
                     try s.ke.indexerScoresTiled(q: ref(sc.idxQ), keys: ref(ix.keyCache), weights: ref(sc.idxW),
                                                 out: ref(sc.idxScores), params: idxParams)
+                } else if fastMoEKernel && ix.dim == 128 && T >= 1 && T < 8 {
+                    try s.ke.indexerScoresSmallT(q: ref(sc.idxQ), keys: ref(ix.keyCache), weights: ref(sc.idxW),
+                                                 out: ref(sc.idxScores), params: idxParams)
                 } else {
                     try s.ke.indexerScores(q: ref(sc.idxQ), keys: ref(ix.keyCache), weights: ref(sc.idxW),
                                            out: ref(sc.idxScores), params: idxParams)
