@@ -49,6 +49,12 @@ public struct EngineOptions: Sendable {
     public var checkpointMilestones: [Int] = [4_096, 16_384, 32_768]
     /// Number of KV rows per immutable `SnapshotPage` when sharing append-only KV pages across snapshots.
     public var kvPageRows: Int = 2_048
+    /// Persist evicted / promoted session snapshots on disk for cross-restart prefix reuse.
+    public var diskSessionCacheEnabled: Bool = false
+    /// Maximum total bytes retained by `DiskSessionStore` (LRU eviction).
+    public var diskSessionCacheMaxBytes: Int = 8 * 1024 * 1024 * 1024
+    /// Optional override directory for `DiskSessionStore` (defaults to `~/Library/Caches/Chatporteur/Sessions`).
+    public var diskSessionCacheDirectory: String? = nil
 
     public init() {}
 }
@@ -192,7 +198,7 @@ final class CertifiedVerifyHead {
 
 /// Settings that can change the hidden/KV/recurrent state produced by a prefix.
 /// Decode-only choices (sampling, MTP depth, PLD, scheduling) intentionally do not participate.
-struct PrefixStateProfile: Equatable {
+public struct PrefixStateProfile: Equatable, Sendable {
     let fastMoEKernel: Bool
     let fastHalfMath: Bool
     let routerTopP: Float
@@ -207,7 +213,7 @@ struct PrefixStateProfile: Equatable {
     let denseShadowSharedBits: Int
     let denseShadowGDPBits: Int
 
-    init(_ o: GenerationOptions) {
+    public init(_ o: GenerationOptions) {
         fastMoEKernel = o.fastMoEKernel
         fastHalfMath = o.fastHalfMath
         routerTopP = o.routerTopP; routerMinK = o.routerMinK; routerMaxK = o.routerMaxK
@@ -216,6 +222,27 @@ struct PrefixStateProfile: Equatable {
         expertCacheRefreshEvery = o.expertCacheRefreshEvery
         expertBlockBias = o.expertBlockBias; expertBlockExactJ = o.expertBlockExactJ
         denseShadowSharedBits = o.denseShadowSharedBits; denseShadowGDPBits = o.denseShadowGDPBits
+    }
+
+    private static func bits(_ v: Float) -> UInt32 { (v == 0 ? 0 : v).bitPattern }
+
+    /// Locale-independent canonical serialization of every field (uses `.bitPattern` for floats).
+    public var canonicalKey: String {
+        [
+            "moe=\(fastMoEKernel ? 1 : 0)",
+            "hm=\(fastHalfMath ? 1 : 0)",
+            "rtp=\(Self.bits(routerTopP))",
+            "rmk=\(routerMinK)",
+            "rxk=\(routerMaxK)",
+            "pef=\(promptExpertFloor)",
+            "ecb=\(Self.bits(expertCacheBias))",
+            "ecj=\(expertCacheExactTopJ)",
+            "ecr=\(expertCacheRefreshEvery)",
+            "ebb=\(Self.bits(expertBlockBias))",
+            "ebj=\(expertBlockExactJ)",
+            "dss=\(denseShadowSharedBits)",
+            "dsg=\(denseShadowGDPBits)",
+        ].joined(separator: ",")
     }
 }
 
@@ -436,6 +463,15 @@ public final class MistralEngine: @unchecked Sendable {
     private var livePrefixStateProfile: PrefixStateProfile?
     /// CPU snapshots for multi-turn / multi-chat prefix reuse (see `HotSessionCache.swift`).
     public let sessionPool: HotSessionPool
+    private let diskStoreLock = NSLock()
+    private var _diskSessionStore: DiskSessionStore?
+    private var _diskCacheDirectory: URL
+    private var _poolChecksum: UInt64?
+    private let sessionChecksumBase: UInt64
+    var diskSessionStore: DiskSessionStore? {
+        diskStoreLock.lock(); defer { diskStoreLock.unlock() }
+        return _diskSessionStore
+    }
     private let generationLock = NSLock()
     private var isReleased = false
     private var gpuSecondsTotal = 0.0
@@ -504,6 +540,12 @@ public final class MistralEngine: @unchecked Sendable {
             + config.layerSpecs.filter(\.isLinear).count * gdpFloats * 4 + 32_768 * 8 + maxRows * config.hiddenSize * 4
         self.sessionPool = HotSessionPool(maxSessionSlots: options.sessionSlots,
                                           maxBytes: (max(0, options.sessionSlots) + 1) * snapshotBytes)
+        let diskDir = options.diskSessionCacheDirectory.map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? DiskSessionStore.defaultDirectory
+        self._diskCacheDirectory = diskDir
+        if options.diskSessionCacheEnabled && options.diskSessionCacheMaxBytes > 0 {
+            self._diskSessionStore = DiskSessionStore(directory: diskDir, maxBytes: options.diskSessionCacheMaxBytes)
+        }
         let ctx = context
         let w = weights
         let S = config.numResidualStreams
@@ -732,6 +774,7 @@ public final class MistralEngine: @unchecked Sendable {
         } else {
             mtp = nil
         }
+        self.sessionChecksumBase = Self.computeSessionChecksumBase(config: config, hasMTP: mtp != nil, layerCount: layers.count)
 
         // Scratch
         let R = maxRows
@@ -820,6 +863,7 @@ public final class MistralEngine: @unchecked Sendable {
         if config.numHiddenLayers >= 16 {
             ctx.prewarmCommonPipelines()
         }
+        wireDiskEvictionHook()
     }
 
     /// Unpin this engine's weights from the shared residency set. Idempotent; also called from `deinit`.
@@ -844,6 +888,7 @@ public final class MistralEngine: @unchecked Sendable {
         selfSpecPrefetcher?.stopAndWait()
         selfSpecPrefetcher = nil
         activePrefetcher = nil
+        currentDiskStore()?.flush()
         guard !pinnedBuffers.isEmpty else { return }
         context.removeResident(pinnedBuffers)
         pinnedBuffers = []
@@ -1183,8 +1228,87 @@ public final class MistralEngine: @unchecked Sendable {
         sessionPool.setLiveTokens(0)
     }
 
+    private func currentDiskStore() -> DiskSessionStore? {
+        diskStoreLock.lock(); defer { diskStoreLock.unlock() }
+        return _diskSessionStore
+    }
+
+    private func currentPoolChecksum() -> UInt64? {
+        diskStoreLock.lock(); defer { diskStoreLock.unlock() }
+        return _poolChecksum
+    }
+
+    private func setPoolChecksum(_ checksum: UInt64?) {
+        diskStoreLock.lock()
+        _poolChecksum = checksum
+        diskStoreLock.unlock()
+    }
+
+    private func wireDiskEvictionHook() {
+        sessionPool.onEvict = { [weak self] snapshot in
+            guard let self, let store = self.currentDiskStore(),
+                  snapshot.kind != .rewind, !snapshot.tokens.isEmpty,
+                  let checksum = self.currentPoolChecksum() else { return }
+            store.saveAsync(snapshot, checksum: checksum)
+        }
+    }
+
+    /// Reconfigure the bounded on-disk session cache live without reloading weights.
+    public func configureDiskSessionCache(enabled: Bool, maxBytes: Int, directory: String? = nil) {
+        generationLock.lock(); defer { generationLock.unlock() }
+        let targetDir = directory.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? DiskSessionStore.defaultDirectory
+        let old = currentDiskStore()
+        if enabled && maxBytes > 0 {
+            if let old,
+               old.directory.standardizedFileURL == targetDir.standardizedFileURL,
+               old.maxBytes == maxBytes {
+                diskStoreLock.lock()
+                _diskCacheDirectory = targetDir
+                diskStoreLock.unlock()
+                return
+            }
+            old?.flush()
+            let next = DiskSessionStore(directory: targetDir, maxBytes: maxBytes)
+            diskStoreLock.lock()
+            _diskCacheDirectory = targetDir
+            _diskSessionStore = next
+            diskStoreLock.unlock()
+        } else {
+            old?.flush()
+            diskStoreLock.lock()
+            _diskCacheDirectory = targetDir
+            _diskSessionStore = nil
+            diskStoreLock.unlock()
+        }
+        wireDiskEvictionHook()
+    }
+
+    /// Remove all cached on-disk session files and reset disk-cache usage counters.
+    public func clearDiskSessionCache() {
+        generationLock.lock(); defer { generationLock.unlock() }
+        let (store, dir): (DiskSessionStore?, URL) = {
+            diskStoreLock.lock(); defer { diskStoreLock.unlock() }
+            return (_diskSessionStore, _diskCacheDirectory)
+        }()
+        if let store {
+            store.clear()
+        } else {
+            DiskSessionStore.clearDirectory(dir)
+        }
+    }
+
     /// Prefix-cache counters (thread-safe; readable while a request runs).
-    public var hotSessionStats: HotSessionStats { sessionPool.stats }
+    public var hotSessionStats: HotSessionStats {
+        var s = sessionPool.stats
+        if let store = currentDiskStore() {
+            let d = store.stats
+            s.diskEnabled = true
+            s.diskEntries = d.entries
+            s.diskBytes = d.bytes
+            s.diskMaxBytes = d.maxBytes
+        }
+        return s
+    }
 
     private struct SnapshotBufferEntry {
         let buf: MTLBuffer
@@ -1329,11 +1453,14 @@ public final class MistralEngine: @unchecked Sendable {
         liveContainsThink = false
     }
 
-    /// Position the engine at the longest exactly reusable prefix of `prompt`: the live GPU state in place (zero copy)
-    /// or a restored pool snapshot; otherwise reset. The displaced live state is snapshotted into the pool first
-    /// unless it contains `[THINK]` reasoning tokens (which would overwrite the retained pre-`[THINK]` anchor).
+    /// Position the engine at the longest exactly reusable prefix of `prompt`: the live GPU state in place (zero copy),
+    /// a restored pool snapshot, or a restored disk snapshot; otherwise reset. The displaced live state is snapshotted into
+    /// the pool (and persisted to disk when enabled) first unless it contains `[THINK]` reasoning tokens (which would
+    /// overwrite the retained pre-`[THINK]` anchor).
     private func resumeFromCache(_ prompt: [Int], mediaSpans: [MediaSpan] = [],
+                                 profile: PrefixStateProfile,
                                  requireMTP: Bool) throws -> (tokens: Int, source: String, snapshot: SessionSnapshot?) {
+        let checksum = sessionChecksum(for: profile)
         if !liveTokens.isEmpty, liveTokens.count < prompt.count, !requireMTP || liveMTPAligned,
            prompt.starts(with: liveTokens),
            MediaSpan.prefixMatches(liveMediaSpans, length: liveTokens.count, in: mediaSpans) {
@@ -1341,47 +1468,76 @@ public final class MistralEngine: @unchecked Sendable {
             return (liveTokens.count, "live", nil)
         }
         if !liveTokens.isEmpty && !liveContainsThink {
-            sessionPool.insert(try captureSnapshot(kind: .session, tokens: liveTokens,
-                                                   mediaSpans: liveMediaSpans, mtpAligned: liveMTPAligned))
+            let displaced = try captureSnapshot(kind: .session, tokens: liveTokens,
+                                                mediaSpans: liveMediaSpans, mtpAligned: liveMTPAligned)
+            sessionPool.insert(displaced)
+            currentDiskStore()?.saveAsync(displaced, checksum: checksum)
         }
         if let s = sessionPool.bestMatch(for: prompt, mediaSpans: mediaSpans, requireMTP: requireMTP) {
             try restoreSnapshot(s)
             sessionPool.record(pool: true, cached: s.tokens.count)
             return (s.tokens.count, "pool", s)
         }
+        if let store = currentDiskStore(),
+           let s = store.bestMatch(for: prompt, mediaSpans: mediaSpans, checksum: checksum, requireMTP: requireMTP) {
+            try restoreSnapshot(s)
+            sessionPool.record(disk: true, cached: s.tokens.count)
+            return (s.tokens.count, "disk", s)
+        }
         reset()
         sessionPool.record(cached: 0)
         return (0, "", nil)
     }
 
-    /// FNV-1a of the model config + MTP presence: `.m5session` files only load into an identical engine layout.
-    var sessionChecksum: UInt64 {
+    private static func computeSessionChecksumBase(config: MistralModelConfig, hasMTP: Bool, layerCount: Int) -> UInt64 {
         let enc = JSONEncoder()
         enc.outputFormatting = .sortedKeys
         let cfg = (try? enc.encode(config)) ?? Data()
-        return SessionFile.fnv1a(Array(cfg) + Array("|mtp=\(mtp != nil)|layers=\(layers.count)".utf8))
+        return SessionFile.fnv1a(Array(cfg) + Array("|mtp=\(hasMTP)|layers=\(layerCount)|profile=".utf8))
+    }
+
+    /// FNV-1a of the model config + MTP presence + layer count + `PrefixStateProfile`.
+    func sessionChecksum(for profile: PrefixStateProfile) -> UInt64 {
+        SessionFile.fnv1a(profile.canonicalKey.utf8, seed: sessionChecksumBase)
+    }
+
+    /// FNV-1a of the model config + MTP presence + active prefix state profile.
+    var sessionChecksum: UInt64 {
+        sessionChecksum(for: livePrefixStateProfile ?? PrefixStateProfile(GenerationOptions()))
     }
 
     /// Serialize the live session (tokens + full GPU state) to a `.m5session` file (atomic write).
-    public func saveSession(to path: String) throws {
+    public func saveSession(to path: String, profile: PrefixStateProfile? = nil) throws {
         generationLock.lock(); defer { generationLock.unlock() }
         guard !liveTokens.isEmpty else { throw SessionFileError.noLiveSession }
+        let saveProfile = profile ?? livePrefixStateProfile ?? PrefixStateProfile(GenerationOptions())
         let s = try captureSnapshot(kind: .session, tokens: liveTokens, mediaSpans: liveMediaSpans, mtpAligned: liveMTPAligned)
-        try SessionFile.encode(s, checksum: sessionChecksum).write(to: URL(fileURLWithPath: path), options: .atomic)
+        try SessionFile.encode(s, checksum: sessionChecksum(for: saveProfile)).write(to: URL(fileURLWithPath: path), options: .atomic)
     }
 
-    /// Restore a `.m5session` file as the live session (magic / version / config checksum / layout checked first).
-    /// The current live session is kept in the pool. Returns the restored token sequence.
+    /// Restore a `.m5session` file as the live session (magic / version / config + profile checksum / layout checked first).
+    /// The current live session is kept in the pool when compatible. Returns the restored token sequence.
     @discardableResult
-    public func loadSession(from path: String) throws -> [Int] {
+    public func loadSession(from path: String, profile: PrefixStateProfile? = nil) throws -> [Int] {
         generationLock.lock(); defer { generationLock.unlock() }
+        let expectedProfile = profile ?? livePrefixStateProfile ?? PrefixStateProfile(GenerationOptions())
+        let expectedChecksum = sessionChecksum(for: expectedProfile)
         let s = try SessionFile.decode(try Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe),
-                                       checksum: sessionChecksum)
-        if !liveTokens.isEmpty && !liveContainsThink {
-            sessionPool.insert(try captureSnapshot(kind: .session, tokens: liveTokens,
-                                                   mediaSpans: liveMediaSpans, mtpAligned: liveMTPAligned))
+                                       checksum: expectedChecksum)
+        if let prior = livePrefixStateProfile, prior != expectedProfile {
+            // Never mix snapshots from different profiles inside `sessionPool` or persist them under the wrong checksum.
+            sessionPool.removeAll()
+        } else if !liveTokens.isEmpty && !liveContainsThink {
+            let displaced = try captureSnapshot(kind: .session, tokens: liveTokens,
+                                                mediaSpans: liveMediaSpans, mtpAligned: liveMTPAligned)
+            sessionPool.insert(displaced)
+            if let prior = livePrefixStateProfile {
+                currentDiskStore()?.saveAsync(displaced, checksum: sessionChecksum(for: prior))
+            }
         }
         try restoreSnapshot(s)
+        livePrefixStateProfile = expectedProfile
+        setPoolChecksum(expectedChecksum)
         sessionPool.setLiveTokens(liveTokens.count)
         return s.tokens
     }
@@ -3116,6 +3272,7 @@ public final class MistralEngine: @unchecked Sendable {
             return ([], tel)
         }
         let requestedPrefixStateProfile = PrefixStateProfile(o)
+        let requestedChecksum = sessionChecksum(for: requestedPrefixStateProfile)
         if let prior = livePrefixStateProfile, prior != requestedPrefixStateProfile {
             // These options change model math/routing. A token-identical prefix is not a valid state match across
             // profiles, so discard both the live GPU state and all snapshots made from it before cache lookup.
@@ -3124,6 +3281,7 @@ public final class MistralEngine: @unchecked Sendable {
         }
         // A rewind snapshot can be inserted before generation finishes, even if a later step throws.
         livePrefixStateProfile = requestedPrefixStateProfile
+        setPoolChecksum(requestedChecksum)
         // Low-latency scheduling: run this decode at user-interactive QoS (restored afterwards).
         let ll = o.lowLatencyScheduling
         let savedQoS = qos_class_self()
@@ -3373,7 +3531,8 @@ public final class MistralEngine: @unchecked Sendable {
         var promptAnchorSnapshot: SessionSnapshot? = nil
         if o.usePrefixCache && prompt.count > 1 {
             let tc = now()
-            (resume, tel.prefixCacheSource, resumedSnapshot) = try resumeFromCache(prompt, mediaSpans: mediaSpans, requireMTP: useMTP)
+            (resume, tel.prefixCacheSource, resumedSnapshot) = try resumeFromCache(
+                prompt, mediaSpans: mediaSpans, profile: requestedPrefixStateProfile, requireMTP: useMTP)
             cacheNs += now() - tc
         } else {
             reset()
@@ -3537,8 +3696,10 @@ public final class MistralEngine: @unchecked Sendable {
                 }
                 let tc = now()
                 let cpMedia = mediaSpans.filter { $0.position + $0.count <= end }
-                sessionPool.insert(try captureSnapshot(kind: .checkpoint, tokens: Array(prompt[..<end]),
-                                                       mediaSpans: cpMedia, mtpAligned: useMTP))
+                let cp = try captureSnapshot(kind: .checkpoint, tokens: Array(prompt[..<end]),
+                                             mediaSpans: cpMedia, mtpAligned: useMTP)
+                sessionPool.insert(cp)
+                currentDiskStore()?.saveAsync(cp, checksum: requestedChecksum)
                 cacheNs += now() - tc
                 if useMTP {
                     writeTokens([Int32(prompt[end])], to: scratch.mtpTokens)
@@ -4560,6 +4721,7 @@ public final class MistralEngine: @unchecked Sendable {
             var s = anchor
             s.kind = .session
             sessionPool.insert(s)
+            currentDiskStore()?.saveAsync(s, checksum: requestedChecksum)
         }
         if o.decodeRoutingDiffersFromPrompt && !committed.isEmpty {
             // Reusing these reply rows would make the next answer depend on whether the cache survived. Leave the live

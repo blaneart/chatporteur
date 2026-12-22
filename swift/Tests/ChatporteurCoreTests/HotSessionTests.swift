@@ -11,7 +11,9 @@ final class HotSessionTests: XCTestCase {
     func makeEngine(maxRows: Int = 32, slots: Int = 3, mtp: Bool = true,
                     tokenizer: TekkenTokenizer? = nil,
                     checkpointMilestones: [Int] = [4_096, 16_384, 32_768],
-                    kvPageRows: Int = 2_048) throws -> MistralEngine {
+                    kvPageRows: Int = 2_048,
+                    diskCacheDir: String? = nil,
+                    diskCacheMaxBytes: Int = 64 * 1024 * 1024) throws -> MistralEngine {
         var o = EngineOptions()
         o.maxContext = 512
         o.maxBatchRows = maxRows
@@ -21,6 +23,9 @@ final class HotSessionTests: XCTestCase {
         o.loadMTP = mtp
         o.checkpointMilestones = checkpointMilestones
         o.kvPageRows = kvPageRows
+        o.diskSessionCacheEnabled = diskCacheDir != nil
+        o.diskSessionCacheDirectory = diskCacheDir
+        o.diskSessionCacheMaxBytes = diskCacheMaxBytes
         return try MistralEngine(config: Self.cfg, weights: Self.store, tokenizer: tokenizer, options: o, context: TS.ctx)
     }
 
@@ -570,5 +575,215 @@ final class HotSessionTests: XCTestCase {
             XCTAssertEqual(t32.cachedPrefixTokens, 32)
             XCTAssertEqual(a32, try cold(div32, 8, mtp: mtp), "checkpoint 32 parity MTP=\(mtp)")
         }
+    }
+
+    // MARK: Phase 3: PrefixStateProfile checksums and bounded DiskSessionStore
+
+    private func tempDiskDir(_ prefix: String = "m5disk") throws -> URL {
+        let url = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    func testPrefixStateProfileMismatchRejectsSessionFileAndDiskCache() throws {
+        let dir = try tempDiskDir("m5prof")
+        let filesDir = try tempDiskDir("m5prof-files")
+        defer {
+            try? FileManager.default.removeItem(at: dir)
+            try? FileManager.default.removeItem(at: filesDir)
+        }
+
+        var baseline = opts(10, mtp: false)
+        baseline.fastMoEKernel = false
+        var floor5 = opts(10, mtp: false)
+        floor5.promptExpertFloor = 5
+        var halfMath = opts(10, mtp: false)
+        halfMath.fastHalfMath = true
+        let opt = opts(10, mtp: false)
+
+        // Ensure canonicalKey is distinct for every modified profile (and stable across repeat calls).
+        XCTAssertEqual(PrefixStateProfile(opt).canonicalKey, PrefixStateProfile(opt).canonicalKey)
+        XCTAssertNotEqual(PrefixStateProfile(opt).canonicalKey, PrefixStateProfile(baseline).canonicalKey)
+        XCTAssertNotEqual(PrefixStateProfile(opt).canonicalKey, PrefixStateProfile(floor5).canonicalKey)
+        XCTAssertNotEqual(PrefixStateProfile(opt).canonicalKey, PrefixStateProfile(halfMath).canonicalKey)
+
+        let p = prompt(120, 24)
+        let e = try makeEngine(slots: 1, mtp: false, diskCacheDir: dir.path)
+        XCTAssertNotEqual(e.sessionChecksum(for: PrefixStateProfile(opt)),
+                          e.sessionChecksum(for: PrefixStateProfile(baseline)))
+        XCTAssertNotEqual(e.sessionChecksum(for: PrefixStateProfile(opt)),
+                          e.sessionChecksum(for: PrefixStateProfile(floor5)))
+
+        // 1. Save .m5session (outside DiskSessionStore dir so orphan cleanup keeps it) & persist to disk under baseline.
+        _ = try e.generateTokens(prompt: p, options: baseline)
+        let baseHist = e.liveTokens
+        let baseFile = filesDir.appendingPathComponent("baseline.m5session").path
+        try e.saveSession(to: baseFile)
+        _ = try e.generateTokens(prompt: prompt(121, 18), options: baseline)
+        e.diskSessionStore?.flush()
+
+        // 2. Save .m5session & persist to disk under floor5 (promptExpertFloor = 5).
+        _ = try e.generateTokens(prompt: p, options: floor5)
+        let floorFile = filesDir.appendingPathComponent("floor5.m5session").path
+        try e.saveSession(to: floorFile)
+        _ = try e.generateTokens(prompt: prompt(122, 18), options: floor5)
+        e.diskSessionStore?.flush()
+
+        XCTAssertGreaterThanOrEqual(e.hotSessionStats.diskEntries, 2)
+
+        // 3. Fresh opt engine rejects both .m5session files with configMismatch and misses DiskSessionStore cleanly.
+        let fresh = try makeEngine(slots: 1, mtp: false, diskCacheDir: dir.path)
+        for file in [baseFile, floorFile] {
+            XCTAssertThrowsError(try fresh.loadSession(from: file)) { err in
+                if case SessionFileError.configMismatch = err {} else {
+                    XCTFail("expected configMismatch, got \(err)")
+                }
+            }
+            XCTAssertThrowsError(try fresh.loadSession(from: file, profile: PrefixStateProfile(opt))) { err in
+                if case SessionFileError.configMismatch = err {} else {
+                    XCTFail("expected configMismatch, got \(err)")
+                }
+            }
+        }
+
+        let (_, telOpt) = try fresh.generateTokens(prompt: baseHist + [7, 8], options: opt)
+        XCTAssertEqual(telOpt.cachedPrefixTokens, 0)
+        XCTAssertEqual(telOpt.prefixCacheSource, "")
+        XCTAssertEqual(fresh.hotSessionStats.diskHits, 0)
+
+        // 4. Loading baseline file with explicit baseline profile succeeds, and a subsequent opt request invalidates cleanly.
+        XCTAssertEqual(try fresh.loadSession(from: baseFile, profile: PrefixStateProfile(baseline)), baseHist)
+        let (_, telAfterLoad) = try fresh.generateTokens(prompt: baseHist + [9, 10], options: opt)
+        XCTAssertEqual(telAfterLoad.cachedPrefixTokens, 0)
+        XCTAssertEqual(telAfterLoad.prefixCacheSource, "")
+    }
+
+    func testDiskSessionStoreEvictionReloadAndBitExactParity() throws {
+        for mtp in [false, true] {
+            let dir = try tempDiskDir("m5evict-\(mtp)")
+            defer { try? FileManager.default.removeItem(at: dir) }
+
+            let e1 = try makeEngine(slots: 1, mtp: mtp, diskCacheDir: dir.path)
+            let pA = prompt(200, 23)
+            _ = try gen(e1, pA, 12, mtp: mtp)
+            let histA = e1.liveTokens
+
+            // Displace Chat A to RAM pool, then evict Chat A from RAM pool via Chat C.
+            _ = try gen(e1, prompt(201, 20), 8, mtp: mtp)
+            _ = try gen(e1, prompt(202, 20), 8, mtp: mtp)
+            e1.diskSessionStore?.flush()
+
+            XCTAssertFalse(e1.sessionPool.slotTokens.contains(histA), "Chat A must be evicted from RAM pool (MTP=\(mtp))")
+            XCTAssertGreaterThan(e1.hotSessionStats.diskEntries, 0)
+
+            // Same engine hits disk after RAM eviction and matches cold bit-exact.
+            let pA2 = histA + [13, 14, 15]
+            let (got1, tel1) = try gen(e1, pA2, 14, mtp: mtp)
+            XCTAssertEqual(tel1.prefixCacheSource, "disk", "MTP=\(mtp)")
+            XCTAssertEqual(tel1.cachedPrefixTokens, histA.count, "MTP=\(mtp)")
+            XCTAssertEqual(got1, try cold(pA2, 14, mtp: mtp), "evicted disk hit parity MTP=\(mtp)")
+            XCTAssertEqual(e1.hotSessionStats.diskHits, 1)
+            XCTAssertEqual(e1.hotSessionStats.hits, e1.hotSessionStats.liveHits + e1.hotSessionStats.poolHits + e1.hotSessionStats.diskHits)
+
+            // Fresh Engine 2 pointing at the same directory also hits disk and matches cold bit-exact.
+            let e2 = try makeEngine(slots: 1, mtp: mtp, diskCacheDir: dir.path)
+            let pA3 = histA + [21, 22, 23]
+            let (got2, tel2) = try gen(e2, pA3, 14, mtp: mtp)
+            XCTAssertEqual(tel2.prefixCacheSource, "disk", "fresh engine MTP=\(mtp)")
+            XCTAssertEqual(tel2.cachedPrefixTokens, histA.count, "fresh engine MTP=\(mtp)")
+            XCTAssertEqual(got2, try cold(pA3, 14, mtp: mtp), "fresh engine disk hit parity MTP=\(mtp)")
+            if mtp { assertMTPCacheMatches(e2, coldEngine, "disk reload") }
+            XCTAssertTrue(e2.hotSessionStats.diskEnabled)
+            XCTAssertEqual(e2.hotSessionStats.diskHits, 1)
+        }
+    }
+
+    func testDiskSessionStoreLRUCapAndClear() throws {
+        let dir = try tempDiskDir("m5lru")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        func makeSnap(_ tok: [Int], payloadBytes: Int) -> SessionSnapshot {
+            SessionSnapshot(kind: .session, tokens: tok, mtpPosition: 0, mtpAligned: false,
+                            blobs: [Data(repeating: UInt8(tok[0] & 0xff), count: payloadBytes)])
+        }
+
+        let s1 = makeSnap([1, 2, 3], payloadBytes: 200)
+        let encodedSize = SessionFile.encode(s1, checksum: 7).count
+        let maxBytes = encodedSize * 2 + 10
+        let store = DiskSessionStore(directory: dir, maxBytes: maxBytes)
+
+        // Verify POSIX 0700 directory permissions.
+        let dirAttrs = try FileManager.default.attributesOfItem(atPath: dir.path)
+        XCTAssertEqual((dirAttrs[.posixPermissions] as? NSNumber)?.intValue, 0o700)
+
+        let s2 = makeSnap([4, 5, 6], payloadBytes: 200)
+        let s3 = makeSnap([7, 8, 9], payloadBytes: 200)
+        store.saveAsync(s1, checksum: 7)
+        store.flush()
+        store.saveAsync(s2, checksum: 7)
+        store.flush()
+        // Touch s1 so s2 becomes the oldest LRU victim.
+        XCTAssertNotNil(store.bestMatch(for: [1, 2, 3, 99], checksum: 7, requireMTP: false))
+        store.saveAsync(s3, checksum: 7)
+        store.flush()
+
+        XCTAssertEqual(store.stats.entries, 2)
+        XCTAssertLessThanOrEqual(store.stats.bytes, maxBytes)
+        XCTAssertEqual(DiskSessionStore.currentUsage(directory: dir).entries, 2)
+        XCTAssertNotNil(store.bestMatch(for: [1, 2, 3, 99], checksum: 7, requireMTP: false), "MRU s1 must remain")
+        XCTAssertNil(store.bestMatch(for: [4, 5, 6, 99], checksum: 7, requireMTP: false), "LRU s2 must be evicted")
+        XCTAssertNotNil(store.bestMatch(for: [7, 8, 9, 99], checksum: 7, requireMTP: false), "new s3 must remain")
+
+        // Verify POSIX 0600 permissions on manifest.json and .m5session files.
+        let files = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+        let sessionFiles = files.filter { $0.pathExtension == "m5session" }
+        XCTAssertEqual(sessionFiles.count, 2)
+        for file in sessionFiles + [dir.appendingPathComponent("manifest.json")] {
+            let attrs = try FileManager.default.attributesOfItem(atPath: file.path)
+            XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o600, "mode 0600 on \(file.lastPathComponent)")
+        }
+
+        // Reconfigure live on an engine and clear via clearDiskSessionCache().
+        let e = try makeEngine(slots: 1, mtp: false)
+        XCTAssertFalse(e.hotSessionStats.diskEnabled)
+        e.configureDiskSessionCache(enabled: true, maxBytes: maxBytes, directory: dir.path)
+        XCTAssertTrue(e.hotSessionStats.diskEnabled)
+        XCTAssertEqual(e.hotSessionStats.diskEntries, 2)
+        e.clearDiskSessionCache()
+        XCTAssertEqual(e.hotSessionStats.diskEntries, 0)
+        XCTAssertEqual(e.hotSessionStats.diskBytes, 0)
+        XCTAssertEqual(DiskSessionStore.currentUsage(directory: dir).entries, 0)
+        XCTAssertEqual(DiskSessionStore.currentUsage(directory: dir).bytes, 0)
+        let remaining = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+        XCTAssertTrue(remaining.filter { $0.pathExtension == "m5session" || $0.lastPathComponent == "manifest.json" }.isEmpty)
+
+        // Disable live without reloading weights.
+        e.configureDiskSessionCache(enabled: false, maxBytes: maxBytes, directory: dir.path)
+        XCTAssertFalse(e.hotSessionStats.diskEnabled)
+    }
+
+    func testDiskSessionStoreReusesCorruptManifestSafely() throws {
+        let dir = try tempDiskDir("m5corrupt")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let manifestURL = dir.appendingPathComponent("manifest.json")
+        let orphanURL = dir.appendingPathComponent("orphan-entry.m5session")
+        try Data("{not valid json!!!".utf8).write(to: manifestURL)
+        try Data([0xde, 0xad, 0xbe, 0xef]).write(to: orphanURL)
+
+        let store = DiskSessionStore(directory: dir, maxBytes: 1024 * 1024)
+        XCTAssertEqual(store.stats.entries, 0)
+        XCTAssertEqual(store.stats.bytes, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: orphanURL.path), "orphan .m5session must be deleted")
+        XCTAssertNil(store.bestMatch(for: [1, 2, 3], checksum: 1, requireMTP: false))
+
+        // Store must remain fully usable after recovery.
+        let s = SessionSnapshot(kind: .session, tokens: [10, 11, 12], mtpPosition: 0, mtpAligned: false,
+                                blobs: [Data([1, 2, 3, 4])])
+        store.saveAsync(s, checksum: 123)
+        store.flush()
+        XCTAssertEqual(store.stats.entries, 1)
+        XCTAssertEqual(store.bestMatch(for: [10, 11, 12, 13], checksum: 123, requireMTP: false)?.tokens, [10, 11, 12])
     }
 }
