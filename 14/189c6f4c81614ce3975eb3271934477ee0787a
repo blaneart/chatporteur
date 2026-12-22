@@ -1,0 +1,40 @@
+swift/Sources/ChatporteurCore/Cache/LFRUExpertCache.swift
+  s_1d12139b271c0e::t_242454c76841ba 21,29,35,37-42,44-47,53-58,71,76,81-82,84-88,125-126,128,135,150-151,156-157,161,164,171-172,174,177-179,181-182,187-192,194-206,239,246,347-350,357,400,456,463,507,570-571,576,578,581,591,598,604-605
+swift/Tests/ChatporteurCoreTests/IOTests.swift
+  s_1d12139b271c0e::t_fd2913f3ac839f 269-270,273-282,284-286,288-331,335,402,411-416,522-523,526-527,529
+swift/Tests/ChatporteurCoreTests/NVMeStreamingTests.swift
+  s_1d12139b271c0e::t_10384c030fe494 643,651-663
+swift/Sources/ChatporteurCLI/main.swift
+  s_1d12139b271c0e::t_b61432312a932e 1373,1376
+docs/DESIGN.md
+  s_9cd46dac5d5d12::t_84a9824b55ec84 141
+  s_1d12139b271c0e::t_54b8a34765ade5 140,144-152
+swift/Sources/ChatporteurCore/Model/MistralEngine.swift
+  s_1d12139b271c0e::t_2585a060f18e01 686,1964,1968,2034,2600,2604,2615,2955,3446,3451
+docs/BENCHMARKS.md
+  s_1d12139b271c0e::t_c60880d54f7b4b 400-440
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "14189c6f4c81614ce3975eb3271934477ee0787a",
+  "prompts": {},
+  "sessions": {
+    "s_1d12139b271c0e": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "fdc4785e-a89e-4a9a-b774-2aa38f373de9",
+        "model": "unknown"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    },
+    "s_9cd46dac5d5d12": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "aed5c28e-a09b-472a-8e00-ecd8ffe9c169",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
