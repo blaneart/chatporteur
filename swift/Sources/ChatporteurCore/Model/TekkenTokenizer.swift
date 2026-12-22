@@ -12,6 +12,38 @@ public enum ReasoningEffort: String, Sendable, CaseIterable, Codable {
     public var templateValue: String { self == .none ? "low" : rawValue }
 }
 
+/// Ordered multimodal content piece inside a user or tool message.
+public enum ChatContentPart: Sendable, Equatable {
+    case text(String)
+    case image(ImageInput)
+}
+
+/// An image scheduled into an expanded prompt token sequence (positions of every `[IMG]` token + span metadata).
+public struct ScheduledImage: Sendable, Equatable {
+    public let image: ImageInput
+    public let span: MediaSpan
+    public let mergedRows: Int
+    public let mergedCols: Int
+    /// Exact prompt indices of every `[IMG]` token belonging to this image (`count == mergedRows * mergedCols`).
+    public let tokenPositions: [Int]
+
+    public init(image: ImageInput, span: MediaSpan, mergedRows: Int, mergedCols: Int, tokenPositions: [Int]) {
+        self.image = image; self.span = span; self.mergedRows = mergedRows; self.mergedCols = mergedCols
+        self.tokenPositions = tokenPositions
+    }
+}
+
+/// Tokenized chat prompt with optional scheduled multimodal image spans.
+public struct MultimodalPrompt: Sendable, Equatable {
+    public var tokens: [Int]
+    public var images: [ScheduledImage]
+    public var mediaSpans: [MediaSpan] { images.map(\.span) }
+
+    public init(tokens: [Int], images: [ScheduledImage] = []) {
+        self.tokens = tokens; self.images = images
+    }
+}
+
 public struct ChatMessage: Sendable, Codable, Equatable {
     public enum Role: String, Sendable, Codable { case system, user, assistant, tool }
     public var role: Role
@@ -21,19 +53,42 @@ public struct ChatMessage: Sendable, Codable, Equatable {
     public var toolCalls: [ToolCall]
     /// `tool` messages: the id of the call this result answers (not rendered; Mistral 5 matches results by order).
     public var toolCallID: String?
+    /// Attached images (used when `parts == nil`; placed before `content`, matching Mistral's multimodal template).
+    public var images: [ImageInput]
+    /// Optional explicit ordered text/image chunks (preserves interleaved `[text, image, text]` from APIs).
+    public var parts: [ChatContentPart]?
+
+    public var hasImages: Bool {
+        if !images.isEmpty { return true }
+        return parts?.contains(where: { if case .image = $0 { return true }; return false }) ?? false
+    }
+
+    public var orderedParts: [ChatContentPart] {
+        if let parts { return parts }
+        var out: [ChatContentPart] = images.map { .image($0) }
+        if !content.isEmpty { out.append(.text(content)) }
+        return out
+    }
 
     public init(role: Role, content: String, reasoningContent: String? = nil, toolCalls: [ToolCall] = [],
-                toolCallID: String? = nil) {
+                toolCallID: String? = nil, images: [ImageInput] = [], parts: [ChatContentPart]? = nil) {
         self.role = role; self.content = content; self.reasoningContent = reasoningContent
-        self.toolCalls = toolCalls; self.toolCallID = toolCallID
+        self.toolCalls = toolCalls; self.toolCallID = toolCallID; self.images = images; self.parts = parts
     }
     public static func system(_ s: String) -> ChatMessage { .init(role: .system, content: s) }
-    public static func user(_ s: String) -> ChatMessage { .init(role: .user, content: s) }
+    public static func user(_ s: String, images: [ImageInput] = []) -> ChatMessage {
+        .init(role: .user, content: s, images: images)
+    }
+    public static func user(parts: [ChatContentPart]) -> ChatMessage {
+        let joined = parts.compactMap { if case .text(let s) = $0 { return s }; return nil }.joined()
+        return .init(role: .user, content: joined, parts: parts)
+    }
     public static func assistant(_ s: String, reasoning: String? = nil, toolCalls: [ToolCall] = []) -> ChatMessage {
         .init(role: .assistant, content: s, reasoningContent: reasoning, toolCalls: toolCalls)
     }
-    public static func tool(_ s: String, callID: String? = nil) -> ChatMessage {
-        .init(role: .tool, content: s, toolCallID: callID)
+    public static func tool(_ s: String, callID: String? = nil, images: [ImageInput] = [],
+                            parts: [ChatContentPart]? = nil) -> ChatMessage {
+        .init(role: .tool, content: s, toolCallID: callID, images: images, parts: parts)
     }
 
     enum CodingKeys: String, CodingKey { case role, content, reasoningContent, toolCalls, toolCallID }
@@ -44,6 +99,16 @@ public struct ChatMessage: Sendable, Codable, Equatable {
         reasoningContent = try c.decodeIfPresent(String.self, forKey: .reasoningContent)
         toolCalls = try c.decodeIfPresent([ToolCall].self, forKey: .toolCalls) ?? []
         toolCallID = try c.decodeIfPresent(String.self, forKey: .toolCallID)
+        images = []
+        parts = nil
+    }
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(role, forKey: .role)
+        try c.encode(content, forKey: .content)
+        try c.encodeIfPresent(reasoningContent, forKey: .reasoningContent)
+        try c.encode(toolCalls, forKey: .toolCalls)
+        try c.encodeIfPresent(toolCallID, forKey: .toolCallID)
     }
 }
 
@@ -64,6 +129,10 @@ public final class TekkenTokenizer: @unchecked Sendable {
     public let availableToolsEndId: Int?
     public let toolResultsId: Int?
     public let toolResultsEndId: Int?
+    /// Mistral 5 / Pixtral multimodal special tokens (`[IMG]` = 10, `[IMG_BREAK]` = 12, `[IMG_END]` = 13).
+    public let imageTokenId: Int?
+    public let imageBreakTokenId: Int?
+    public let imageEndTokenId: Int?
     /// Special ids whose literal text must reach the output parser (they are skipped by `StreamDecoder`).
     public let parserSpecialIds: [Int: String]
 
@@ -196,6 +265,9 @@ public final class TekkenTokenizer: @unchecked Sendable {
         availableToolsEndId = vocab["[/AVAILABLE_TOOLS]"].map(Int.init)
         toolResultsId = vocab["[TOOL_RESULTS]"].map(Int.init)
         toolResultsEndId = vocab["[/TOOL_RESULTS]"].map(Int.init)
+        imageTokenId = vocab["[IMG]"].map(Int.init)
+        imageBreakTokenId = vocab["[IMG_BREAK]"].map(Int.init)
+        imageEndTokenId = vocab["[IMG_END]"].map(Int.init)
         var ps: [Int: String] = [:]
         for t in ["[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]"] { if let id = vocab[t] { ps[Int(id)] = t } }
         parserSpecialIds = ps
@@ -206,6 +278,8 @@ public final class TekkenTokenizer: @unchecked Sendable {
 
     // MARK: Encoding
 
+    /// Encode text that may contain control tokens (`[INST]`, `</s>`, ...). Only for text this app wrote itself.
+    /// Use `encodeText` for anything a user, file, web page or tool supplied.
     public func encode(_ text: String, addBOS: Bool = false) -> [Int] {
         var out: [Int] = addBOS ? [bosTokenId] : []
         let bytes = Array(text.utf8)
@@ -229,6 +303,24 @@ public final class TekkenTokenizer: @unchecked Sendable {
         }
         if segStart < bytes.count { encodeOrdinary(bytes[segStart..<bytes.count], into: &out) }
         return out
+    }
+
+    /// Encode untrusted text: a literal `</s>` or `[INST]` becomes ordinary characters, never a control token.
+    public func encodeText(_ text: String) -> [Int] {
+        var out: [Int] = []
+        let bytes = Array(text.utf8)
+        if !bytes.isEmpty { encodeOrdinary(bytes[...], into: &out) }
+        return out
+    }
+
+    public func encode(_ segments: [PromptSegment]) -> [Int] {
+        segments.flatMap { segment -> [Int] in
+            switch segment {
+            case .control(let s): return encode(s)
+            case .text(let s): return encodeText(s)
+            case .image: return []   // needs the model's image settings: see `encodeMultimodal`
+            }
+        }
     }
 
     private func encodeOrdinary(_ slice: ArraySlice<UInt8>, into out: inout [Int]) {
@@ -337,31 +429,58 @@ public final class TekkenTokenizer: @unchecked Sendable {
 
     // MARK: Chat template (Mistral 5)
 
+    /// Readable form of the prompt. Don't tokenize this string: message text and control tokens look the same in it.
     public func renderChat(_ messages: [ChatMessage], reasoningEffort: ReasoningEffort = .high,
                            toolsJSON: String? = nil, continueFinalMessage: Bool = false) -> String {
-        var s = bosToken
+        chatSegments(messages, reasoningEffort: reasoningEffort, toolsJSON: toolsJSON,
+                     continueFinalMessage: continueFinalMessage).map(\.string).joined()
+    }
+
+    /// The chat template with control tokens kept apart from message, tool and reasoning text.
+    public func chatSegments(_ messages: [ChatMessage], reasoningEffort: ReasoningEffort = .high,
+                             toolsJSON: String? = nil, continueFinalMessage: Bool = false) -> [PromptSegment] {
+        var s: [PromptSegment] = [.control(bosToken)]
         var firstUser = true
         for (i, m) in messages.enumerated() {
             switch m.role {
             case .system:
-                s += "[SYSTEM_PROMPT]" + m.content + "[/SYSTEM_PROMPT]"
+                s += [.control("[SYSTEM_PROMPT]"), .text(m.content), .control("[/SYSTEM_PROMPT]")]
             case .user:
                 if firstUser {
-                    if let t = toolsJSON, !t.isEmpty { s += "[AVAILABLE_TOOLS]" + t + "[/AVAILABLE_TOOLS]" }
-                    s += "[MODEL_SETTINGS]{\"reasoning_effort\": \"" + reasoningEffort.templateValue + "\"}[/MODEL_SETTINGS]"
+                    if let t = toolsJSON, !t.isEmpty {
+                        s += [.control("[AVAILABLE_TOOLS]"), .text(t), .control("[/AVAILABLE_TOOLS]")]
+                    }
+                    s.append(.control("[MODEL_SETTINGS]{\"reasoning_effort\": \"" + reasoningEffort.templateValue + "\"}[/MODEL_SETTINGS]"))
                     firstUser = false
                 }
-                s += "[INST]" + m.content + "[/INST]"
+                s += [.control("[INST]")] + bodySegments(m) + [.control("[/INST]")]
             case .assistant:
-                if let r = m.reasoningContent, !r.isEmpty { s += "[THINK]" + r + "[/THINK]" }
-                s += m.content
-                for c in m.toolCalls { s += "[TOOL_CALLS]" + c.name + "[ARGS]" + c.argumentsJSON }
-                if !(i == messages.count - 1 && continueFinalMessage) { s += eosToken }
+                if let r = m.reasoningContent, !r.isEmpty {
+                    s += [.control("[THINK]"), .text(r), .control("[/THINK]")]
+                }
+                s.append(.text(m.content))
+                for c in m.toolCalls {
+                    s += [.control("[TOOL_CALLS]"), .text(c.name), .control("[ARGS]"), .text(c.argumentsJSON)]
+                }
+                if !(i == messages.count - 1 && continueFinalMessage) { s.append(.control(eosToken)) }
             case .tool:
-                s += "[TOOL_RESULTS]" + m.content + "[/TOOL_RESULTS]"
+                s += [.control("[TOOL_RESULTS]")] + bodySegments(m) + [.control("[/TOOL_RESULTS]")]
             }
         }
         return s
+    }
+
+    private func bodySegments(_ m: ChatMessage) -> [PromptSegment] {
+        guard m.hasImages else { return [.text(m.content)] }
+        var out: [PromptSegment] = []
+        for part in m.orderedParts {
+            switch part {
+            case .image(let image): out.append(.image(image))
+            case .text(let t):
+                if case .text(let previous)? = out.last { out[out.count - 1] = .text(previous + t) } else { out.append(.text(t)) }
+            }
+        }
+        return out
     }
 
     /// `tools | tojson` exactly as the Jinja template renders it (Python `json.dumps`, key order preserved).
@@ -371,7 +490,45 @@ public final class TekkenTokenizer: @unchecked Sendable {
 
     public func encodeChat(_ messages: [ChatMessage], reasoningEffort: ReasoningEffort = .high,
                            toolsJSON: String? = nil) -> [Int] {
-        encode(renderChat(messages, reasoningEffort: reasoningEffort, toolsJSON: toolsJSON))
+        encode(chatSegments(messages, reasoningEffort: reasoningEffort, toolsJSON: toolsJSON))
+    }
+
+    /// Encode a Mistral 5 chat including Pixtral image placeholder expansion (`[IMG]` / `[IMG_BREAK]` / `[IMG_END]`).
+    /// For text-only chats this produces the exact same token IDs as `encodeChat` with zero extra work.
+    public func encodeMultimodalChat(_ messages: [ChatMessage], config: MistralModelConfig,
+                                     reasoningEffort: ReasoningEffort = .high,
+                                     toolsJSON: String? = nil,
+                                     continueFinalMessage: Bool = false) throws -> MultimodalPrompt {
+        try encodeMultimodal(chatSegments(messages, reasoningEffort: reasoningEffort, toolsJSON: toolsJSON,
+                                          continueFinalMessage: continueFinalMessage), config: config)
+    }
+
+    /// Tokens for a prompt whose images are expanded into `[IMG]` rows, with the positions of each image.
+    public func encodeMultimodal(_ segments: [PromptSegment], config: MistralModelConfig) throws -> MultimodalPrompt {
+        let imgID = imageTokenId ?? config.imageTokenId
+        let brkID = imageBreakTokenId ?? config.imageBreakTokenId
+        let endID = imageEndTokenId ?? config.imageEndTokenId
+        var tokens: [Int] = []
+        var scheduled: [ScheduledImage] = []
+        for segment in segments {
+            guard case .image(let img) = segment else { tokens += encode([segment]); continue }
+            guard config.vision != nil else { throw VisionImageError.visionUnsupported }
+            let (rows, cols) = try PixtralImageProcessor.mergedGrid(for: img, config: config)
+            let spanStart = tokens.count
+            var positions: [Int] = []
+            positions.reserveCapacity(rows * cols)
+            for r in 0..<rows {
+                for _ in 0..<cols {
+                    positions.append(tokens.count)
+                    tokens.append(imgID)
+                }
+                tokens.append(r == rows - 1 ? endID : brkID)
+            }
+            let span = MediaSpan(position: spanStart, count: tokens.count - spanStart, digest: img.digest64)
+            scheduled.append(ScheduledImage(image: img, span: span, mergedRows: rows, mergedCols: cols,
+                                            tokenPositions: positions))
+        }
+        return MultimodalPrompt(tokens: tokens, images: scheduled)
     }
 }
 

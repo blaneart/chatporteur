@@ -37,8 +37,32 @@ func serve(_ dir: String, _ args: [String]) throws {
     var eo = EngineOptions()
     eo.maxContext = flagValue(args, "--max-context").flatMap(Int.init) ?? 32768
     eo.loadMTP = cfg.useMTP
-    if let p = flagValue(args, "--packed-experts") { eo.packedExpertsDirectory = p }
+    if let p = flagValue(args, "--packed-experts") {
+        eo.packedExpertsDirectory = p
+    } else {
+        let embedded = (dir as NSString).appendingPathComponent("packed_experts")
+        if FileManager.default.fileExists(atPath: (embedded as NSString).appendingPathComponent(PackedExperts.manifestName)) {
+            eo.packedExpertsDirectory = embedded
+        }
+    }
+    if let rb = flagValue(args, "--ram-budget").flatMap(Double.init) {
+        eo.ramBudgetGB = rb
+    } else if eo.packedExpertsDirectory != nil {
+        eo.ramBudgetGB = 32
+    }
+    if let eb = flagValue(args, "--early-boost").flatMap(Double.init) {
+        eo.earlyLayerBoost = eb
+    } else if eo.packedExpertsDirectory != nil {
+        eo.earlyLayerBoost = 1.5
+    }
     if let n = flagValue(args, "--session-slots").flatMap(Int.init) { eo.sessionSlots = n }
+
+    let flashTurbo = args.contains("--flash-turbo")
+    if flashTurbo {
+        server.optionsTransform = { o in
+            o.applyFlashTurbo()
+        }
+    }
 
     let t0 = Date()
     server.log("bound \(cfg.host):\(server.boundPort); loading \(dir) …")
@@ -48,9 +72,19 @@ func serve(_ dir: String, _ args: [String]) throws {
         fail("checkpoint has no tokenizer.json")
     }
     server.attach(engine, name: URL(fileURLWithPath: dir).lastPathComponent)
-    server.log(String(format: "loaded in %.1f s (MTP %@, prefix cache %@, context %d) — listening on http://%@:%d",
-                      Date().timeIntervalSince(t0), engine.hasMTP ? "on" : "off", cfg.usePrefixCache ? "on" : "off",
-                      eo.maxContext, cfg.host, server.boundPort))
+    var extras: [String] = []
+    if engine.streamedLayerCount > 0 {
+        var s = "streaming \(engine.streamedLayerCount) layers (\(engine.plannedHotSlots) hot / \(engine.plannedColdSlots) cold"
+        if let rb = eo.ramBudgetGB { s += String(format: ", %.1f GB budget", rb) }
+        s += String(format: ", boost %.2f)", eo.earlyLayerBoost)
+        extras.append(s)
+    }
+    if flashTurbo { extras.append("Flash Turbo on") }
+    let extraNote = extras.isEmpty ? "" : ", " + extras.joined(separator: ", ")
+    server.log(String(format: "loaded in %.1f s (MTP %@, vision %@, prefix cache %@, context %d%@) — listening on http://%@:%d",
+                      Date().timeIntervalSince(t0), engine.hasMTP ? "on" : "off",
+                      engine.supportsVision ? "on" : "off", cfg.usePrefixCache ? "on" : "off",
+                      eo.maxContext, extraNote, cfg.host, server.boundPort))
     server.log("  OpenAI:    POST /v1/chat/completions   Anthropic: POST /v1/messages, /v1/messages/count_tokens")
     server.runBlocking()
     engine.releaseResources()

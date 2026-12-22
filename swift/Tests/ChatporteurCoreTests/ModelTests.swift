@@ -320,11 +320,118 @@ final class EngineTests: XCTestCase {
         XCTAssertEqual(ids.count, 10)
         XCTAssertEqual(finished?.0, .maxTokens)
         XCTAssertEqual(finished?.1.generatedTokens, 10)
-        XCTAssertEqual(finished?.1.mtpRounds, 0, "sampling disables MTP")
+        XCTAssertGreaterThan(finished?.1.mtpRounds ?? 0, 0, "sampling supports exact speculative MTP rejection sampling")
         // same seed -> same sample path
         let again = try e.generateTokens(prompt: prompt, options: o).tokens
         XCTAssertEqual(again, ids)
         XCTAssertTrue(ids.allSatisfy { $0 >= 0 && $0 < Self.cfg.vocabSize })
+        // useMTP: false -> serial sampling with 0 MTP rounds
+        var serial = o; serial.useMTP = false; serial.usePLD = false
+        let rSerial = try e.generateTokens(prompt: prompt, options: serial)
+        XCTAssertEqual(rSerial.telemetry.mtpRounds, 0)
+        XCTAssertEqual(rSerial.tokens.count, 10)
+    }
+
+    func testLoopDetectorThresholdsAndCycleNextToken() {
+        func copies(_ cycle: [Int], _ n: Int) -> [Int] { (0..<n).flatMap { _ in cycle } }
+        // Short cycles need 256 repeated tokens
+        XCTAssertNil(LoopDetector.detect(copies([42], 255)))
+        XCTAssertEqual(LoopDetector.detect(copies([42], 256)), LoopDetection(period: 1, repeats: 256, nextToken: 42))
+        XCTAssertNil(LoopDetector.detect(copies([10, 20], 127)))
+        XCTAssertEqual(LoopDetector.detect(copies([10, 20], 128)), LoopDetection(period: 2, repeats: 128, nextToken: 10))
+
+        // Long cycles (like a reasoning loop) need 8 copies, also after unrelated text
+        let phrase = Array(100..<200), prefix = [1, 2, 3, 4, 5]
+        XCTAssertNil(LoopDetector.detect(prefix + copies(phrase, 7) + phrase.dropLast()))
+        XCTAssertEqual(LoopDetector.detect(prefix + copies(phrase, 8)), LoopDetection(period: 100, repeats: 8, nextToken: 100))
+
+        // `window` tokens are enough for every period, so callers may pass only that much of the tail
+        for p in [1, 7, 31, 32, 33, 127, 128] {
+            let tail = Array(copies(Array(500..<(500 + p)), 2 * LoopDetector.window / p + 1).suffix(LoopDetector.window))
+            XCTAssertEqual(LoopDetector.detect(tail)?.period, p)
+        }
+    }
+
+    func testLoopDetectorLeavesLegitimateRepetitionAlone() {
+        // Token shapes of answers that used to be cut off at the third copy
+        let row = [91, 48, 44, 32, 48, 44, 32, 48, 44, 32, 48, 93, 10]            // "[0, 0, 0, 0]\n"
+        let cases: [[Int]] = [
+            (0..<12).flatMap { _ in row },                                          // identical matrix rows
+            (0..<40).flatMap { _ in [48, 44, 32] },                                 // [0, 0, 0, ...
+            (0..<6).flatMap { _ in Array(200..<230) },                              // identical JSON records
+            (0..<20).flatMap { _ in [124, 45] },                                    // wide Markdown separator
+        ]
+        for c in cases {
+            for n in 1...c.count { XCTAssertNil(LoopDetector.detect(Array(c.prefix(n)))) }
+        }
+    }
+
+    func testSamplerRepetitionPenaltyAndExactRejectionSampling() throws {
+        // Repetition penalty: positive divided, negative multiplied, duplicates penalized once, -inf preserved
+        var logits: [Float] = [4.0, -2.0, 3.0, -Float.infinity]
+        logits.withUnsafeMutableBufferPointer { buf in
+            Sampler.applyRepetitionPenalty(buf.baseAddress!, count: buf.count, recent: [0, 0, 1, 3], penalty: 2.0)
+        }
+        XCTAssertEqual(logits[0], 2.0, accuracy: 1e-6)
+        XCTAssertEqual(logits[1], -4.0, accuracy: 1e-6)
+        XCTAssertEqual(logits[2], 3.0, accuracy: 1e-6)
+        XCTAssertEqual(logits[3], -Float.infinity)
+
+        // Exact Leviathan/Chen rejection sampling distribution check across all draft choices
+        let targetLogits: [Float] = [2.2, 1.5, 0.7, -0.5, -10.0]
+        let temp: Float = 0.7
+        let topP: Float = 0.95
+        // Exact analytical probabilities for topP = 0.95
+        let maxV = targetLogits.max()!
+        let exps = targetLogits.map { expf(($0 - maxV) / temp) }
+        let sumAll = exps.reduce(0, +)
+        var sortedIdx = targetLogits.indices.sorted { exps[$0] > exps[$1] }
+        var acc: Float = 0
+        var cut = sortedIdx.count
+        for (j, idx) in sortedIdx.enumerated() {
+            acc += exps[idx] / sumAll
+            if acc >= topP { cut = j + 1; break }
+        }
+        sortedIdx = Array(sortedIdx.prefix(cut))
+        let keptSum = sortedIdx.reduce(Float(0)) { $0 + exps[$1] }
+        var expected = [Double](repeating: 0, count: targetLogits.count)
+        for idx in sortedIdx { expected[idx] = Double(exps[idx] / keptSum) }
+
+        let trials = 20_000
+        for draft in [0, 2, 4] {
+            var counts = [Int](repeating: 0, count: targetLogits.count)
+            var rng = SplitMix64(seed: UInt64(100 + draft))
+            targetLogits.withUnsafeBufferPointer { buf in
+                for _ in 0..<trials {
+                    let tok: Int
+                    switch Sampler.verifyDraft(buf.baseAddress!, count: buf.count, draft: draft,
+                                               temperature: temp, topP: topP, rng: &rng) {
+                    case .accept: tok = draft
+                    case .reject(let rep): tok = rep
+                    }
+                    counts[tok] += 1
+                }
+            }
+            for i in 0..<targetLogits.count {
+                let emp = Double(counts[i]) / Double(trials)
+                XCTAssertEqual(emp, expected[i], accuracy: 0.02, "draft=\(draft) token=\(i)")
+            }
+        }
+    }
+
+    func testRepetitionPenaltySpeculativeMatchesSerialAndLoopBreakerParity() throws {
+        let e = try makeEngine()
+        // Penalized greedy (T = 0, repetitionPenalty = 1.25): speculative MTP+PLD must be bit-identical to serial!
+        var serial = GenerationOptions(maxTokens: 20, temperature: 0, useMTP: false, stopOnEOS: false,
+                                       repetitionPenalty: 1.25, loopBreaker: true)
+        serial.usePLD = false
+        var spec = GenerationOptions(maxTokens: 20, temperature: 0, useMTP: true, stopOnEOS: false,
+                                     repetitionPenalty: 1.25, loopBreaker: true)
+        spec.adaptiveMTP = false
+        let rSerial = try e.generateTokens(prompt: prompt, options: serial)
+        let rSpec = try e.generateTokens(prompt: prompt, options: spec)
+        XCTAssertEqual(rSpec.tokens, rSerial.tokens, "penalized greedy MTP must match serial bit-for-bit")
+        XCTAssertGreaterThan(rSpec.telemetry.mtpRounds, 0)
     }
 
     func testEngineWithoutMTPAndTelemetry() throws {

@@ -165,17 +165,17 @@ final class ToolCallProtocolTests: XCTestCase {
         let d = try XCTUnwrap(UserDefaults(suiteName: suite))
         let fresh = AppState(store: ConversationStore(directory: dir), defaults: d, sampleMemory: false) { MockBackend() }
         XCTAssertFalse(fresh.nativeDemoMode)
-        XCTAssertTrue(fresh.apiServerEnabled)
+        XCTAssertFalse(fresh.apiServerEnabled)
         XCTAssertEqual(fresh.apiServerPort, 8766)
         // Ignore the retired demo preference while keeping the API settings.
         let suite2 = suite + ".saved"
         let d2 = try XCTUnwrap(UserDefaults(suiteName: suite2))
         d2.set(true, forKey: "nativeDemoMode")
-        d2.set(false, forKey: "api.enabled")
+        d2.set(true, forKey: "api.enabled")
         d2.set(8790, forKey: "api.port")
         let saved = AppState(store: ConversationStore(directory: dir), defaults: d2, sampleMemory: false) { MockBackend() }
         XCTAssertFalse(saved.nativeDemoMode)
-        XCTAssertFalse(saved.apiServerEnabled)
+        XCTAssertTrue(saved.apiServerEnabled)
         XCTAssertEqual(saved.apiServerPort, 8790)
         d.removePersistentDomain(forName: suite)
         d2.removePersistentDomain(forName: suite2)

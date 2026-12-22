@@ -64,12 +64,16 @@ public enum BF16 {
 // MARK: - Kernel parameter mirrors (identical layout to the MSL `constant` structs)
 
 public struct WideReadParams {
-    public var rows, streams, dim: UInt32; public var eps: Float
-    public init(rows: UInt32, streams: UInt32, dim: UInt32, eps: Float) { self.rows = rows; self.streams = streams; self.dim = dim; self.eps = eps }
+    public var rows, streams, dim: UInt32; public var eps: Float; public var precomputed: UInt32
+    public init(rows: UInt32, streams: UInt32, dim: UInt32, eps: Float, precomputed: UInt32 = 0) {
+        self.rows = rows; self.streams = streams; self.dim = dim; self.eps = eps; self.precomputed = precomputed
+    }
 }
 public struct WideWriteParams {
-    public var rows, streams, dim: UInt32; public var maxForget: Float
-    public init(rows: UInt32, streams: UInt32, dim: UInt32, maxForget: Float) { self.rows = rows; self.streams = streams; self.dim = dim; self.maxForget = maxForget }
+    public var rows, streams, dim: UInt32; public var maxForget: Float; public var precomputed: UInt32
+    public init(rows: UInt32, streams: UInt32, dim: UInt32, maxForget: Float, precomputed: UInt32 = 0) {
+        self.rows = rows; self.streams = streams; self.dim = dim; self.maxForget = maxForget; self.precomputed = precomputed
+    }
 }
 public struct BroadcastParams {
     public var rows, streams, dim: UInt32
@@ -107,13 +111,17 @@ public struct RouterParams {
     public var blockExactJ: UInt32
     public var maxK: UInt32
     public var treeSplit: UInt32
+    public var flags: UInt32
+    public var trueMaxK: UInt32
     public init(rows: UInt32, topK: UInt32, scale: Float, topP: Float, minK: UInt32, useSigmoid: UInt32, hasBias: UInt32,
                 biasOnLogits: UInt32, normTopk: UInt32, useTopP: UInt32, cacheBias: Float = 0, exactTopJ: UInt32 = 0,
-                blockBias: Float = 0, blockExactJ: UInt32 = 2, maxK: UInt32 = 0, treeSplit: UInt32 = 0) {
+                blockBias: Float = 0, blockExactJ: UInt32 = 2, maxK: UInt32 = 0, treeSplit: UInt32 = 0,
+                flags: UInt32 = 0, trueMaxK: UInt32 = 0) {
         self.rows = rows; self.topK = topK; self.scale = scale; self.topP = topP; self.minK = minK; self.useSigmoid = useSigmoid
         self.hasBias = hasBias; self.biasOnLogits = biasOnLogits; self.normTopk = normTopk; self.useTopP = useTopP
         self.cacheBias = cacheBias; self.exactTopJ = exactTopJ
         self.blockBias = blockBias; self.blockExactJ = blockExactJ; self.maxK = maxK; self.treeSplit = treeSplit
+        self.flags = flags; self.trueMaxK = trueMaxK
     }
 }
 public struct MoEParams {
@@ -165,22 +173,24 @@ public struct LMReduceParams {
     public init(nParts: UInt32, computeProb: UInt32) { self.nParts = nParts; self.computeProb = computeProb }
 }
 public struct ConvParams {
-    public var channels, seqLen, kernelSize, xStride, outStride, treeSplit: UInt32
-    public init(channels: UInt32, seqLen: UInt32, kernelSize: UInt32, xStride: UInt32, outStride: UInt32, treeSplit: UInt32 = 0) {
+    public var channels, seqLen, kernelSize, xStride, outStride, treeSplit, flags, rbKeep, rbBranch: UInt32
+    public init(channels: UInt32, seqLen: UInt32, kernelSize: UInt32, xStride: UInt32, outStride: UInt32,
+                treeSplit: UInt32 = 0, flags: UInt32 = 0, rbKeep: UInt32 = 0, rbBranch: UInt32 = 1) {
         self.channels = channels; self.seqLen = seqLen; self.kernelSize = kernelSize; self.xStride = xStride
-        self.outStride = outStride; self.treeSplit = treeSplit
+        self.outStride = outStride; self.treeSplit = treeSplit; self.flags = flags; self.rbKeep = rbKeep; self.rbBranch = rbBranch
     }
 }
 public struct GDPParams {
     public var seqLen, nHeads, dv, hSteps, qkvStride, qOff, kOff, vOff, dbStride, yStride, storeHistory, hasLowerBound: UInt32
     public var lowerBound: Float
-    public var treeSplit: UInt32
+    public var treeSplit, prevLen, writePreSnap: UInt32
     public init(seqLen: UInt32, nHeads: UInt32, dv: UInt32, hSteps: UInt32, qkvStride: UInt32, qOff: UInt32, kOff: UInt32,
                 vOff: UInt32, dbStride: UInt32, yStride: UInt32, storeHistory: UInt32, hasLowerBound: UInt32, lowerBound: Float,
-                treeSplit: UInt32 = 0) {
+                treeSplit: UInt32 = 0, prevLen: UInt32 = 0, writePreSnap: UInt32 = 1) {
         self.seqLen = seqLen; self.nHeads = nHeads; self.dv = dv; self.hSteps = hSteps; self.qkvStride = qkvStride
         self.qOff = qOff; self.kOff = kOff; self.vOff = vOff; self.dbStride = dbStride; self.yStride = yStride
-        self.storeHistory = storeHistory; self.hasLowerBound = hasLowerBound; self.lowerBound = lowerBound; self.treeSplit = treeSplit
+        self.storeHistory = storeHistory; self.hasLowerBound = hasLowerBound; self.lowerBound = lowerBound
+        self.treeSplit = treeSplit; self.prevLen = prevLen; self.writePreSnap = writePreSnap
     }
 }
 public struct SDPAParams {
@@ -203,6 +213,22 @@ public struct IndexerParams {
         self.qStride = qStride; self.wStride = wStride; self.wScale = wScale; self.treeSplit = treeSplit
     }
 }
+public struct IndexerTopKParams {
+    public var rows, kvLen, topK, pad: UInt32
+    public init(rows: UInt32, kvLen: UInt32, topK: UInt32, pad: UInt32 = 0) {
+        self.rows = rows; self.kvLen = kvLen; self.topK = topK; self.pad = pad
+    }
+}
+public struct SDPASplitParams {
+    public var nHeads, headDim, kvLen, qLen, nSel: UInt32
+    public var scale: Float
+    public var qStride, outStride, kvStride, treeSplit, nSplits, pad: UInt32
+    public init(_ base: SDPAParams, nSplits: UInt32) {
+        self.nHeads = base.nHeads; self.headDim = base.headDim; self.kvLen = base.kvLen; self.qLen = base.qLen
+        self.nSel = base.nSel; self.scale = base.scale; self.qStride = base.qStride; self.outStride = base.outStride
+        self.kvStride = base.kvStride; self.treeSplit = base.treeSplit; self.nSplits = nSplits; self.pad = 0
+    }
+}
 public struct MoEGroupParams { public var nSlots, nTok: UInt32 }
 public struct MoEFastParams {
     public var inDim, outDim, topK, nSlots: UInt32
@@ -218,6 +244,12 @@ public struct SelectGroupsParams { public var inDim, rows, nSub: UInt32 }
 public struct ShortlistSubKParams { public var inDim, vocab, rows, passes, candStride, nPairs: UInt32 }
 public struct RescoreMultiParams { public var inDim, nCand, nExtra, candStride, perTG, nTg: UInt32 }
 public struct ScoreTokensParams { public var inDim, rows: UInt32 }
+public struct CertBuildParams { public var rows, inDim, iters, pad: UInt32 }
+public struct CertNormParams { public var inDim, rows, hasMean: UInt32; public var muNorm: Float }
+public struct CertPass1Params { public var inDim, vocab, rows, passes, nTg: UInt32; public var slackScale, slackAbs: Float }
+public struct CertPass1bParams { public var inDim, nTg: UInt32 }
+public struct CertFilterParams { public var vocab, maxCands: UInt32 }
+public struct CertRescoreParams { public var inDim, vocab, maxCands, nTg: UInt32 }
 public struct OqhHadamardParams {
     public var rows, dim, hasScores: UInt32
     public init(rows: UInt32, dim: UInt32, hasScores: UInt32 = 0) {
@@ -228,15 +260,40 @@ public struct OqhMoEParams {
     public var inDim, outDim, packedRows, topK, nSlots: UInt32
     public var limit: Float
     public var wStride, rsStride, idxStride, nTok, grouped, pruned: UInt32
-    public var hotSlots, coldWStride, coldRSStride, coldIdxStride: UInt32
+    public var hotSlots, coldWStride, coldRSStride, coldIdxStride, halfH: UInt32
     public init(inDim: UInt32, outDim: UInt32, packedRows: UInt32, topK: UInt32, nSlots: UInt32, limit: Float,
                 wStride: UInt32, rsStride: UInt32, idxStride: UInt32, nTok: UInt32, grouped: UInt32, pruned: UInt32,
-                hotSlots: UInt32 = 0xFFFF_FFFF, coldWStride: UInt32 = 0, coldRSStride: UInt32 = 0, coldIdxStride: UInt32 = 0) {
+                hotSlots: UInt32 = 0xFFFF_FFFF, coldWStride: UInt32 = 0, coldRSStride: UInt32 = 0, coldIdxStride: UInt32 = 0,
+                halfH: UInt32 = 0) {
         self.inDim = inDim; self.outDim = outDim; self.packedRows = packedRows; self.topK = topK; self.nSlots = nSlots
         self.limit = limit; self.wStride = wStride; self.rsStride = rsStride; self.idxStride = idxStride
         self.nTok = nTok; self.grouped = grouped; self.pruned = pruned
         self.hotSlots = hotSlots; self.coldWStride = coldWStride; self.coldRSStride = coldRSStride; self.coldIdxStride = coldIdxStride
+        self.halfH = halfH
     }
+}
+public struct VisionRoPEParams {
+    public var seqLen, nHeads, headDim: UInt32
+    public init(seqLen: UInt32, nHeads: UInt32, headDim: UInt32) {
+        self.seqLen = seqLen; self.nHeads = nHeads; self.headDim = headDim
+    }
+}
+public struct VisionSDPAParams {
+    public var seqLen, nHeads, headDim: UInt32
+    public var scale: Float
+    public init(seqLen: UInt32, nHeads: UInt32, headDim: UInt32, scale: Float) {
+        self.seqLen = seqLen; self.nHeads = nHeads; self.headDim = headDim; self.scale = scale
+    }
+}
+public struct PatchMergeParams {
+    public var patchH, patchW, dim, mergeSize: UInt32
+    public init(patchH: UInt32, patchW: UInt32, dim: UInt32, mergeSize: UInt32) {
+        self.patchH = patchH; self.patchW = patchW; self.dim = dim; self.mergeSize = mergeSize
+    }
+}
+public struct ScatterVisionParams {
+    public var rows, dim: UInt32
+    public init(rows: UInt32, dim: UInt32) { self.rows = rows; self.dim = dim }
 }
 
 /// GPU expert-grouping table for the fast MoE kernels (built by `moe_expert_group`).
@@ -315,21 +372,147 @@ public final class MetalContext: @unchecked Sendable {
         return p
     }
 
-    /// Commit and block until `cb` completes. `lowLatency` spins briefly (`spinMicros`, default 250 µs)
-    /// before falling back to `waitUntilCompleted` so short command buffers avoid kernel wakeup jitter
-    /// without burning a P-core for 20 ms and starving Apple Silicon's shared SoC power budget.
-    public static func commitAndWait(_ cb: MTLCommandBuffer, lowLatency: Bool, spinMicros: UInt64 = 250) {
-        cb.commit()
-        guard lowLatency else { cb.waitUntilCompleted(); return }
-        let deadline = DispatchTime.now().uptimeNanoseconds &+ spinMicros &* 1000
-        var n = 0
-        while true {
-            let st = cb.status
-            if st == .completed || st == .error { return }
-            n &+= 1
-            if n & 63 == 0 && DispatchTime.now().uptimeNanoseconds > deadline { break }
+    /// Compile a batch of compute pipelines concurrently (skipping any already cached or absent from the library).
+    public func prewarmPipelines(_ names: [String]) {
+        os_unfair_lock_lock(pipelineLock)
+        let missing = names.filter { pipelines[$0] == nil }
+        os_unfair_lock_unlock(pipelineLock)
+        guard !missing.isEmpty else { return }
+        DispatchQueue.concurrentPerform(iterations: missing.count) { i in
+            let name = missing[i]
+            guard let fn = self.library.makeFunction(name: name),
+                  let p = try? self.device.makeComputePipelineState(function: fn) else { return }
+            os_unfair_lock_lock(self.pipelineLock)
+            if self.pipelines[name] == nil { self.pipelines[name] = p }
+            os_unfair_lock_unlock(self.pipelineLock)
         }
-        cb.waitUntilCompleted()
+    }
+
+    /// Pre-warm the most common decode, prefill, verify, and MTP pipelines at model load (~30 ms in parallel)
+    /// so cold TTFT and the first decode round avoid lazy pipeline compilation stalls.
+    public func prewarmCommonPipelines() {
+        prewarmPipelines([
+            "wide_read_rms", "wide_read2_rms", "wide_write", "broadcast_streams",
+            "rms_norm", "layer_norm", "rms_norm_gated_64", "clamped_relu2", "add_f32",
+            "copy_rows_f32", "copy_u32", "embed_affine",
+            "gdp_conv1d_silu", "gdp_householder3_t1",
+            "mqa_sparse_sdpa", "mqa_sparse_sdpa_sg", "mqa_sparse_sdpa_sg_splitk", "mqa_sdpa_splitk_reduce",
+            "indexer_scores", "indexer_scores_tiled", "indexer_topk_radix",
+            "fused_router_512_topk", "fused_router_256_topk",
+            "moe_expert_group", "moe_wsum_rms_norm",
+            "affine2_w1_fast_r4", "affine2_w2_fast_r4", "affine2_w1_fast_f32_sg", "affine2_w2_fast_f32_sg",
+            "mxfp4_relu2_w1_fast", "mxfp4_w2_wsum_fast",
+            "oqh_hadamard_256", "oqh_hadamard_256_h", "zero_f32",
+            "oqh2_w1_fast", "oqh2_w2_fast",
+            "oqh2_w1_fast_f32_sg", "oqh2_w2_fast_f32_sg",
+            "oqh2_w1_fast_h", "oqh2_w2_fast_h",
+            "oqh2_w1_fast_h_mc4", "oqh2_w2_fast_h_mc4",
+            "affine_qmv_q4f", "affine_qmv_q4f_m2", "affine_qmv_q4f_m3", "affine_qmv_q4f_m4",
+            "affine_qmv_q4h_m4", "affine_qmv_q4h_m5", "affine_qmv_q4h_m6",
+            "affine_qmm_q4_m8_f32_sg", "affine_qmm_q4_m8_sg", "affine_qmm_q4_sg",
+            "affine_qmv_q8", "affine_qmv_q8f_m2", "affine_qmv_q8f_m3", "affine_qmv_q8f_m4",
+            "affine_qmm_q8_m8_f32_sg", "affine_qmm_q8_sg",
+            "dense_matvec_bf16", "dense_matvec_bf16_m2", "dense_matvec_bf16_m3", "dense_matvec_bf16_m4",
+            "dense_qmm_bf16_sg",
+            "lm_head_stage1_q4", "lm_head_stage1_q4r4_m2", "lm_head_stage1_q4r4_m3", "lm_head_stage1_q4r4_m4",
+            "lm_head_stage1_q4_sg", "lm_head_stage1_q8", "lm_head_stage1_q8r4_m4",
+            "lm_head_stage2_reduce", "lm_head_stage2_top2",
+            "lm_head_shortlist_q2", "lm_head_rescore_q4", "lm_head_rescore_q8", "lm_head_rescore_q4_top2", "lm_head_rescore_q8_top2",
+            "select_top_groups_64", "lm_head_shortlist_q4_subk_sg", "lm_head_rescore_q4_multi",
+            "lm_head_cert_norms", "lm_head_cert_pass1_q4_sg", "lm_head_cert_pass1b_q8", "lm_head_cert_pass1b_q4",
+            "lm_head_cert_filter", "lm_head_cert_rescore_q8", "lm_head_cert_rescore_q4",
+        ])
+    }
+
+    public enum WaitKind: Int, Sendable {
+        case sessionEnd = 0
+        case midSync = 1
+    }
+
+    private enum WaitEMA {
+        nonisolated(unsafe) private static let lock: UnsafeMutablePointer<os_unfair_lock> = {
+            let p = UnsafeMutablePointer<os_unfair_lock>.allocate(capacity: 1)
+            p.initialize(to: os_unfair_lock())
+            return p
+        }()
+        nonisolated(unsafe) private static var emaNs: (Double, Double) = (0, 0)
+
+        static func load(_ kind: WaitKind) -> Double {
+            os_unfair_lock_lock(lock)
+            let v = kind == .sessionEnd ? emaNs.0 : emaNs.1
+            os_unfair_lock_unlock(lock)
+            return v
+        }
+
+        static func update(_ kind: WaitKind, _ elapsedNs: Double) {
+            os_unfair_lock_lock(lock)
+            var cur = kind == .sessionEnd ? emaNs.0 : emaNs.1
+            if cur <= 0 {
+                cur = elapsedNs
+            } else {
+                let ratio = elapsedNs / cur
+                let alpha = (ratio < 0.5 || ratio > 2.0) ? 0.5 : 0.25
+                cur = (1.0 - alpha) * cur + alpha * elapsedNs
+            }
+            if kind == .sessionEnd { emaNs.0 = cur } else { emaNs.1 = cur }
+            os_unfair_lock_unlock(lock)
+        }
+    }
+
+    /// Commit and block until `cb` completes.
+    /// `lowLatency` uses per-regime EMA sleep-then-spin (`.sessionEnd` vs `.midSync` kept isolated so short
+    /// router syncs never inherit 40 ms whole-round EMAs): sleeps until `ema - 0.6 ms` on an early-wakeup
+    /// semaphore (zero CPU burn and zero oversleep), then spins up to a bounded cap.
+    public static func commitAndWait(_ cb: MTLCommandBuffer, lowLatency: Bool, spinMicros: UInt64 = 600,
+                                     kind: WaitKind = .sessionEnd) {
+        guard lowLatency else {
+            cb.commit()
+            cb.waitUntilCompleted()
+            return
+        }
+        let emaNs = WaitEMA.load(kind)
+        let leadNs: UInt64 = kind == .midSync ? 350_000 : 600_000
+        let sleepNs: UInt64 = emaNs > 1_000_000.0
+            ? min(500_000_000, UInt64(emaNs) > leadNs ? (UInt64(emaNs) - leadNs) : 0)
+            : 0
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        if sleepNs >= 200_000 {
+            let sema = DispatchSemaphore(value: 0)
+            cb.addCompletedHandler { _ in sema.signal() }
+            cb.commit()
+            _ = sema.wait(timeout: DispatchTime(uptimeNanoseconds: t0 &+ sleepNs))
+            let st = cb.status
+            if st != .completed && st != .error {
+                let spinCapNs: UInt64 = kind == .midSync ? min(spinMicros &* 1000, 400_000) : max(spinMicros &* 1000, 1_500_000)
+                let deadline = DispatchTime.now().uptimeNanoseconds &+ spinCapNs
+                var n = 0
+                while true {
+                    let s = cb.status
+                    if s == .completed || s == .error { break }
+                    n &+= 1
+                    if (n & 63) == 0 && DispatchTime.now().uptimeNanoseconds > deadline {
+                        cb.waitUntilCompleted()
+                        break
+                    }
+                }
+            }
+        } else {
+            cb.commit()
+            let spinCapNs: UInt64 = kind == .midSync ? min(spinMicros &* 1000, 400_000) : spinMicros &* 1000
+            let deadline = t0 &+ spinCapNs
+            var n = 0
+            while true {
+                let st = cb.status
+                if st == .completed || st == .error { break }
+                n &+= 1
+                if (n & 63) == 0 && DispatchTime.now().uptimeNanoseconds > deadline {
+                    cb.waitUntilCompleted()
+                    break
+                }
+            }
+        }
+        let elapsed = Double(DispatchTime.now().uptimeNanoseconds &- t0)
+        WaitEMA.update(kind, elapsed)
     }
 
     /// Pin long-lived weight / slab buffers (MTLResidencySet, macOS 15+).
@@ -471,30 +654,34 @@ public struct KernelEncoder {
 
     // ---- 1. wide residuals
     public func wideReadRMS(streams: BufferRef, readLogit: BufferRef, weight: BufferRef, out: BufferRef,
-                            rows: Int, streamsCount: Int, dim: Int, eps: Float) throws {
+                            rows: Int, streamsCount: Int, dim: Int, eps: Float, precomputed: Bool = false) throws {
         precondition(streamsCount <= 8 && dim <= 8192)
         try use("wide_read_rms")
         set(streams, 0); set(readLogit, 1); set(weight, 2); set(out, 3)
-        setParams(WideReadParams(rows: Self.u(rows), streams: Self.u(streamsCount), dim: Self.u(dim), eps: eps), 4)
+        setParams(WideReadParams(rows: Self.u(rows), streams: Self.u(streamsCount), dim: Self.u(dim),
+                                 eps: eps, precomputed: precomputed ? 1 : 0), 4)
         groups(rows, threads: 256)
     }
 
     public func wideRead2RMS(streams: BufferRef, readLogit1: BufferRef, weight1: BufferRef,
                              readLogit2: BufferRef, weight2: BufferRef, out1: BufferRef, out2: BufferRef,
-                             rows: Int, streamsCount: Int, dim: Int, eps: Float) throws {
+                             rows: Int, streamsCount: Int, dim: Int, eps: Float, precomputed: Bool = false) throws {
         precondition(streamsCount <= 8 && dim <= 8192)
         try use("wide_read2_rms")
         set(streams, 0); set(readLogit1, 1); set(weight1, 2); set(readLogit2, 3); set(weight2, 4)
         set(out1, 5); set(out2, 6)
-        setParams(WideReadParams(rows: Self.u(rows), streams: Self.u(streamsCount), dim: Self.u(dim), eps: eps), 7)
+        setParams(WideReadParams(rows: Self.u(rows), streams: Self.u(streamsCount), dim: Self.u(dim),
+                                 eps: eps, precomputed: precomputed ? 1 : 0), 7)
         groups(rows, threads: 256)
     }
 
     public func wideWrite(streams: BufferRef, update: BufferRef, writeLogit: BufferRef, retentionLogit: BufferRef,
-                          rows: Int, streamsCount: Int, dim: Int, maxForget: Float) throws {
+                          rows: Int, streamsCount: Int, dim: Int, maxForget: Float, precomputed: Bool = false) throws {
+        precondition(streamsCount <= 8)
         try use("wide_write")
         set(streams, 0); set(update, 1); set(writeLogit, 2); set(retentionLogit, 3)
-        setParams(WideWriteParams(rows: Self.u(rows), streams: Self.u(streamsCount), dim: Self.u(dim), maxForget: maxForget), 4)
+        setParams(WideWriteParams(rows: Self.u(rows), streams: Self.u(streamsCount), dim: Self.u(dim),
+                                  maxForget: maxForget, precomputed: precomputed ? 1 : 0), 4)
         grid((dim + 3) / 4, rows, tg: 256)
     }
 
@@ -570,7 +757,8 @@ public struct KernelEncoder {
                            rows: Int, numExperts: Int, topK: Int, scale: Float, sigmoid: Bool,
                            biasOnLogits: Bool, normTopK: Bool, topP: Float = 1.0, minK: Int? = nil,
                            slotLUT: BufferRef? = nil, cacheBias: Float = 0, exactTopJ: Int = 3,
-                           blockBias: Float = 0, blockExactJ: Int = 2, maxK: Int = 0, treeSplit: Int = 0) throws {
+                           blockBias: Float = 0, blockExactJ: Int = 2, maxK: Int = 0, treeSplit: Int = 0,
+                           trueMaxK: Int = 0, routerStats: BufferRef? = nil, slotHits: BufferRef? = nil) throws {
         guard [512, 256, 128, 64, 32].contains(numExperts), topK <= 32 else {
             throw MetalError.unsupported("router with \(numExperts) experts / top-\(topK)")
         }
@@ -578,13 +766,21 @@ public struct KernelEncoder {
         try use(useBlock ? "fused_router_512_block_topk" : "fused_router_\(numExperts)_topk")
         set(logits, 0); set(bias ?? logits, 1); set(outIds, 2); set(outWeights, 3)
         let activeBias: Float = (slotLUT != nil && cacheBias != 0) ? cacheBias : 0
+        var flags: UInt32 = 0
+        if routerStats != nil { flags |= 1 }
+        if !useBlock && slotHits != nil { flags |= 2 }
         setParams(RouterParams(rows: Self.u(rows), topK: Self.u(topK), scale: scale, topP: topP,
                                minK: Self.u(minK ?? topK), useSigmoid: sigmoid ? 1 : 0, hasBias: bias == nil ? 0 : 1,
                                biasOnLogits: biasOnLogits ? 1 : 0, normTopk: normTopK ? 1 : 0,
                                useTopP: topP < 0.9999 ? 1 : 0, cacheBias: activeBias,
                                exactTopJ: Self.u(exactTopJ), blockBias: useBlock ? blockBias : 0,
-                               blockExactJ: Self.u(blockExactJ), maxK: Self.u(maxK), treeSplit: Self.u(treeSplit)), 4)
+                               blockExactJ: Self.u(blockExactJ), maxK: Self.u(maxK), treeSplit: Self.u(treeSplit),
+                               flags: flags, trueMaxK: Self.u(trueMaxK)), 4)
         set(slotLUT ?? outIds, 5)
+        set(routerStats ?? outIds, 6)
+        if !useBlock {
+            set(slotHits ?? outIds, 7)
+        }
         if useBlock {
             groups(1, threads: rows * 32)
         } else {
@@ -672,33 +868,45 @@ public struct KernelEncoder {
     /// Fast W1 (+ clamped ReLU2). `table == nil` -> one work unit per slot (no grouping dispatch needed).
     public func affine2W1Fast(x: BufferRef, weight: BufferRef, scales: BufferRef, biases: BufferRef, indices: BufferRef,
                               scores: BufferRef, out: BufferRef, inDim: Int, outDim: Int, topK: Int, nTok: Int,
-                              limit: Float, wStride: Int, sStride: Int, table: MoEGroupTable?) throws {
+                              limit: Float, wStride: Int, sStride: Int, table: MoEGroupTable?,
+                              useAMX: Bool? = nil) throws {
         let grouped = table != nil
+        let amx = (useAMX ?? self.useTiledQMM) && grouped && nTok >= 3 && inDim % 64 == 0
         let rph = KernelEncoder.moeW1RowsPerHalf
-        try use("affine2_w1_fast_r\(rph)")
+        try use(amx ? "affine2_w1_fast_f32_sg" : "affine2_w1_fast_r\(rph)")
         set(x, 0); set(weight, 1); set(scales, 2); set(biases, 3); set(indices, 4); set(scores, 5); set(out, 6)
         setParams(MoEFastParams(inDim: Self.u(inDim), outDim: Self.u(outDim), topK: Self.u(topK), nSlots: Self.u(nTok * topK),
                                 limit: limit, wStride: Self.u(wStride), sStride: Self.u(sStride), nTok: Self.u(nTok),
                                 grouped: grouped ? 1 : 0), 7)
         let t = table ?? MoEGroupTable(header: indices, expert: indices, count: indices, members: indices)
         set(t.header, 8); set(t.expert, 9); set(t.count, 10); set(t.members, 11)
-        groups((outDim + 4 * rph - 1) / (4 * rph), nTok * topK, threads: 64)
+        if amx {
+            groups((outDim + 15) / 16, nTok * topK, threads: 128)
+        } else {
+            groups((outDim + 4 * rph - 1) / (4 * rph), nTok * topK, threads: 64)
+        }
     }
 
     /// Fast W2: per-slot unweighted partial dots `part [nSlots, outDim]` (combine with `moeWSumRMSNorm`).
     public func affine2W2Fast(h: BufferRef, weight: BufferRef, scales: BufferRef, biases: BufferRef, indices: BufferRef,
                               scores: BufferRef, part: BufferRef, inDim: Int, outDim: Int, topK: Int, nTok: Int,
-                              wStride: Int, sStride: Int, table: MoEGroupTable?) throws {
+                              wStride: Int, sStride: Int, table: MoEGroupTable?,
+                              useAMX: Bool? = nil) throws {
         let grouped = table != nil
+        let amx = (useAMX ?? self.useTiledQMM) && grouped && nTok >= 3 && inDim % 64 == 0
         let r = KernelEncoder.moeW2RowsPerSG
-        try use("affine2_w2_fast_r\(r)")
+        try use(amx ? "affine2_w2_fast_f32_sg" : "affine2_w2_fast_r\(r)")
         set(h, 0); set(weight, 1); set(scales, 2); set(biases, 3); set(indices, 4); set(scores, 5); set(part, 6)
         setParams(MoEFastParams(inDim: Self.u(inDim), outDim: Self.u(outDim), topK: Self.u(topK), nSlots: Self.u(nTok * topK),
                                 limit: 0, wStride: Self.u(wStride), sStride: Self.u(sStride), nTok: Self.u(nTok),
                                 grouped: grouped ? 1 : 0), 7)
         let t = table ?? MoEGroupTable(header: indices, expert: indices, count: indices, members: indices)
         set(t.header, 8); set(t.expert, 9); set(t.count, 10); set(t.members, 11)
-        groups((outDim + 2 * r - 1) / (2 * r), nTok * topK, threads: 64)
+        if amx {
+            groups((outDim + 15) / 16, nTok * topK, threads: 128)
+        } else {
+            groups((outDim + 2 * r - 1) / (2 * r), nTok * topK, threads: 64)
+        }
     }
 
     /// `raw[t] = sum_k score[t,k] * part[t*K+k]` (fixed k order, zero scores skipped); `out = rms_norm(raw) * weight`.
@@ -835,6 +1043,100 @@ public struct KernelEncoder {
         groups(m, threads: 32)
     }
 
+    // ---- 7c. Mathematically certified exact verify lm_head
+    public func lmHeadColMeanQ8(srcWeight: BufferRef, srcScales: BufferRef, srcBiases: BufferRef,
+                                muOut: BufferRef, rows: Int, inDim: Int) throws {
+        precondition(inDim % 64 == 0 && rows > 0)
+        try use("lm_head_col_mean_q8")
+        set(srcWeight, 0); set(srcScales, 1); set(srcBiases, 2); set(muOut, 3)
+        setParams(CertBuildParams(rows: Self.u(rows), inDim: Self.u(inDim), iters: 0, pad: 0), 4)
+        groups(inDim / 64, threads: 64)
+    }
+
+    public func lmHeadRequantQ8CertQ4(srcWeight: BufferRef, srcScales: BufferRef, srcBiases: BufferRef, mu: BufferRef,
+                                      dstWeight: BufferRef, dstScales: BufferRef, dstBiases: BufferRef,
+                                      errEff: BufferRef, rows: Int, inDim: Int, iters: Int = 3) throws {
+        precondition(inDim % 64 == 0 && rows > 0)
+        try use("lm_head_requant_q8_cert_q4")
+        set(srcWeight, 0); set(srcScales, 1); set(srcBiases, 2); set(mu, 3)
+        set(dstWeight, 4); set(dstScales, 5); set(dstBiases, 6); set(errEff, 7)
+        setParams(CertBuildParams(rows: Self.u(rows), inDim: Self.u(inDim), iters: Self.u(iters), pad: 0), 8)
+        groups((rows + 1) / 2, threads: 64)
+    }
+
+    public func lmHeadNormsQ4Cert(srcWeight: BufferRef, srcScales: BufferRef, srcBiases: BufferRef,
+                                  errEff: BufferRef, rows: Int, inDim: Int) throws {
+        precondition(inDim % 64 == 0 && rows > 0)
+        try use("lm_head_norms_q4_cert")
+        set(srcWeight, 0); set(srcScales, 1); set(srcBiases, 2); set(errEff, 3)
+        setParams(CertBuildParams(rows: Self.u(rows), inDim: Self.u(inDim), iters: 0, pad: 0), 4)
+        groups((rows + 1) / 2, threads: 64)
+    }
+
+    public func lmHeadCertNorms(x: BufferRef, mu: BufferRef?, xNorm: BufferRef, muDot: BufferRef,
+                                candCount: BufferRef, overflow: BufferRef, rows m: Int, inDim: Int,
+                                muNorm: Float) throws {
+        try use("lm_head_cert_norms")
+        set(x, 0); set(mu ?? x, 1); set(xNorm, 2); set(muDot, 3); set(candCount, 4); set(overflow, 5)
+        setParams(CertNormParams(inDim: Self.u(inDim), rows: Self.u(m), hasMean: mu != nil ? 1 : 0, muNorm: muNorm), 6)
+        groups(m, threads: 256)
+    }
+
+    @discardableResult
+    public func lmHeadCertPass1Q4SG(x: BufferRef, weight: BufferRef, scales: BufferRef, biases: BufferRef,
+                                    errEff: BufferRef, xNorm: BufferRef, ubOut: BufferRef,
+                                    tgMaxLb: BufferRef, tgBestLow: BufferRef, tgBestIdx: BufferRef,
+                                    rows m: Int, inDim: Int, vocab: Int, passes: Int,
+                                    slackScale: Float, slackAbs: Float) throws -> Int {
+        guard (1...8).contains(m), inDim % 64 == 0 else {
+            throw MetalError.unsupported("lm_head_cert_pass1_q4_sg M=\(m) inDim=\(inDim)")
+        }
+        let nTg = (vocab + 16 * passes - 1) / (16 * passes)
+        try use("lm_head_cert_pass1_q4_sg")
+        set(x, 0); set(weight, 1); set(scales, 2); set(biases, 3); set(errEff, 4); set(xNorm, 5)
+        set(ubOut, 6); set(tgMaxLb, 7); set(tgBestLow, 8); set(tgBestIdx, 9)
+        setParams(CertPass1Params(inDim: Self.u(inDim), vocab: Self.u(vocab), rows: Self.u(m),
+                                  passes: Self.u(passes), nTg: Self.u(nTg),
+                                  slackScale: slackScale, slackAbs: slackAbs), 10)
+        groups(nTg, threads: 128)
+        return nTg
+    }
+
+    public func lmHeadCertPass1b(bits: Int, x: BufferRef, weight: BufferRef, scales: BufferRef, biases: BufferRef,
+                                 tgMaxLb: BufferRef, tgBestLow: BufferRef, tgBestIdx: BufferRef,
+                                 muDot: BufferRef, overflow: BufferRef, thresholdOut: BufferRef,
+                                 rows m: Int, inDim: Int, nTg: Int) throws {
+        guard bits == 8 || bits == 4 else { throw MetalError.unsupported("cert pass1b q\(bits)") }
+        try use(bits == 8 ? "lm_head_cert_pass1b_q8" : "lm_head_cert_pass1b_q4")
+        set(x, 0); set(weight, 1); set(scales, 2); set(biases, 3)
+        set(tgMaxLb, 4); set(tgBestLow, 5); set(tgBestIdx, 6); set(muDot, 7); set(overflow, 8); set(thresholdOut, 9)
+        setParams(CertPass1bParams(inDim: Self.u(inDim), nTg: Self.u(nTg)), 10)
+        groups(m, threads: 256)
+    }
+
+    public func lmHeadCertFilter(ubOut: BufferRef, threshold: BufferRef, cand: BufferRef,
+                                 candCount: BufferRef, overflow: BufferRef,
+                                 rows m: Int, vocab: Int, maxCands: Int) throws {
+        try use("lm_head_cert_filter")
+        set(ubOut, 0); set(threshold, 1); set(cand, 2); set(candCount, 3); set(overflow, 4)
+        setParams(CertFilterParams(vocab: Self.u(vocab), maxCands: Self.u(maxCands)), 5)
+        groups((vocab + 2047) / 2048, m, threads: 256)
+    }
+
+    public func lmHeadCertRescore(bits: Int, x: BufferRef, weight: BufferRef, scales: BufferRef, biases: BufferRef,
+                                  cand: BufferRef, candCount: BufferRef, overflow: BufferRef,
+                                  partMax: BufferRef, partIdx: BufferRef, partSum: BufferRef,
+                                  rows m: Int, inDim: Int, vocab: Int, maxCands: Int, nParts: Int = 256) throws {
+        guard bits == 8 || bits == 4 else { throw MetalError.unsupported("cert rescore q\(bits)") }
+        try use(bits == 8 ? "lm_head_cert_rescore_q8" : "lm_head_cert_rescore_q4")
+        set(x, 0); set(weight, 1); set(scales, 2); set(biases, 3)
+        set(cand, 4); set(candCount, 5); set(overflow, 6)
+        set(partMax, 7); set(partIdx, 8); set(partSum, 9)
+        setParams(CertRescoreParams(inDim: Self.u(inDim), vocab: Self.u(vocab),
+                                    maxCands: Self.u(maxCands), nTg: Self.u(nParts)), 10)
+        groups(nParts, m, threads: 64)
+    }
+
     // ---- 6. dense projections
     static func mSuffix(_ m: Int) -> String { m == 1 ? "" : "_m\(m)" }
 
@@ -880,9 +1182,22 @@ public struct KernelEncoder {
     /// Metal 3 transposed-fragment qmv_mma FP16->FP32 AMX Q4 GEMM (BM=8, BN=16, BK=128, WK=4) for M >= 1.
     public func affineQMMQ4M8(x: BufferRef, weight: BufferRef, scales: BufferRef, biases: BufferRef,
                               out: BufferRef, rows m: Int, inDim: Int, outDim: Int, xStride: Int? = nil,
-                              outStride: Int? = nil, accumulate: Bool = false) throws {
+                              outStride: Int? = nil, accumulate: Bool = false, fp32: Bool = false) throws {
         precondition(inDim % 64 == 0 && m > 0)
-        try use("affine_qmm_q4_m8_sg")
+        try use(fp32 ? "affine_qmm_q4_m8_f32_sg" : "affine_qmm_q4_m8_sg")
+        set(x, 0); set(weight, 1); set(scales, 2); set(biases, 3); set(out, 4)
+        setParams(QMMParams(inDim: Self.u(inDim), outDim: Self.u(outDim), rows: Self.u(m),
+                            xStride: Self.u(xStride ?? inDim), outStride: Self.u(outStride ?? outDim),
+                            accumulate: accumulate ? 1 : 0), 5)
+        groups((outDim + 15) / 16, (m + 7) / 8, threads: 128)
+    }
+
+    /// Metal 3 transposed-fragment pure IEEE FP32 AMX Q8 GEMM (BM=8, BN=16, BK=128, WK=4) for M=3..23.
+    public func affineQMMQ8M8F32(x: BufferRef, weight: BufferRef, scales: BufferRef, biases: BufferRef,
+                                 out: BufferRef, rows m: Int, inDim: Int, outDim: Int, xStride: Int? = nil,
+                                 outStride: Int? = nil, accumulate: Bool = false) throws {
+        precondition(inDim % 64 == 0 && m > 0)
+        try use("affine_qmm_q8_m8_f32_sg")
         set(x, 0); set(weight, 1); set(scales, 2); set(biases, 3); set(out, 4)
         setParams(QMMParams(inDim: Self.u(inDim), outDim: Self.u(outDim), rows: Self.u(m),
                             xStride: Self.u(xStride ?? inDim), outStride: Self.u(outStride ?? outDim),
@@ -1032,16 +1347,26 @@ public struct KernelEncoder {
         return nTg
     }
 
-    /// Exact 4-bit rescoring emitting top-2 distinct candidates per TG (for 2-branch tree MTP). Returns partial count (`2 * nTg`).
+    /// Exact 4-bit or 8-bit rescoring emitting top-2 distinct candidates per TG (for 2-branch tree MTP). Returns partial count (`2 * nTg`).
     @discardableResult
-    public func lmHeadRescoreQ4Top2(x: BufferRef, weight: BufferRef, scales: BufferRef, biases: BufferRef, cand: BufferRef,
-                                    partMax: BufferRef, partIdx: BufferRef, inDim: Int, nCand: Int, perTG: Int = 16) throws -> Int {
+    public func lmHeadRescoreTop2(bits: Int, x: BufferRef, weight: BufferRef, scales: BufferRef, biases: BufferRef,
+                                  cand: BufferRef, partMax: BufferRef, partIdx: BufferRef, inDim: Int, nCand: Int,
+                                  perTG: Int = 16) throws -> Int {
+        guard bits == 4 || bits == 8 else { throw MetalError.unsupported("rescore_top2 q\(bits)") }
         let nTg = max(1, (nCand + perTG - 1) / perTG)
-        try use("lm_head_rescore_q4_top2")
+        try use(bits == 8 ? "lm_head_rescore_q8_top2" : "lm_head_rescore_q4_top2")
         set(x, 0); set(weight, 1); set(scales, 2); set(biases, 3); set(cand, 4); set(partMax, 5); set(partIdx, 6)
         setParams(RescoreParams(inDim: Self.u(inDim), nCand: Self.u(nCand), perTG: Self.u(perTG), computeProb: 0), 7)
         groups(nTg, threads: 64)
         return nTg * 2
+    }
+
+    /// Exact 4-bit rescoring emitting top-2 distinct candidates per TG (for 2-branch tree MTP). Returns partial count (`2 * nTg`).
+    @discardableResult
+    public func lmHeadRescoreQ4Top2(x: BufferRef, weight: BufferRef, scales: BufferRef, biases: BufferRef, cand: BufferRef,
+                                    partMax: BufferRef, partIdx: BufferRef, inDim: Int, nCand: Int, perTG: Int = 16) throws -> Int {
+        try lmHeadRescoreTop2(bits: 4, x: x, weight: weight, scales: scales, biases: biases, cand: cand,
+                              partMax: partMax, partIdx: partIdx, inDim: inDim, nCand: nCand, perTG: perTG)
     }
 
     public func lmHeadStage2(partMax: BufferRef, partIdx: BufferRef, partSum: BufferRef, outIdx: BufferRef,
@@ -1062,18 +1387,23 @@ public struct KernelEncoder {
 
     // ---- 8. GDP
     public func gdpConv1dSiLU(convState: BufferRef, x: BufferRef, weight: BufferRef, out: BufferRef, channels: Int,
-                              seqLen: Int, kernelSize: Int, xStride: Int, outStride: Int, treeSplit: Int = 0) throws {
+                              seqLen: Int, kernelSize: Int, xStride: Int, outStride: Int, treeSplit: Int = 0,
+                              flags: UInt32 = 0, rbKeep: Int = 0, rbBranch: Int = 1,
+                              convBackup: BufferRef? = nil, convInSave: BufferRef? = nil) throws {
         precondition(channels % 4 == 0 && kernelSize <= 8)
         try use("gdp_conv1d_silu")
         set(convState, 0); set(x, 1); set(weight, 2); set(out, 3)
         setParams(ConvParams(channels: Self.u(channels), seqLen: Self.u(seqLen), kernelSize: Self.u(kernelSize),
-                             xStride: Self.u(xStride), outStride: Self.u(outStride), treeSplit: Self.u(treeSplit)), 4)
+                             xStride: Self.u(xStride), outStride: Self.u(outStride), treeSplit: Self.u(treeSplit),
+                             flags: flags, rbKeep: Self.u(rbKeep), rbBranch: Self.u(rbBranch)), 4)
+        set(convBackup ?? convState, 5)
+        set(convInSave ?? convState, 6)
         grid(channels / 4, tg: 64)
     }
 
     public func gdpRecurrence(qkv: BufferRef, decayBeta: BufferRef, aLog: BufferRef, dtBias: BufferRef,
                               state: BufferRef, y: BufferRef, history: BufferRef?, params p: GDPParams,
-                              dk: Int) throws {
+                              dk: Int, prevQKV: BufferRef? = nil, prevDB: BufferRef? = nil) throws {
         let name: String
         switch dk {
         case 128: name = "gdp_householder3_t1"
@@ -1085,6 +1415,8 @@ public struct KernelEncoder {
         set(qkv, 0); set(decayBeta, 1); set(aLog, 2); set(dtBias, 3); set(state, 4); set(y, 5)
         set(history ?? y, 6)
         setParams(p, 7)
+        set(prevQKV ?? qkv, 8)
+        set(prevDB ?? decayBeta, 9)
         groups((Int(p.dv) + 3) / 4, Int(p.nHeads), threads: 32)
     }
 
@@ -1108,6 +1440,33 @@ public struct KernelEncoder {
         groups(Int(p.qLen), Int(p.nHeads) / 16, threads: 128)
     }
 
+    /// Split-K multi-head Metal 3 `simdgroup_matrix` MQA attention (16 heads/TG, D=256, T=1..3 -> 16x less KV DRAM traffic!).
+    public func mqaSDPASimdgroupSplitK(q: BufferRef, keys: BufferRef, values: BufferRef, selected: BufferRef?,
+                                       partO: BufferRef, partM: BufferRef, partL: BufferRef, out: BufferRef,
+                                       params p: SDPAParams, nSplits: Int) throws {
+        precondition(p.nHeads % 16 == 0 && p.headDim == 256 && nSplits >= 1)
+        let sp = SDPASplitParams(p, nSplits: Self.u(nSplits))
+        try use("mqa_sparse_sdpa_sg_splitk")
+        set(q, 0); set(keys, 1); set(values, 2); set(selected ?? q, 3)
+        set(partO, 4); set(partM, 5); set(partL, 6)
+        setParams(sp, 7)
+        groups(Int(p.qLen), Int(p.nHeads) / 16, nSplits, threads: 128)
+
+        try use("mqa_sdpa_splitk_reduce")
+        set(partO, 0); set(partM, 1); set(partL, 2); set(out, 3)
+        setParams(sp, 4)
+        groups(Int(p.nHeads), Int(p.qLen), threads: 256)
+    }
+
+    /// Zero-sync exact GPU DSA indexer Top-K (3-pass 11/11/10-bit radix select + ascending compaction, lowest-index ties).
+    public func indexerTopKRadix(scores: BufferRef, outSel: BufferRef, rows: Int, kvLen: Int, topK: Int) throws {
+        precondition(rows > 0 && topK > 0)
+        try use("indexer_topk_radix")
+        set(scores, 0); set(outSel, 1)
+        setParams(IndexerTopKParams(rows: Self.u(rows), kvLen: Self.u(kvLen), topK: Self.u(topK)), 2)
+        groups(rows, threads: 512)
+    }
+
     public func indexerScores(q: BufferRef, keys: BufferRef, weights: BufferRef, out: BufferRef,
                               params p: IndexerParams) throws {
         try use("indexer_scores")
@@ -1128,14 +1487,18 @@ public struct KernelEncoder {
 
     // ---- 12. Walsh-Hadamard 2-bit oQh2 MoE
     /// In-place safe signed block-256 Walsh-Hadamard transform (`x == out` supported).
-    /// Pass `scores` (length `rows`) to skip zero-score MoE slots early under dynamic top-p.
+    /// Pass `scores` (length `rows`) to skip zero-score MoE slots early under dynamic top-p,
+    /// `indices` (length `rows`) to skip negative-slot inactive rows during wave-batched prefill,
+    /// and `halfIO: true` for FP16-aliased `moeH` under `fastHalfMath`.
     public func oqhHadamard256(x: BufferRef, signs: BufferRef, out: BufferRef, rows: Int, dim: Int,
-                               scores: BufferRef? = nil) throws {
+                               scores: BufferRef? = nil, indices: BufferRef? = nil, halfIO: Bool = false) throws {
         precondition(dim % 256 == 0 && rows > 0)
-        try use("oqh_hadamard_256")
+        try use(halfIO ? "oqh_hadamard_256_h" : "oqh_hadamard_256")
         set(x, 0); set(signs, 1); set(out, 2)
-        setParams(OqhHadamardParams(rows: Self.u(rows), dim: Self.u(dim), hasScores: scores != nil ? 1 : 0), 3)
+        let flags: UInt32 = (scores != nil ? 1 : 0) | (indices != nil ? 2 : 0)
+        setParams(OqhHadamardParams(rows: Self.u(rows), dim: Self.u(dim), hasScores: flags), 3)
         set(scores ?? out, 4)
+        set(indices ?? out, 5)
         let nBlk = dim / 256
         groups((nBlk + 3) / 4, rows, threads: 128)
     }
@@ -1154,12 +1517,14 @@ public struct KernelEncoder {
                            idxStride: Int, table: MoEGroupTable?,
                            hotSlots: Int? = nil, coldWeight: BufferRef? = nil, coldRscale: BufferRef? = nil,
                            coldRowIdx: BufferRef? = nil, coldWStride: Int = 0, coldRSStride: Int = 0,
-                           coldIdxStride: Int = 0, halfMath: Bool = false) throws {
+                           coldIdxStride: Int = 0, halfMath: Bool = false, halfH: Bool = false) throws {
         precondition(inDim % 16 == 0)
+        precondition(!halfH || halfMath, "halfH requires halfMath")
         let grouped = table != nil
         let pruned = rowIdx != nil
         let useMC4 = halfMath && grouped && nTok >= 3
-        try use(useMC4 ? "oqh2_w1_fast_h_mc4" : (halfMath ? "oqh2_w1_fast_h" : "oqh2_w1_fast"))
+        let useF32SG = !halfMath && grouped && nTok >= 4 && inDim % 128 == 0
+        try use(useMC4 ? "oqh2_w1_fast_h_mc4" : (halfMath ? "oqh2_w1_fast_h" : (useF32SG ? "oqh2_w1_fast_f32_sg" : "oqh2_w1_fast")))
         set(x, 0); set(weight, 1); set(rscale, 2); set(rowIdx ?? rscale, 3)
         set(indices, 4); set(scores, 5); set(out, 6)
         setParams(OqhMoEParams(inDim: Self.u(inDim), outDim: Self.u(outDim), packedRows: Self.u(packedRows),
@@ -1168,32 +1533,96 @@ public struct KernelEncoder {
                                nTok: Self.u(nTok), grouped: grouped ? 1 : 0, pruned: pruned ? 1 : 0,
                                hotSlots: hotSlots.map(Self.u) ?? 0xFFFF_FFFF,
                                coldWStride: Self.u(coldWStride), coldRSStride: Self.u(coldRSStride),
-                               coldIdxStride: Self.u(coldIdxStride)), 7)
+                               coldIdxStride: Self.u(coldIdxStride), halfH: halfH ? 1 : 0), 7)
         let t = table ?? MoEGroupTable(header: indices, expert: indices, count: indices, members: indices)
         set(t.header, 8); set(t.expert, 9); set(t.count, 10); set(t.members, 11)
         set(coldWeight ?? weight, 12); set(coldRscale ?? rscale, 13); set(coldRowIdx ?? rowIdx ?? rscale, 14)
-        groups(halfMath ? (packedRows + 15) / 16 : (packedRows + 63) / 64, nTok * topK, threads: 128)
+        groups((halfMath || useF32SG) ? (packedRows + 15) / 16 : (packedRows + 63) / 64, nTok * topK, threads: 128)
     }
 
     public func oqh2W2Fast(h: BufferRef, weight: BufferRef, rscale: BufferRef, indices: BufferRef,
                            scores: BufferRef, part: BufferRef, inDim: Int, outDim: Int, topK: Int, nTok: Int,
                            wStride: Int, rsStride: Int, table: MoEGroupTable?,
                            hotSlots: Int? = nil, coldWeight: BufferRef? = nil, coldRscale: BufferRef? = nil,
-                           coldWStride: Int = 0, coldRSStride: Int = 0, halfMath: Bool = false) throws {
+                           coldWStride: Int = 0, coldRSStride: Int = 0, halfMath: Bool = false,
+                           halfH: Bool = false) throws {
         precondition(inDim % 16 == 0)
+        precondition(!halfH || halfMath, "halfH requires halfMath")
         let grouped = table != nil
         let useMC4 = halfMath && grouped && nTok >= 3
-        try use(useMC4 ? "oqh2_w2_fast_h_mc4" : (halfMath ? "oqh2_w2_fast_h" : "oqh2_w2_fast"))
+        let useF32SG = !halfMath && grouped && nTok >= 3 && inDim % 128 == 0
+        try use(useMC4 ? "oqh2_w2_fast_h_mc4" : (halfMath ? "oqh2_w2_fast_h" : (useF32SG ? "oqh2_w2_fast_f32_sg" : "oqh2_w2_fast")))
         set(h, 0); set(weight, 1); set(rscale, 2); set(indices, 3); set(scores, 4); set(part, 5)
         setParams(OqhMoEParams(inDim: Self.u(inDim), outDim: Self.u(outDim), packedRows: Self.u(outDim),
                                topK: Self.u(topK), nSlots: Self.u(nTok * topK), limit: 0,
                                wStride: Self.u(wStride), rsStride: Self.u(rsStride), idxStride: 0,
                                nTok: Self.u(nTok), grouped: grouped ? 1 : 0, pruned: 0,
                                hotSlots: hotSlots.map(Self.u) ?? 0xFFFF_FFFF,
-                               coldWStride: Self.u(coldWStride), coldRSStride: Self.u(coldRSStride)), 6)
+                               coldWStride: Self.u(coldWStride), coldRSStride: Self.u(coldRSStride),
+                               halfH: halfH ? 1 : 0), 6)
         let t = table ?? MoEGroupTable(header: indices, expert: indices, count: indices, members: indices)
         set(t.header, 7); set(t.expert, 8); set(t.count, 9); set(t.members, 10)
         set(coldWeight ?? weight, 11); set(coldRscale ?? rscale, 12)
         groups((outDim + 15) / 16, nTok * topK, threads: 128)
+    }
+
+    // ---- 13. Pixtral Vision & Multimodal Projector
+
+    public func visionRoPE2D(q: BufferRef, k: BufferRef, cosTab: BufferRef, sinTab: BufferRef,
+                             seqLen: Int, nHeads: Int, headDim: Int) throws {
+        precondition(headDim % 2 == 0)
+        try use("vision_rope_2d")
+        set(q, 0); set(k, 1); set(cosTab, 2); set(sinTab, 3)
+        setParams(VisionRoPEParams(seqLen: Self.u(seqLen), nHeads: Self.u(nHeads), headDim: Self.u(headDim)), 4)
+        let half = headDim / 2
+        let tg = MTLSize(width: min(half, 64), height: min(nHeads, 4), depth: 1)
+        encoder.dispatchThreads(MTLSize(width: half, height: nHeads, depth: seqLen), threadsPerThreadgroup: tg)
+    }
+
+    public func visionSDPABidirectional(q: BufferRef, k: BufferRef, v: BufferRef, out: BufferRef,
+                                        seqLen: Int, nHeads: Int, headDim: Int, scale: Float) throws {
+        guard headDim > 0 && headDim <= 128 && headDim % 32 == 0 else {
+            throw MetalError.unsupported("vision SDPA requires headDim in {32, 64, 96, 128}, got \(headDim)")
+        }
+        try use("vision_sdpa_bidirectional")
+        set(q, 0); set(k, 1); set(v, 2); set(out, 3)
+        setParams(VisionSDPAParams(seqLen: Self.u(seqLen), nHeads: Self.u(nHeads), headDim: Self.u(headDim), scale: scale), 4)
+        groups(nHeads, (seqLen + 7) / 8, threads: 256)
+    }
+
+    public func siluMul(gate: BufferRef, up: BufferRef, out: BufferRef, count: Int) throws {
+        guard count > 0 else { return }
+        try use("silu_mul_f32")
+        set(gate, 0); set(up, 1); set(out, 2)
+        setParams(EltwiseParams(count: Self.u(count), scalar: 0), 3)
+        grid(count, tg: 256)
+    }
+
+    public func gelu(x: BufferRef, out: BufferRef, count: Int, tanhApproximate: Bool = true) throws {
+        guard count > 0 else { return }
+        try use("gelu_f32")
+        set(x, 0); set(out, 1)
+        setParams(EltwiseParams(count: Self.u(count), scalar: tanhApproximate ? 1.0 : 0.0), 2)
+        grid(count, tg: 256)
+    }
+
+    public func visionPatchMergeUnfold(src: BufferRef, dst: BufferRef, patchH: Int, patchW: Int,
+                                       dim: Int, mergeSize: Int) throws {
+        let mh = patchH / mergeSize, mw = patchW / mergeSize
+        try use("vision_patch_merge_unfold")
+        set(src, 0); set(dst, 1)
+        setParams(PatchMergeParams(patchH: Self.u(patchH), patchW: Self.u(patchW), dim: Self.u(dim),
+                                   mergeSize: Self.u(mergeSize)), 2)
+        let tg = MTLSize(width: min(dim, 256), height: 1, depth: 1)
+        encoder.dispatchThreads(MTLSize(width: dim, height: mw, depth: mh), threadsPerThreadgroup: tg)
+    }
+
+    public func scatterVisionEmbeds(h: BufferRef, visionEmbeds: BufferRef, rowMap: BufferRef,
+                                    rows: Int, dim: Int) throws {
+        guard rows > 0 else { return }
+        try use("scatter_vision_embeds")
+        set(h, 0); set(visionEmbeds, 1); set(rowMap, 2)
+        setParams(ScatterVisionParams(rows: Self.u(rows), dim: Self.u(dim)), 3)
+        grid(dim, rows, tg: 256)
     }
 }

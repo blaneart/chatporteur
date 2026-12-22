@@ -218,6 +218,43 @@ final class HotSessionTests: XCTestCase {
         }
     }
 
+    func testSwitchingRouterDoesNotReuseLiveOrPooledState() throws {
+        let engine = try makeEngine()
+        let first = prompt(2, 20)
+        var turbo = opts(5, mtp: false)
+        turbo.promptExpertFloor = 5
+        _ = try engine.generateTokens(prompt: first, options: turbo)
+        let otherChat = engine.liveTokens + [11]
+        _ = try engine.generateTokens(prompt: prompt(3, 21), options: turbo)
+        let continued = engine.liveTokens + [17]
+        let (_, live) = try gen(engine, continued, 4, mtp: false)
+        XCTAssertEqual(live.cachedPrefixTokens, 0)
+        let (_, pooled) = try gen(engine, otherChat, 4, mtp: false)
+        XCTAssertEqual(pooled.cachedPrefixTokens, 0)
+        let (_, same) = try gen(engine, engine.liveTokens + [9], 4, mtp: false)
+        XCTAssertGreaterThan(same.cachedPrefixTokens, 0)
+    }
+
+    /// Turbo generates with fewer experts than it reads the prompt with, so the next turn must prefill the reply again.
+    func testTurboNextTurnMatchesAColdStart() throws {
+        for mtp in [false, true] {
+            var turbo = opts(14, mtp: mtp)
+            turbo.applyFlashTurbo()
+            turbo.routerTopP = 0.4; turbo.routerMinK = 1
+            XCTAssertTrue(turbo.decodeRoutingDiffersFromPrompt)
+            let e = try makeEngine()
+            let first = prompt(5, 23)
+            let reply = try e.generateTokens(prompt: first, options: turbo).tokens
+            let second = first + reply + [8, 9, 10, 11]
+            let (hot, t) = try e.generateTokens(prompt: second, options: turbo)
+            XCTAssertEqual(t.prefixCacheSource, "pool", "resume from the prompt snapshot, not the generated state")
+            XCTAssertGreaterThan(t.cachedPrefixTokens, 0)
+            XCTAssertLessThan(t.cachedPrefixTokens, first.count)
+            turbo.usePrefixCache = false
+            XCTAssertEqual(hot, try makeEngine().generateTokens(prompt: second, options: turbo).tokens, "MTP=\(mtp)")
+        }
+    }
+
     /// Toggling the cache off is a clean cold path; sampling (MTP off) also resumes exactly.
     func testCacheToggleAndSampling() throws {
         let e = try makeEngine()

@@ -1,5 +1,30 @@
 import Foundation
 
+/// Identifies an embedded media span (e.g. `[IMG]...[IMG_END]`) inside a prompt's token sequence so
+/// `HotSessionPool` never falsely cache-hits two different images that expand to the same placeholder tokens.
+public struct MediaSpan: Sendable, Codable, Equatable {
+    public let position: Int
+    public let count: Int
+    public let digest: UInt64
+
+    public init(position: Int, count: Int, digest: UInt64) {
+        self.position = position; self.count = count; self.digest = digest
+    }
+
+    /// True iff `prefixSpans` (covering `[0, prefixLen)`) exactly matches the media prefix of `fullSpans`
+    /// and no span in `fullSpans` straddles `prefixLen`.
+    public static func prefixMatches(_ prefixSpans: [MediaSpan], length prefixLen: Int, in fullSpans: [MediaSpan]) -> Bool {
+        var idx = 0
+        for s in fullSpans {
+            if s.position >= prefixLen { break }
+            if s.position + s.count > prefixLen { return false } // straddles cut boundary
+            guard idx < prefixSpans.count, prefixSpans[idx] == s else { return false }
+            idx += 1
+        }
+        return idx == prefixSpans.count
+    }
+}
+
 /// CPU copy of the engine's complete decoding state after `tokens`: GDP conv + recurrent states, MQA / DSA-indexer
 /// KV rows `[0, tokens.count)`, the MTP layer's KV rows `[0, mtpPosition)`, and the final hidden rows of the tokens
 /// whose MTP feed is still pending (their MTP KV entry needs the *next* token, which only the next prompt knows).
@@ -10,6 +35,7 @@ public struct SessionSnapshot: Sendable {
 
     public var kind: Kind
     public let tokens: [Int]
+    public let mediaSpans: [MediaSpan]
     /// MTP KV rows valid for `[0, mtpPosition)`; meaningful only when `mtpAligned`.
     public let mtpPosition: Int
     /// True when the MTP KV cache tracks `tokens` (every row `< mtpPosition` fed, the rest pending in `blobs.last`).
@@ -18,12 +44,20 @@ public struct SessionSnapshot: Sendable {
     let blobs: [Data]
     public var lastUsed: UInt64 = 0
 
+    public init(kind: Kind, tokens: [Int], mediaSpans: [MediaSpan] = [], mtpPosition: Int, mtpAligned: Bool,
+                blobs: [Data], lastUsed: UInt64 = 0) {
+        self.kind = kind; self.tokens = tokens; self.mediaSpans = mediaSpans
+        self.mtpPosition = mtpPosition; self.mtpAligned = mtpAligned; self.blobs = blobs; self.lastUsed = lastUsed
+    }
+
     public var byteCount: Int { blobs.reduce(0) { $0 + $1.count } + tokens.count * 8 }
     public var pendingMTPRows: Int { mtpAligned ? tokens.count - mtpPosition : 0 }
 
-    /// True if this snapshot can seed `prompt` exactly: its tokens are a strict prefix of the prompt.
-    public func canResume(_ prompt: [Int], requireMTP: Bool) -> Bool {
-        tokens.count > 0 && tokens.count < prompt.count && (!requireMTP || mtpAligned) && prompt.starts(with: tokens)
+    /// True if this snapshot can seed `prompt` exactly: its tokens and media spans are an exact strict prefix.
+    public func canResume(_ prompt: [Int], mediaSpans promptMedia: [MediaSpan] = [], requireMTP: Bool) -> Bool {
+        tokens.count > 0 && tokens.count < prompt.count && (!requireMTP || mtpAligned)
+            && prompt.starts(with: tokens)
+            && MediaSpan.prefixMatches(mediaSpans, length: tokens.count, in: promptMedia)
     }
 }
 
@@ -74,7 +108,10 @@ public final class HotSessionPool: @unchecked Sendable {
             rewind = s
         case .session:
             guard maxSessionSlots > 0 else { return }
-            sessions.removeAll { s.tokens.starts(with: $0.tokens) }
+            sessions.removeAll {
+                s.tokens.starts(with: $0.tokens)
+                    && MediaSpan.prefixMatches($0.mediaSpans, length: $0.tokens.count, in: s.mediaSpans)
+            }
             sessions.append(s)
             while sessions.count > maxSessionSlots {
                 let i = sessions.indices.min { sessions[$0].lastUsed < sessions[$1].lastUsed }!
@@ -85,15 +122,17 @@ public final class HotSessionPool: @unchecked Sendable {
 
     /// The longest snapshot that is an exact strict prefix of `prompt` (ties prefer conversation snapshots). Marks it
     /// most recently used. Pure token logic: never touches the GPU.
-    public func bestMatch(for prompt: [Int], requireMTP: Bool) -> SessionSnapshot? {
+    public func bestMatch(for prompt: [Int], mediaSpans: [MediaSpan] = [], requireMTP: Bool) -> SessionSnapshot? {
         lock.lock(); defer { lock.unlock() }
         var best: SessionSnapshot?
-        for c in sessions + (rewind.map { [$0] } ?? []) where c.canResume(prompt, requireMTP: requireMTP) {
+        for c in sessions + (rewind.map { [$0] } ?? []) where c.canResume(prompt, mediaSpans: mediaSpans, requireMTP: requireMTP) {
             if best == nil || c.tokens.count > best!.tokens.count { best = c }
         }
         guard let b = best else { return nil }
         clock += 1
-        if b.kind == .session, let i = sessions.firstIndex(where: { $0.tokens == b.tokens }) { sessions[i].lastUsed = clock }
+        if b.kind == .session, let i = sessions.firstIndex(where: { $0.tokens == b.tokens && $0.mediaSpans == b.mediaSpans }) {
+            sessions[i].lastUsed = clock
+        }
         if b.kind == .rewind { rewind?.lastUsed = clock }
         return b
     }
@@ -105,6 +144,7 @@ public final class HotSessionPool: @unchecked Sendable {
     }
 
     public var rewindTokens: [Int]? { lock.lock(); defer { lock.unlock() }; return rewind?.tokens }
+    public var rewindMediaSpans: [MediaSpan]? { lock.lock(); defer { lock.unlock() }; return rewind?.mediaSpans }
 
     public func removeAll() {
         lock.lock(); defer { lock.unlock() }
@@ -156,13 +196,19 @@ public enum SessionFileError: Error, CustomStringConvertible {
 enum SessionFile {
     static let magic = Array("M5SESSN\0".utf8)
     static let version: UInt32 = 1
+    static let versionWithMedia: UInt32 = 2
 
     static func encode(_ s: SessionSnapshot, checksum: UInt64) -> Data {
         var d = Data(capacity: 64 + s.byteCount)
         d.append(contentsOf: magic)
         func put<T: FixedWidthInteger>(_ v: T) { withUnsafeBytes(of: v.littleEndian) { d.append(contentsOf: $0) } }
-        put(version); put(checksum); put(UInt32(s.mtpAligned ? 1 : 0))
+        let ver = s.mediaSpans.isEmpty ? version : versionWithMedia
+        put(ver); put(checksum); put(UInt32(s.mtpAligned ? 1 : 0))
         put(UInt64(s.tokens.count)); put(UInt64(s.mtpPosition)); put(UInt64(s.blobs.count))
+        if ver == versionWithMedia {
+            put(UInt64(s.mediaSpans.count))
+            for m in s.mediaSpans { put(UInt64(m.position)); put(UInt64(m.count)); put(m.digest) }
+        }
         for b in s.blobs { put(UInt64(b.count)) }
         for t in s.tokens { put(Int32(t)) }
         for b in s.blobs { d.append(b) }
@@ -182,16 +228,29 @@ enum SessionFile {
         }
         guard d.count >= magic.count, Array(try take(magic.count)) == magic else { throw SessionFileError.badMagic }
         let v = try get(UInt32.self)
-        guard v == version else { throw SessionFileError.unsupportedVersion(v) }
+        guard v == version || v == versionWithMedia else { throw SessionFileError.unsupportedVersion(v) }
         guard try get(UInt64.self) == checksum else { throw SessionFileError.configMismatch }
         let flags = try get(UInt32.self)
         let nTok = Int(try get(UInt64.self)), mtpPos = Int(try get(UInt64.self)), nBlobs = Int(try get(UInt64.self))
         guard nTok > 0, nTok < 1 << 28, mtpPos <= nTok, nBlobs < 1 << 16 else { throw SessionFileError.corrupt("header") }
+        var mediaSpans: [MediaSpan] = []
+        if v == versionWithMedia {
+            let nMedia = Int(try get(UInt64.self))
+            guard nMedia >= 0, nMedia < 1 << 16 else { throw SessionFileError.corrupt("media header") }
+            mediaSpans.reserveCapacity(nMedia)
+            for _ in 0..<nMedia {
+                let pos = Int(try get(UInt64.self))
+                let cnt = Int(try get(UInt64.self))
+                let dig = try get(UInt64.self)
+                mediaSpans.append(MediaSpan(position: pos, count: cnt, digest: dig))
+            }
+        }
         let lens = try (0..<nBlobs).map { _ in Int(try get(UInt64.self)) }
         let tokens = try (0..<nTok).map { _ in Int(try get(Int32.self)) }
         let blobs = try lens.map { try take($0) }
         guard off == d.count else { throw SessionFileError.corrupt("\(d.count - off) trailing bytes") }
-        return SessionSnapshot(kind: .session, tokens: tokens, mtpPosition: mtpPos, mtpAligned: flags & 1 != 0, blobs: blobs)
+        return SessionSnapshot(kind: .session, tokens: tokens, mediaSpans: mediaSpans,
+                               mtpPosition: mtpPos, mtpAligned: flags & 1 != 0, blobs: blobs)
     }
 
     /// FNV-1a 64.

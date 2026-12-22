@@ -87,6 +87,9 @@ final class ModelDownloadTests: XCTestCase {
     }
 
     func testCatalogAndSpaceCheck() throws {
+        XCTAssertEqual(ChatModel.nano.requiredGiB(systemMemoryGiB: 24), 67)
+        XCTAssertEqual(ChatModel.nano.requiredGiB(systemMemoryGiB: 48), 40)
+        XCTAssertEqual(ChatModel.flash.requiredGiB(systemMemoryGiB: 48), 110)
         for model in ChatModel.allCases {
             let item = CheckpointInstaller(model: model, root: root)
             XCTAssertThrowsError(try item.checkSpace(available: 1024))
@@ -109,7 +112,7 @@ final class ModelDownloadTests: XCTestCase {
             try Data(value.utf8).write(to: file)
             files.append(.init(.nano, name, file.byteCount, try CheckpointTransfer.digest(file)))
         }
-        try await item.install(files: files, availableBytes: 40 << 30) { _ in }
+        try await item.install(files: files, availableBytes: ChatModel.nano.requiredGiB << 30) { _ in }
         XCTAssertTrue(item.installed)
         XCTAssertFalse(item.hasPartial)
         XCTAssertNoThrow(try item.validate(item.destination))
@@ -172,7 +175,8 @@ final class ModelDownloadTests: XCTestCase {
         let suite = UUID().uuidString
         defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
         let state = AppState(store: ConversationStore(directory: root.appendingPathComponent("chats")),
-                             defaults: UserDefaults(suiteName: suite)!, sampleMemory: false, downloads: downloads) {
+                             defaults: UserDefaults(suiteName: suite)!, sampleMemory: false, downloads: downloads,
+                             systemMemoryGiB: 48, gpuSafeBudgetGiB: 34) {
             MockBackend()
         }
         defer { state.shutdown() }
@@ -192,6 +196,134 @@ final class ModelDownloadTests: XCTestCase {
             XCTAssertEqual(state.loadedConfiguration?.packedExpertsPath, model == .flash ? packed.path : nil)
             XCTAssertEqual(state.loadedConfiguration?.ramBudgetGB, model == .flash ? min(32, state.gpuSafeBudgetGiB) : nil)
         }
+    }
+
+    func testMemoryGuidanceAcrossHardwareTiers() {
+        let suite = UUID().uuidString
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+
+        let mac16 = AppState(store: ConversationStore(directory: root.appendingPathComponent("chats16")),
+                             defaults: UserDefaults(suiteName: suite)!, sampleMemory: false,
+                             downloads: ModelDownloads(root: root),
+                             systemMemoryGiB: 16, gpuSafeBudgetGiB: 12) { MockBackend() }
+        defer { mac16.shutdown() }
+        XCTAssertFalse(mac16.nanoFitsResident)
+        let nano16 = mac16.memoryGuidance(for: .nano)
+        XCTAssertNotNil(nano16)
+        XCTAssertEqual(nano16?.isWarning, true)
+        XCTAssertTrue(nano16?.message.contains("16 GB") == true)
+        XCTAssertTrue(nano16?.message.contains("Stream experts from SSD (LFRU)") == true)
+        let flash16 = mac16.memoryGuidance(for: .flash)
+        XCTAssertNotNil(flash16)
+        XCTAssertEqual(flash16?.isWarning, true)
+        XCTAssertTrue(flash16?.message.contains("12 GiB") == true)
+
+        let mac32 = AppState(store: ConversationStore(directory: root.appendingPathComponent("chats32")),
+                             defaults: UserDefaults(suiteName: suite)!, sampleMemory: false,
+                             downloads: ModelDownloads(root: root),
+                             systemMemoryGiB: 32, gpuSafeBudgetGiB: 22) { MockBackend() }
+        defer { mac32.shutdown() }
+        XCTAssertFalse(mac32.nanoFitsResident)
+        let nano32 = mac32.memoryGuidance(for: .nano)
+        XCTAssertNotNil(nano32)
+        XCTAssertEqual(nano32?.isWarning, true)
+        XCTAssertTrue(nano32?.message.contains("32 GB") == true)
+        let flash32 = mac32.memoryGuidance(for: .flash)
+        XCTAssertNotNil(flash32)
+        XCTAssertEqual(flash32?.isWarning, false)
+        XCTAssertTrue(flash32?.message.contains("87.8 GiB") == true)
+
+        let mac48 = AppState(store: ConversationStore(directory: root.appendingPathComponent("chats48")),
+                             defaults: UserDefaults(suiteName: suite)!, sampleMemory: false,
+                             downloads: ModelDownloads(root: root),
+                             systemMemoryGiB: 48, gpuSafeBudgetGiB: 34) { MockBackend() }
+        defer { mac48.shutdown() }
+        XCTAssertTrue(mac48.nanoFitsResident)
+        XCTAssertNil(mac48.memoryGuidance(for: .nano))
+        XCTAssertNil(mac48.memoryGuidance(for: .flash))
+    }
+
+    func testLoadDownloadedNanoGuardrailOnLowRAMMac() async throws {
+        let downloads = ModelDownloads(root: root)
+        let item = CheckpointInstaller(model: .nano, root: root)
+        try FileManager.default.createDirectory(at: item.destination, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: item.destination.appendingPathComponent("model.safetensors.index.json"))
+
+        // 32 GB Mac without packed experts: switch to SSD streaming, do not attempt resident load.
+        let lowSuite = UUID().uuidString
+        defer { UserDefaults(suiteName: lowSuite)?.removePersistentDomain(forName: lowSuite) }
+        let lowRAM = AppState(store: ConversationStore(directory: root.appendingPathComponent("chats-low")),
+                              defaults: UserDefaults(suiteName: lowSuite)!, sampleMemory: false, downloads: downloads,
+                              systemMemoryGiB: 32, gpuSafeBudgetGiB: 22) { MockBackend() }
+        defer { lowRAM.shutdown() }
+        lowRAM.apiServerEnabled = false
+        lowRAM.isInspectorVisible = false
+        downloads.isPresented = true
+        lowRAM.loadDownloadedModel(.nano)
+        XCTAssertEqual(lowRAM.selectedModel, .nano)
+        XCTAssertEqual(lowRAM.modelPath, item.destination.path)
+        XCTAssertTrue(lowRAM.useNVMeStreaming)
+        XCTAssertEqual(lowRAM.nvmePackScope, .all)
+        XCTAssertLessThanOrEqual(lowRAM.ramBudgetGB, lowRAM.gpuSafeBudgetGiB)
+        XCTAssertEqual(lowRAM.ramBudgetGB, 22)
+        XCTAssertFalse(downloads.isPresented)
+        XCTAssertTrue(lowRAM.isInspectorVisible)
+        XCTAssertEqual(lowRAM.loadState, .idle)
+        XCTAssertFalse(lowRAM.nvmeStreamingReady)
+        XCTAssertNotNil(lowRAM.nvmeLoadBlocker)
+
+        // 48 GB Mac: load resident as before.
+        let highSuite = UUID().uuidString
+        defer { UserDefaults(suiteName: highSuite)?.removePersistentDomain(forName: highSuite) }
+        let highRAM = AppState(store: ConversationStore(directory: root.appendingPathComponent("chats-high")),
+                               defaults: UserDefaults(suiteName: highSuite)!, sampleMemory: false, downloads: downloads,
+                               systemMemoryGiB: 48, gpuSafeBudgetGiB: 34) { MockBackend() }
+        defer { highRAM.shutdown() }
+        highRAM.apiServerEnabled = false
+        downloads.isPresented = true
+        highRAM.loadDownloadedModel(.nano)
+        for _ in 0..<100 where highRAM.loadState.isLoading { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(highRAM.loadState.isReady)
+        XCTAssertFalse(highRAM.useNVMeStreaming)
+        XCTAssertNil(highRAM.loadedConfiguration?.packedExpertsPath)
+        XCTAssertFalse(downloads.isPresented)
+    }
+
+    func testLoadDownloadedFlashClampsRAMBudget() async throws {
+        let downloads = ModelDownloads(root: root)
+        let item = CheckpointInstaller(model: .flash, root: root)
+        let packed = item.destination.appendingPathComponent("packed_experts")
+        try FileManager.default.createDirectory(at: packed, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: item.destination.appendingPathComponent("model.safetensors.index.json"))
+        try PackedManifest(layers: [:]).save(directory: packed.path)
+
+        let suite24 = UUID().uuidString
+        defer { UserDefaults(suiteName: suite24)?.removePersistentDomain(forName: suite24) }
+        let mac24 = AppState(store: ConversationStore(directory: root.appendingPathComponent("chats-f24")),
+                             defaults: UserDefaults(suiteName: suite24)!, sampleMemory: false, downloads: downloads,
+                             systemMemoryGiB: 24, gpuSafeBudgetGiB: 16) { MockBackend() }
+        defer { mac24.shutdown() }
+        mac24.apiServerEnabled = false
+        mac24.loadDownloadedModel(.flash)
+        for _ in 0..<100 where mac24.loadState.isLoading { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(mac24.loadState.isReady)
+        XCTAssertTrue(mac24.useNVMeStreaming)
+        XCTAssertEqual(mac24.ramBudgetGB, 16)
+        XCTAssertEqual(mac24.loadedConfiguration?.ramBudgetGB, 16)
+
+        let suite64 = UUID().uuidString
+        defer { UserDefaults(suiteName: suite64)?.removePersistentDomain(forName: suite64) }
+        let mac64 = AppState(store: ConversationStore(directory: root.appendingPathComponent("chats-f64")),
+                             defaults: UserDefaults(suiteName: suite64)!, sampleMemory: false, downloads: downloads,
+                             systemMemoryGiB: 64, gpuSafeBudgetGiB: 46) { MockBackend() }
+        defer { mac64.shutdown() }
+        mac64.apiServerEnabled = false
+        mac64.loadDownloadedModel(.flash)
+        for _ in 0..<100 where mac64.loadState.isLoading { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(mac64.loadState.isReady)
+        XCTAssertTrue(mac64.useNVMeStreaming)
+        XCTAssertEqual(mac64.ramBudgetGB, 32)
+        XCTAssertEqual(mac64.loadedConfiguration?.ramBudgetGB, 32)
     }
 
     func testPublishedMetadata() async throws {

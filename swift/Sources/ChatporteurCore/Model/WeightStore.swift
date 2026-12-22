@@ -137,29 +137,32 @@ public struct Linear: @unchecked Sendable {
                        outStride: Int? = nil, accumulate: Bool = false, maxRows: Int? = nil) throws {
         let xs = xStride ?? inDim, os = outStride ?? outDim
         // Metal 3 simdgroup_matrix tiled GEMM:
-        // - Q8: BM=32 tile from rows >= 8 (FP32)
-        // - Q4: when halfQ4Math is enabled, BM=8 mixed-precision AMX tile for rows 7...23 (2.8x faster at M=8),
-        //       BM=32 FP32 tile for rows >= 24 (exact FP32 mode uses BM=32 from rows >= 16).
-        if e.useTiledQMM && rows >= 4 && xs % 4 == 0 && inDim % 32 == 0 {
+        // - Q8: BM=8 pure IEEE FP32 AMX for rows 3..<24, BM=32 FP32 tile for rows >= 24
+        // - Q4: BM=8 AMX tile (FP32 exact or mixed-precision) for rows 3..<24, BM=32 FP32 tile for rows >= 24.
+        if e.useTiledQMM && rows >= 3 && xs % 4 == 0 && inDim % 32 == 0 {
             switch kind {
-            case .affine(let bits, let s, let b) where bits == 8 && rows >= 8 && inDim % 64 == 0:
-                try e.affineQMM(bits: bits, x: x, weight: weight, scales: s, biases: b, out: out, rows: rows,
-                                inDim: inDim, outDim: outDim, xStride: xs, outStride: os, accumulate: accumulate)
-                return
-            case .affine(let bits, let s, let b) where bits == 4 && inDim % 64 == 0:
-                if e.halfQ4Math && rows < 24 {
-                    try e.affineQMMQ4M8(x: x, weight: weight, scales: s, biases: b, out: out, rows: rows,
-                                        inDim: inDim, outDim: outDim, xStride: xs, outStride: os, accumulate: accumulate)
+            case .affine(let bits, let s, let b) where bits == 8 && inDim % 64 == 0:
+                if rows < 24 {
+                    try e.affineQMMQ8M8F32(x: x, weight: weight, scales: s, biases: b, out: out, rows: rows,
+                                           inDim: inDim, outDim: outDim, xStride: xs, outStride: os,
+                                           accumulate: accumulate)
                     return
-                } else if rows >= 16 {
+                } else {
                     try e.affineQMM(bits: bits, x: x, weight: weight, scales: s, biases: b, out: out, rows: rows,
                                     inDim: inDim, outDim: outDim, xStride: xs, outStride: os, accumulate: accumulate)
                     return
                 }
-            case .bf16 where e.halfQ4Math && rows >= 8 && rows < 16 && inDim % 64 == 0 && outDim >= 256:
-                try e.denseQMMBF16M8(x: x, weight: weight, out: out, rows: rows, inDim: inDim, outDim: outDim,
-                                     xStride: xs, outStride: os, accumulate: accumulate)
-                return
+            case .affine(let bits, let s, let b) where bits == 4 && inDim % 64 == 0 && (rows >= 4 || !e.halfQ4Math):
+                if rows < 24 {
+                    try e.affineQMMQ4M8(x: x, weight: weight, scales: s, biases: b, out: out, rows: rows,
+                                        inDim: inDim, outDim: outDim, xStride: xs, outStride: os,
+                                        accumulate: accumulate, fp32: !e.halfQ4Math)
+                    return
+                } else {
+                    try e.affineQMM(bits: bits, x: x, weight: weight, scales: s, biases: b, out: out, rows: rows,
+                                    inDim: inDim, outDim: outDim, xStride: xs, outStride: os, accumulate: accumulate)
+                    return
+                }
             case .bf16 where rows >= 16:
                 try e.denseQMMBF16(x: x, weight: weight, out: out, rows: rows, inDim: inDim, outDim: outDim,
                                    xStride: xs, outStride: os, accumulate: accumulate)
@@ -176,6 +179,8 @@ public struct Linear: @unchecked Sendable {
             cap = 6
         } else if e.fastQMV, case .affine(let bits, _, _) = kind, bits == 8 {
             cap = 8
+        } else if case .bf16 = kind {
+            cap = 8
         } else {
             cap = max(1, min(8, e.qmvMaxRows))
         }
@@ -187,10 +192,10 @@ public struct Linear: @unchecked Sendable {
             case .affine(let bits, let s, let b):
                 try e.affineQMV(bits: bits, x: xr, weight: weight, scales: s, biases: b, out: orf, rows: m,
                                 inDim: inDim, outDim: outDim, xStride: xs, outStride: os, accumulate: accumulate,
-                                fast: e.fastQMV, halfQ4: e.halfQ4Math)
+                                fast: e.fastQMV, halfQ4: e.halfQ4Math && m >= 4)
             case .bf16:
                 try e.denseBF16(x: xr, weight: weight, out: orf, rows: m, inDim: inDim, outDim: outDim,
-                                xStride: xs, outStride: os, accumulate: accumulate, halfMath: e.halfQ4Math)
+                                xStride: xs, outStride: os, accumulate: accumulate, halfMath: false)
             }
             r += m
         }

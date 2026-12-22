@@ -10,6 +10,12 @@ import Foundation
 /// Each record = `w1.weight, w1.scales, [w1.biases], w2.weight, w2.scales, [w2.biases]` for ONE expert,
 /// padded to a 4096-byte multiple so a cold expert costs exactly one page-aligned `pread`.
 public enum PackedExperts {
+    public struct InfeasibleRAMBudget: Error, LocalizedError, CustomStringConvertible {
+        public let budgetGiB: Double
+        public var errorDescription: String? { description }
+        public var description: String { "RAM budget of \(Int(budgetGiB)) GiB cannot fit the minimum expert cache and runtime headroom." }
+        public init(budgetGiB: Double) { self.budgetGiB = budgetGiB }
+    }
     public static let pageSize = 4096
     public static let manifestName = "manifest.json"
     public static let formatName = "mfpack"
@@ -128,6 +134,11 @@ public enum PackedExperts {
     /// Default KV / scratch / Metal-heap headroom kept free inside a RAM budget.
     public static let defaultHeadroomBytes = 2 << 30
 
+    /// Headroom reserving at least `defaultHeadroomBytes` (2 GiB) and at least `kvCacheBytes + 1 GiB` for scratch/Metal heap.
+    public static func headroomBytes(forKVCacheBytes kvCacheBytes: Int) -> Int {
+        max(defaultHeadroomBytes, kvCacheBytes + (1 << 30))
+    }
+
     /// Smart default cold staging slots per streamed layer:
     /// Nano (~42 MiB/slot across 28 layers) keeps `topK * 8` (80 slots = 3.4 GiB);
     /// large models like Flash 422B (~180 MiB/slot across 36 layers) use `max(topK * 2, 20)` (~3.6 GiB)
@@ -138,6 +149,13 @@ public enum PackedExperts {
             return max(config.numExpertsPerTok * 2, 20)
         }
         return config.numExpertsPerTok * max(1, min(8, maxRows))
+    }
+
+    /// Staging slots in the single slab shared by all oQh2 layers. The engine allocates this many and the app budgets for
+    /// it, so both must call this. 104 slots (~575 MB) gives ~78 Region B prefetch slots (> all ~68 row-0 misses across
+    /// 36 Flash layers + early row-1 misses) and fits large wave-batched prefill chunks cleanly.
+    public static func sharedColdSlots(config: MistralModelConfig) -> Int {
+        max(config.numExpertsPerTok * 8, 104)
     }
 
     /// Largest LFRU hot-slot count per streamed layer (clamped to `16...numExperts`) such that
@@ -217,6 +235,38 @@ public enum PackedExperts {
             out[li] = min(E, max(16, s))
         }
         return out
+    }
+
+    /// Returns nil when the budget cannot hold the resident tensors, headroom, cold slab and
+    /// the minimum 16 hot slots per streamed layer. App and engine both use this exact plan.
+    public static func feasiblePerLayerHotSlots(ramBudgetGB: Double, config: MistralModelConfig,
+                                                manifest: PackedManifest, nonStreamedBytes: Int,
+                                                coldSlots: Int, sharedColdSlab: Bool,
+                                                earlyBoost: Double = 1.0,
+                                                headroomBytes: Int = defaultHeadroomBytes) -> [Int: Int]? {
+        guard ramBudgetGB.isFinite, ramBudgetGB > 0, ramBudgetGB < Double(Int.max) / 1_073_741_824,
+              earlyBoost.isFinite, earlyBoost > 0, !manifest.layerIndices.isEmpty else { return nil }
+        let layers = manifest.layerIndices
+        let coldBytes = sharedColdSlab
+            ? coldSlots * (manifest.layers.values.map(\.recordBytes).max() ?? 0)
+            : layers.reduce(0) { $0 + coldSlots * (manifest.layer($1)?.recordBytes ?? 0) }
+        let minimumHotBytes = layers.reduce(0) { $0 + min(16, manifest.layer($1)?.numExperts ?? config.nRoutedExperts) * (manifest.layer($1)?.recordBytes ?? 0) }
+        let fixedBytes = nonStreamedBytes + headroomBytes + coldBytes
+        guard Double(fixedBytes + minimumHotBytes) <= ramBudgetGB * 1_073_741_824 else { return nil }
+        var plan = planPerLayerHotSlots(ramBudgetGB: ramBudgetGB, config: config, manifest: manifest,
+                                        nonStreamedBytes: nonStreamedBytes, coldSlots: coldSlots,
+                                        sharedColdSlab: sharedColdSlab, earlyBoost: earlyBoost,
+                                        headroomBytes: headroomBytes)
+        // Weighted rounding can push several layers up to the 16-slot floor at once. Preserve
+        // feasibility by falling back to the exact floor plan when that happens near the limit.
+        let bytesForHot: ([Int: Int]) -> Int = { slots in
+            layers.reduce(0) { $0 + (slots[$1] ?? 0) * (manifest.layer($1)?.recordBytes ?? 0) }
+        }
+        let availableHotBytes = Int(ramBudgetGB * 1_073_741_824) - fixedBytes
+        if bytesForHot(plan) > availableHotBytes {
+            plan = Dictionary(uniqueKeysWithValues: layers.map { ($0, min(16, manifest.layer($0)?.numExperts ?? config.nRoutedExperts)) })
+        }
+        return bytesForHot(plan) <= availableHotBytes ? plan : nil
     }
 
     /// Pack a checkpoint's MoE experts (forwards to `PackedExpertsWriter.packCheckpoint`).
@@ -414,7 +464,6 @@ public enum PackedExpertsWriter {
                            segments: segs)
     }
 
-    /// Write one `layer_XX.bin` (bounded memory: one record at a time).
     /// Write one `layer_XX.bin` (bounded memory: one record at a time). The output bypasses the unified-memory file
     /// cache (`F_NOCACHE`). On cancellation (polled every 16 experts) or error the partial `.tmp` file is removed.
     public static func writeLayer(_ layout: PackedLayer, sources: [Source], directory: String,
@@ -448,8 +497,11 @@ public enum PackedExpertsWriter {
         guard fsync(fd) == 0 else { throw SafetensorsError.io("fsync \(tmp): \(String(cString: strerror(errno)))") }
         ok = true
         close(fd)
-        _ = try? FileManager.default.removeItem(atPath: path)
-        try FileManager.default.moveItem(atPath: tmp, toPath: path)
+        guard rename(tmp, path) == 0 else {
+            let message = String(cString: strerror(errno))
+            unlink(tmp)
+            throw SafetensorsError.io("Could not replace packed layer: " + message)
+        }
     }
 
     /// Pack the selected (default: all) trunk MoE layers of a checkpoint directory into `outputDirectory`.
@@ -470,7 +522,13 @@ public enum PackedExpertsWriter {
             throw SafetensorsError.missingTensor("model.layers.\(bad).mlp.switch_mlp (not a MoE layer)")
         }
         var out: [Int: PackedLayer] = [:]
-        if let old = try? PackedManifest.load(directory: outputDirectory) {
+        let folder = URL(fileURLWithPath: outputDirectory)
+        if FileManager.default.fileExists(atPath: folder.appendingPathComponent(PackedExperts.manifestName).path) {
+            let old = try PackedManifest.load(directory: outputDirectory)
+            guard !old.source.isEmpty, URL(fileURLWithPath: old.source).resolvingSymlinksInPath().path ==
+                URL(fileURLWithPath: reader.directory).resolvingSymlinksInPath().path else {
+                throw SafetensorsError.io("This expert folder belongs to a different checkpoint. Choose a new folder.")
+            }
             for li in old.layerIndices {
                 guard let l = old.layer(li) else { continue }
                 let p = (outputDirectory as NSString).appendingPathComponent(l.file)
@@ -479,6 +537,25 @@ public enum PackedExpertsWriter {
             }
         }
         try FileManager.default.createDirectory(atPath: outputDirectory, withIntermediateDirectories: true)
+        // A replacement needs room for its temporary file until rename releases the old one.
+        // Include only newly allocated bytes. Existing files are already excluded from free space.
+        var additional = 0, peak = 0
+        for li in todo {
+            guard let geometry = PackedExperts.geometry(reader: reader, layer: li) else {
+                throw SafetensorsError.missingTensor("Cannot determine the size of expert layer \(li).")
+            }
+            let bytes = geometry.recordBytes * geometry.numExperts
+            peak = max(peak, additional + bytes)
+            additional += max(0, bytes - (out[li]?.fileBytes ?? 0))
+        }
+        let capacity = try folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        guard let free = capacity.volumeAvailableCapacityForImportantUsage else {
+            throw SafetensorsError.io("Cannot check disk space for the expert cache.")
+        }
+        guard free >= Int64(peak) else {
+            let extra = Int(ceil(Double(Int64(peak) - free) / 1_073_741_824))
+            throw SafetensorsError.io("Free at least \(extra) more GiB on the cache disk to pack these experts.")
+        }
         var written: Int64 = 0
         for (i, li) in todo.enumerated() {
             if isCancelled?() == true { throw PackCancelled() }

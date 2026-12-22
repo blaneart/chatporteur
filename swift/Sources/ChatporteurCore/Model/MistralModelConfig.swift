@@ -59,6 +59,88 @@ public struct MTPConfig: Codable, Sendable, Equatable {
     }
 }
 
+/// Pixtral vision encoder configuration (`vision_config` block of `config.json`).
+public struct VisionConfig: Codable, Sendable, Equatable {
+    public var modelType: String = "pixtral"
+    public var hiddenSize: Int = 2048
+    public var intermediateSize: Int = 6144
+    public var numHiddenLayers: Int = 30
+    public var numAttentionHeads: Int = 16
+    public var headDim: Int = 128
+    public var numChannels: Int = 3
+    public var imageSize: Int = 1540
+    public var patchSize: Int = 14
+    public var ropeTheta: Float = 10000.0
+    public var hiddenAct: String = "silu"
+    public var rmsNormEps: Float = 1e-5
+
+    public init(modelType: String = "pixtral", hiddenSize: Int = 2048, intermediateSize: Int = 6144,
+                numHiddenLayers: Int = 30, numAttentionHeads: Int = 16, headDim: Int = 128,
+                numChannels: Int = 3, imageSize: Int = 1540, patchSize: Int = 14,
+                ropeTheta: Float = 10000.0, hiddenAct: String = "silu", rmsNormEps: Float = 1e-5) {
+        self.modelType = modelType; self.hiddenSize = hiddenSize; self.intermediateSize = intermediateSize
+        self.numHiddenLayers = numHiddenLayers; self.numAttentionHeads = numAttentionHeads
+        self.headDim = headDim; self.numChannels = numChannels; self.imageSize = imageSize
+        self.patchSize = patchSize; self.ropeTheta = ropeTheta; self.hiddenAct = hiddenAct
+        self.rmsNormEps = rmsNormEps
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case modelType = "model_type", hiddenSize = "hidden_size", intermediateSize = "intermediate_size",
+             numHiddenLayers = "num_hidden_layers", numAttentionHeads = "num_attention_heads",
+             headDim = "head_dim", numChannels = "num_channels", imageSize = "image_size",
+             patchSize = "patch_size", ropeTheta = "rope_theta", hiddenAct = "hidden_act",
+             rmsNormEps = "rms_norm_eps"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        modelType = try c.decodeIfPresent(String.self, forKey: .modelType) ?? "pixtral"
+        hiddenSize = try c.decodeIfPresent(Int.self, forKey: .hiddenSize) ?? 2048
+        intermediateSize = try c.decodeIfPresent(Int.self, forKey: .intermediateSize) ?? 6144
+        numHiddenLayers = try c.decodeIfPresent(Int.self, forKey: .numHiddenLayers) ?? 30
+        numAttentionHeads = try c.decodeIfPresent(Int.self, forKey: .numAttentionHeads) ?? 16
+        headDim = try c.decodeIfPresent(Int.self, forKey: .headDim) ?? (hiddenSize / max(1, numAttentionHeads))
+        numChannels = try c.decodeIfPresent(Int.self, forKey: .numChannels) ?? 3
+        imageSize = try c.decodeIfPresent(Int.self, forKey: .imageSize) ?? 1540
+        patchSize = try c.decodeIfPresent(Int.self, forKey: .patchSize) ?? 14
+        ropeTheta = try c.decodeIfPresent(Float.self, forKey: .ropeTheta) ?? 10000.0
+        hiddenAct = try c.decodeIfPresent(String.self, forKey: .hiddenAct) ?? "silu"
+        rmsNormEps = try c.decodeIfPresent(Float.self, forKey: .rmsNormEps) ?? 1e-5
+    }
+}
+
+/// Pixtral image preprocessing parameters (`preprocessor_config.json`, falling back to CLIP/Pixtral defaults).
+public struct VisionPreprocessConfig: Codable, Sendable, Equatable {
+    public var imageMean: [Float] = [0.48145466, 0.4578275, 0.40821073]
+    public var imageStd: [Float] = [0.26862954, 0.26130258, 0.27577711]
+    public var rescaleFactor: Float = 1.0 / 255.0
+    public var longestEdge: Int = 1540
+
+    public init(imageMean: [Float] = [0.48145466, 0.4578275, 0.40821073],
+                imageStd: [Float] = [0.26862954, 0.26130258, 0.27577711],
+                rescaleFactor: Float = 1.0 / 255.0, longestEdge: Int = 1540) {
+        self.imageMean = imageMean; self.imageStd = imageStd
+        self.rescaleFactor = rescaleFactor; self.longestEdge = longestEdge
+    }
+
+    public static func load(from directory: String, defaultLongestEdge: Int) -> VisionPreprocessConfig {
+        var cfg = VisionPreprocessConfig(longestEdge: defaultLongestEdge)
+        let path = (directory as NSString).appendingPathComponent("preprocessor_config.json")
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return cfg
+        }
+        if let m = raw["image_mean"] as? [NSNumber], m.count == 3 { cfg.imageMean = m.map(\.floatValue) }
+        if let s = raw["image_std"] as? [NSNumber], s.count == 3 { cfg.imageStd = s.map(\.floatValue) }
+        if let r = raw["rescale_factor"] as? NSNumber { cfg.rescaleFactor = r.floatValue }
+        if let sz = raw["size"] as? [String: Any], let le = sz["longest_edge"] as? Int, le > 0 {
+            cfg.longestEdge = le
+        }
+        return cfg
+    }
+}
+
 /// Per-projection quantization override (`quantization` block of config.json).
 public struct QuantSpec: Sendable, Equatable, Codable {
     public var bits: Int
@@ -115,6 +197,16 @@ public struct MistralModelConfig: Codable, Sendable, Equatable {
     /// Global default + per-module quantization from the top-level config.
     public var defaultQuant: QuantSpec? = nil
     public var quantOverrides: [String: QuantSpec] = [:]
+    /// Optional Pixtral vision tower + Mistral 3 multimodal projector config (present on Nano; nil on Flash).
+    public var vision: VisionConfig? = nil
+    public var visionPreprocess: VisionPreprocessConfig = VisionPreprocessConfig()
+    public var spatialMergeSize: Int = 2
+    public var imageTokenId: Int = 10
+    public var imageBreakTokenId: Int = 12
+    public var imageEndTokenId: Int = 13
+    public var projectorGeluTanhApproximate: Bool = true
+    public var addPreMMProjectorLayerNorm: Bool = true
+    public var adapterBias: Bool = false
 
     public init() { finalize() }
 
@@ -310,17 +402,35 @@ public struct MistralModelConfig: Codable, Sendable, Equatable {
     public var mqaQSize: Int { numAttentionHeads * headDim }
     public var mqaQKVSize: Int { mqaQSize + numKeyValueHeads * (headDim + vHeadDim) }
 
+    /// Exact FP32 KV + DSA-indexer + `idxScores` scratch bytes pre-allocated by `MistralEngine` for `maxContext`.
+    public func kvCacheBytes(maxContext: Int, includeMTP: Bool = true, maxRows: Int = 32) -> Int {
+        let mqaSpecs = layerSpecs.filter { !$0.isLinear }
+        var kvFloats = mqaSpecs.count * (headDim + vHeadDim)
+        var idxFloats = mqaSpecs.filter(\.hasIndexer).count * indexHeadDim
+        if includeMTP, let m = mtp {
+            kvFloats += headDim + vHeadDim
+            if m.dsaTopK != nil { idxFloats += m.dsaHeadDim }
+        }
+        return max(0, maxContext) * (kvFloats + idxFloats + max(0, maxRows)) * 4
+    }
+
     // MARK: Loading
 
-    /// Parse a `config.json` (HF nested `text_config`, or flat) including quantization metadata.
+    /// Parse a `config.json` (HF nested `text_config`, or flat) including quantization & vision metadata.
     public static func load(path: String) throws -> MistralModelConfig {
         var file = path
+        var dir = (path as NSString).deletingLastPathComponent
         var isDir: ObjCBool = false
         if FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue {
+            dir = path
             file = (path as NSString).appendingPathComponent("config.json")
         }
         let data = try Data(contentsOf: URL(fileURLWithPath: file))
-        return try parse(data: data)
+        var cfg = try parse(data: data)
+        if let vc = cfg.vision {
+            cfg.visionPreprocess = VisionPreprocessConfig.load(from: dir, defaultLongestEdge: vc.imageSize)
+        }
+        return cfg
     }
 
     public static func parse(data: Data) throws -> MistralModelConfig {
@@ -331,6 +441,19 @@ public struct MistralModelConfig: Codable, Sendable, Equatable {
         let textData = try JSONSerialization.data(withJSONObject: textObj)
         var cfg = try JSONDecoder().decode(MistralModelConfig.self, from: textData)
         if let eos = raw["eos_token_id"] as? Int { cfg.eosTokenId = eos }
+        if let vObj = raw["vision_config"] as? [String: Any] {
+            let vData = try JSONSerialization.data(withJSONObject: vObj)
+            let vc = try JSONDecoder().decode(VisionConfig.self, from: vData)
+            cfg.vision = vc
+            cfg.visionPreprocess = VisionPreprocessConfig(longestEdge: vc.imageSize)
+        }
+        if let sms = raw["spatial_merge_size"] as? Int, sms > 0 { cfg.spatialMergeSize = sms }
+        if let idx = (raw["image_token_index"] as? Int) ?? (raw["image_token_id"] as? Int) { cfg.imageTokenId = idx }
+        if let brk = raw["image_break_token_id"] as? Int { cfg.imageBreakTokenId = brk }
+        if let end = raw["image_end_token_id"] as? Int { cfg.imageEndTokenId = end }
+        if let tanhApprox = raw["projector_gelu_tanh_approximate"] as? Bool { cfg.projectorGeluTanhApproximate = tanhApprox }
+        if let preNorm = raw["add_pre_mm_projector_layer_norm"] as? Bool { cfg.addPreMMProjectorLayerNorm = preNorm }
+        if let bias = (raw["adapter_bias"] as? Bool) ?? (raw["multimodal_projector_bias"] as? Bool) { cfg.adapterBias = bias }
         if let q = (raw["quantization"] as? [String: Any]) ?? (raw["quantization_config"] as? [String: Any]) {
             if let b = q["bits"] as? Int {
                 cfg.defaultQuant = QuantSpec(bits: b, groupSize: q["group_size"] as? Int ?? 64, mode: q["mode"] as? String ?? "affine")

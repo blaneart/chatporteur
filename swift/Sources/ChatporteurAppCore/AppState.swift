@@ -23,6 +23,18 @@ public enum APIServerStatus: Equatable, Sendable {
     public var requests: Int { if case .running(_, let n) = self { return n }; return 0 }
 }
 
+public struct PendingImageAttachment: Sendable, Equatable, Identifiable {
+    public let id: UUID
+    public let input: ImageInput
+    public let width: Int
+    public let height: Int
+    public let displayName: String
+
+    public init(id: UUID = UUID(), input: ImageInput, width: Int, height: Int, displayName: String) {
+        self.id = id; self.input = input; self.width = width; self.height = height; self.displayName = displayName
+    }
+}
+
 public struct StarterPrompt: Identifiable, Sendable, Equatable {
     public var id: String { title }
     public var category: String
@@ -72,13 +84,16 @@ public struct PackedCacheStatus: Equatable, Sendable {
     /// Estimated unified-memory footprint with `suggestedHotSlots`: resident weights + expert slabs + headroom
     /// (0 = unknown). Above the RAM budget when too few layers are packed to reach it.
     public let estimatedFootprintBytes: Int64
+    public let budgetFeasible: Bool
 
     public init(directory: String, packedLayerCount: Int, totalMoELayerCount: Int, packedBytes: Int64,
-                estimatedFullBytes: Int64, freeDiskBytes: Int64, suggestedHotSlots: Int, estimatedFootprintBytes: Int64 = 0) {
+                estimatedFullBytes: Int64, freeDiskBytes: Int64, suggestedHotSlots: Int, estimatedFootprintBytes: Int64 = 0,
+                budgetFeasible: Bool = true) {
         self.directory = directory; self.packedLayerCount = packedLayerCount; self.totalMoELayerCount = totalMoELayerCount
         self.packedBytes = packedBytes; self.estimatedFullBytes = estimatedFullBytes; self.freeDiskBytes = freeDiskBytes
         self.suggestedHotSlots = suggestedHotSlots
         self.estimatedFootprintBytes = estimatedFootprintBytes
+        self.budgetFeasible = budgetFeasible
     }
 
     public var isPacked: Bool { packedLayerCount > 0 }
@@ -96,11 +111,16 @@ private final class LiveAPIOptionsBox: @unchecked Sendable {
     private let lock = NSLock()
     private var optimizations: ZeroLossOptimizations = .allOn
     private var speculative = true
+    private var repetitionPenalty: Float = 1.0
+    private var loopBreaker = true
 
-    func update(optimizations: ZeroLossOptimizations, speculative: Bool) {
+    func update(optimizations: ZeroLossOptimizations, speculative: Bool,
+                repetitionPenalty: Double = 1.0, loopBreaker: Bool = true) {
         lock.lock()
         self.optimizations = optimizations
         self.speculative = speculative
+        self.repetitionPenalty = Float(max(1.0, repetitionPenalty))
+        self.loopBreaker = loopBreaker
         lock.unlock()
     }
 
@@ -108,12 +128,17 @@ private final class LiveAPIOptionsBox: @unchecked Sendable {
         lock.lock()
         let opt = optimizations
         let spec = speculative
+        let rep = repetitionPenalty
+        let lb = loopBreaker
         lock.unlock()
         opt.apply(to: &o)
         if !spec {
             o.useMTP = false
             o.usePLD = false
+            o.selfSpeculate = false
         }
+        if o.repetitionPenalty <= 1.0 && rep > 1.0 { o.repetitionPenalty = rep }
+        if !lb { o.loopBreaker = false }
     }
 }
 
@@ -149,14 +174,23 @@ public final class AppState {
     public var nvmePackScope: NVMePackScope = .quick4 {
         didSet { persist(); packedInputsChanged(oldValue != nvmePackScope) }
     }
+    public static let contextWindowOptions: [Int] = [8_192, 16_384, 32_768, 65_536, 131_072]
+
     public var ramBudgetGB: Double = 16 {
         didSet { runtimeChanged(oldValue != ramBudgetGB, offload: false); packedInputsChanged(oldValue != ramBudgetGB) }
+    }
+    public var maxContext: Int = 32_768 {
+        didSet {
+            if !restoring && maxTokens > maxContext { maxTokens = maxContext }
+            runtimeChanged(oldValue != maxContext, offload: false)
+            packedInputsChanged(oldValue != maxContext)
+        }
     }
     // Test harness only. A stale preference must never silently select synthetic weights.
     var nativeDemoMode = false { didSet { runtimeChanged(oldValue != nativeDemoMode, offload: true) } }
 
     // MARK: Embedded Local API Server settings (persisted; toggling/re-binding never unloads the model)
-    public var apiServerEnabled = true {
+    public var apiServerEnabled = false {
         didSet { persist(); if !restoring && oldValue != apiServerEnabled { syncAPIServer() } }
     }
     public var apiServerPort: Int = 8766 {
@@ -166,7 +200,10 @@ public final class AppState {
     // MARK: Sampling settings (persisted)
     public var reasoningEffort: ReasoningEffortLevel = .medium { didSet { persist() } }
     public var temperature: Double = 0 { didSet { persist() } }
-    public var maxTokens: Int = 2048 { didSet { persist() } }
+    public var topP: Double = 0.95 { didSet { persist() } }
+    public var repetitionPenalty: Double = 1.0 { didSet { persist(); syncLiveAPIOptions() } }
+    public var loopBreaker = true { didSet { persist(); syncLiveAPIOptions() } }
+    public var maxTokens: Int = 4_096 { didSet { persist() } }
     public var speculativeEnabled = true { didSet { persist(); syncLiveAPIOptions() } }
     public var systemPrompt: String = "" { didSet { persist() } }
     /// Collapse the reasoning drawer once the answer starts streaming (off: reasoning stays visible). UI only.
@@ -180,18 +217,17 @@ public final class AppState {
     public var lowLatencyScheduling = true { didSet { persist(); syncLiveAPIOptions() } }
     public var usePrefixCache = true { didSet { persist(); syncLiveAPIOptions() } }
     public var treeMTP = false { didSet { persist(); syncLiveAPIOptions() } }
-    public var flashTurbo = false { didSet { persist(); syncLiveAPIOptions() } }
 
     public var optimizations: ZeroLossOptimizations {
         get {
             ZeroLossOptimizations(fastDraftHead: fastDraftHead, fastMoEKernel: fastMoEKernel, usePLD: usePLD,
                                   adaptiveMTP: adaptiveMTP, lowLatencyScheduling: lowLatencyScheduling,
-                                  usePrefixCache: usePrefixCache, treeMTP: treeMTP, flashTurbo: flashTurbo)
+                                  usePrefixCache: usePrefixCache, treeMTP: treeMTP)
         }
         set {
             fastDraftHead = newValue.fastDraftHead; fastMoEKernel = newValue.fastMoEKernel; usePLD = newValue.usePLD
             adaptiveMTP = newValue.adaptiveMTP; lowLatencyScheduling = newValue.lowLatencyScheduling
-            usePrefixCache = newValue.usePrefixCache; treeMTP = newValue.treeMTP; flashTurbo = newValue.flashTurbo
+            usePrefixCache = newValue.usePrefixCache; treeMTP = newValue.treeMTP
         }
     }
 
@@ -205,11 +241,12 @@ public final class AppState {
     public private(set) var processMemoryGiB: Double = 0
     /// Metal allocations of this process (copied + zero-copy mmap weights, KV, scratch).
     public private(set) var gpuAllocatedGiB: Double = 0
-    public let systemMemoryGiB: Double = MemorySampler.systemTotalGiB
-    public let gpuSafeBudgetGiB: Double = MemorySampler.gpuSafeBudgetGiB
+    public let systemMemoryGiB: Double
+    public let gpuSafeBudgetGiB: Double
     public let chipName: String = MemorySampler.chipName
     public var errorBanner: String?
     public var composerText = ""
+    public var pendingAttachments: [PendingImageAttachment] = []
 
     // MARK: NVMe packed-experts cache
     public private(set) var packState: PackState = .idle
@@ -265,7 +302,11 @@ public final class AppState {
 
     public init(store: ConversationStore = ConversationStore(), defaults: UserDefaults = .standard,
                 sampleMemory: Bool = true, downloads: ModelDownloads? = nil,
+                systemMemoryGiB: Double = MemorySampler.systemTotalGiB,
+                gpuSafeBudgetGiB: Double = MemorySampler.gpuSafeBudgetGiB,
                 backendFactory: @escaping @MainActor () -> any InferenceBackend = AppState.defaultBackend) {
+        self.systemMemoryGiB = systemMemoryGiB
+        self.gpuSafeBudgetGiB = gpuSafeBudgetGiB
         self.downloads = downloads ?? ModelDownloads()
         self.store = store
         self.defaults = defaults
@@ -321,8 +362,80 @@ public final class AppState {
         return s.isEmpty ? "No model" : s
     }
 
+    /// True if the active (or selected) model supports Pixtral image inputs (Nano yes, Flash / demo no).
+    public var supportsVision: Bool {
+        if let info = loadState.info { return info.supportsVision }
+        return selectedModel == .nano && !nativeDemoMode
+    }
+
     public var canSend: Bool {
-        !isGenerating && loadState.isReady && !composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !isGenerating && loadState.isReady && (!composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingAttachments.isEmpty)
+    }
+
+    public func attachmentURL(for attachment: ImageAttachment) -> URL {
+        store.attachmentURL(for: attachment)
+    }
+
+    // MARK: Pending image attachments
+
+    public static let maxAttachmentsPerMessage = 8
+
+    @discardableResult
+    public func addPendingImage(data: Data, mimeType: String? = nil, displayName: String = "Image") -> Bool {
+        guard supportsVision else {
+            errorBanner = "The selected model is text-only. Switch to Nano to send images."
+            return false
+        }
+        guard pendingAttachments.count < Self.maxAttachmentsPerMessage else {
+            errorBanner = "Up to \(Self.maxAttachmentsPerMessage) images can be attached per message."
+            return false
+        }
+        guard data.count <= ImageFetcher.maxImageBytes else {
+            errorBanner = "Image exceeds the 20 MB limit."
+            return false
+        }
+        let mime = mimeType ?? ImageInput.mimeType(forImageData: data)
+        let input = ImageInput(data: data, mimeType: mime)
+        do {
+            let (w, h) = try input.pixelSize()
+            pendingAttachments.append(PendingImageAttachment(input: input, width: w, height: h, displayName: displayName))
+            errorBanner = nil
+            return true
+        } catch {
+            errorBanner = "Unsupported image: \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    @discardableResult
+    public func addPendingImage(url: URL) -> Bool {
+        do {
+            // Check the size first: any file can be dropped here, and reading a large video would fill memory.
+            let file = url.resolvingSymlinksInPath()
+            let info = try file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            guard info.isRegularFile == true, let size = info.fileSize else {
+                errorBanner = "\(url.lastPathComponent) is not an image file."
+                return false
+            }
+            guard size <= ImageFetcher.maxImageBytes else {
+                errorBanner = "Image exceeds the 20 MB limit."
+                return false
+            }
+            let data = try Data(contentsOf: file)
+            let mime = ImageInput.mimeType(forPathExtension: url.pathExtension)
+            return addPendingImage(data: data, mimeType: mime, displayName: url.lastPathComponent)
+        } catch {
+            errorBanner = "Could not read \(url.lastPathComponent): \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    public func removePendingAttachment(_ id: UUID) {
+        pendingAttachments.removeAll { $0.id == id }
+    }
+
+    public func clearPendingAttachments() {
+        pendingAttachments.removeAll()
     }
 
     // MARK: Conversation actions
@@ -376,21 +489,42 @@ public final class AppState {
 
     public func sendComposer() {
         let text = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        let attachments = pendingAttachments
+        guard !text.isEmpty || !attachments.isEmpty else { return }
         guard loadState.isReady else { errorBanner = "Load a model first (Inspector → Runtime & Model)."; return }
+        if !attachments.isEmpty && loadState.info?.supportsVision != true {
+            errorBanner = "The loaded model does not support image inputs. Switch to Nano for vision."
+            return
+        }
         composerText = ""
-        send(text)
+        pendingAttachments = []
+        send(text, attachments: attachments)
     }
 
     public func useStarter(_ s: StarterPrompt) {
         if loadState.isReady { send(s.prompt) } else { composerText = s.prompt }
     }
 
-    public func send(_ text: String) {
+    public func send(_ text: String, attachments: [PendingImageAttachment] = []) {
         guard !isGenerating, let backend, loadState.isReady else { return }
+        if !attachments.isEmpty && loadState.info?.supportsVision != true {
+            errorBanner = "The loaded model does not support image inputs. Switch to Nano for vision."
+            return
+        }
+        var saved: [ImageAttachment] = []
+        for a in attachments {
+            do {
+                saved.append(try store.saveAttachment(data: a.input.data,
+                                                      mimeType: a.input.mimeType ?? ImageInput.mimeType(forImageData: a.input.data),
+                                                      width: a.width, height: a.height, displayName: a.displayName))
+            } catch {
+                errorBanner = "Could not save attached image: \(error.localizedDescription)"
+                return
+            }
+        }
         if selectedConversation == nil { newConversation() }
         guard var i = index(of: selectedConversationID) else { return }
-        conversations[i].append(ChatMessage(role: .user, content: text))
+        conversations[i].append(ChatMessage(role: .user, content: text, attachments: saved))
         i = bumpToTop(i)
         startAssistantTurn(in: i, backend: backend)
     }
@@ -415,14 +549,29 @@ public final class AppState {
         var out: [PromptMessage] = []
         let sys = systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         if !sys.isEmpty { out.append(PromptMessage(role: .system, content: sys)) }
+        let vision = supportsVision
         out += rec.messages.filter { $0.role != .system && !($0.role == .assistant && $0.content.isEmpty) }
-            .map { PromptMessage(role: $0.role, content: $0.content) }
+            .map { msg in
+                // A chat started on Nano can continue on a text-only model, which rejects any prompt with images.
+                if !vision && !msg.attachments.isEmpty {
+                    let n = msg.attachments.count
+                    let note = n == 1 ? "[Image omitted: this model can't see images]"
+                                      : "[\(n) images omitted: this model can't see images]"
+                    return PromptMessage(role: msg.role, content: msg.content.isEmpty ? note : note + "\n\n" + msg.content)
+                }
+                let imgs: [ImageInput] = msg.attachments.compactMap { a in
+                    guard let data = store.loadAttachmentData(for: a) else { return nil }
+                    return ImageInput(data: data, mimeType: a.mimeType)
+                }
+                return PromptMessage(role: msg.role, content: msg.content, images: imgs)
+            }
         return out
     }
 
     private func startAssistantTurn(in i: Int, backend: any InferenceBackend) {
         let request = InferenceRequest(messages: promptMessages(for: conversations[i]), reasoningEffort: reasoningEffort,
-                                       temperature: temperature, maxTokens: maxTokens, speculative: speculativeEnabled,
+                                       temperature: temperature, topP: topP, repetitionPenalty: repetitionPenalty,
+                                       loopBreaker: loopBreaker, maxTokens: maxTokens, speculative: speculativeEnabled,
                                        optimizations: optimizations)
         let msg = ChatMessage(role: .assistant, content: "", model: selectedModel)
         let convID = conversations[i].id
@@ -514,6 +663,7 @@ public final class AppState {
         unload()
         liveMetrics = nil
         errorBanner = nil
+        if model != .nano { pendingAttachments = [] }
         packState = .idle
         packedCacheStatus = nil
         restoring = true
@@ -524,16 +674,59 @@ public final class AppState {
         refreshPackedCacheStatus()
     }
 
+    /// True when this Mac has enough unified memory to load Nano 95B resident (~36.9 GiB).
+    public var nanoFitsResident: Bool { systemMemoryGiB >= 44 }
+
+    /// Hardware memory guidance shown before downloading or loading a model (`nil` when no caveat applies).
+    public func memoryGuidance(for model: ChatModel) -> (message: String, isWarning: Bool)? {
+        let totalGB = Int(systemMemoryGiB.rounded())
+        switch model {
+        case .nano:
+            guard !nanoFitsResident else { return nil }
+            return (
+                message: "This Mac has \(totalGB) GB of unified memory. Resident Nano needs ~37 GiB (48 GB+ Mac), so Chatporteur will enable Stream experts from SSD (LFRU). Pack experts in the Inspector to run within your RAM budget.",
+                isWarning: true
+            )
+        case .flash:
+            if systemMemoryGiB < 24 {
+                return (
+                    message: "This Mac has \(totalGB) GB of unified memory. Flash needs ~12 GiB just for non-streamed weights plus cache and KV headroom, so it likely will not have enough memory to load reliably on a 16 GB Mac.",
+                    isWarning: true
+                )
+            }
+            if systemMemoryGiB < 44 {
+                return (
+                    message: "Flash streams 87.8 GiB of experts from SSD. On a \(totalGB) GB Mac it fits fewer hot experts in RAM, so generation will rely more on SSD reads.",
+                    isWarning: false
+                )
+            }
+            return nil
+        }
+    }
+
     public func loadDownloadedModel(_ model: ChatModel) {
         guard canSwitchModels, let url = downloads.installedURL(model) else { return }
         selectModel(model)
         modelPath = url.path
         packedExpertsPath = ""
-        useNVMeStreaming = model == .flash
-        if model == .flash { ramBudgetGB = min(32, gpuSafeBudgetGiB) }
         downloads.isPresented = false
         isInspectorVisible = true
-        load()
+        switch model {
+        case .nano:
+            if nanoFitsResident {
+                useNVMeStreaming = false
+                load()
+            } else {
+                useNVMeStreaming = true
+                nvmePackScope = .all
+                ramBudgetGB = max(10, min(24, gpuSafeBudgetGiB))
+                if nvmeStreamingReady { load() }
+            }
+        case .flash:
+            useNVMeStreaming = true
+            ramBudgetGB = max(10, min(32, gpuSafeBudgetGiB))
+            load()
+        }
     }
 
     public var needsModelFolder: Bool {
@@ -555,11 +748,22 @@ public final class AppState {
         return nil
     }
 
+    /// Estimated FP32 KV + DSA-indexer cache bytes for the configured `maxContext`.
+    public var estimatedKVCacheBytes: Int {
+        if let e = attachedEngine?.engine {
+            return e.config.kvCacheBytes(maxContext: maxContext, includeMTP: e.hasMTP)
+        }
+        // Nano: (8 trunk + 1 MTP) * (256+256+128) + 32 = 5,792 floats/tok (23,168 B/tok)
+        // Flash: 12 trunk * (256+256+128) + 32 = 7,712 floats/tok (30,848 B/tok)
+        return maxContext * (selectedModel == .nano ? 23_168 : 30_848)
+    }
+
     public var backendConfiguration: BackendConfiguration {
         let streaming = nvmeStreamingReady
         return BackendConfiguration(modelPath: modelPath,
                                     packedExpertsPath: streaming ? resolvedPackedExpertsPath : nil,
                                     ramBudgetGB: streaming ? ramBudgetGB : nil,
+                                    maxContext: maxContext,
                                     demoMode: nativeDemoMode)
     }
 
@@ -655,7 +859,8 @@ public final class AppState {
     // MARK: Embedded Local API Server (shares the loaded MistralEngine)
 
     private func syncLiveAPIOptions() {
-        liveAPIOptions.update(optimizations: optimizations, speculative: speculativeEnabled)
+        liveAPIOptions.update(optimizations: optimizations, speculative: speculativeEnabled,
+                              repetitionPenalty: repetitionPenalty, loopBreaker: loopBreaker)
     }
 
     private func syncAPIServer() {
@@ -752,9 +957,11 @@ public final class AppState {
         }
         let gen = statusGeneration
         let model = modelPath, dir = resolvedPackedExpertsPath, budget = ramBudgetGB, scope = nvmePackScope
+        let ctxLen = maxContext
         return Task { [weak self] in
             let s = await Task.detached(priority: .utility) {
-                AppState.probePackedCache(modelPath: model, directory: dir, ramBudgetGB: budget, scope: scope)
+                AppState.probePackedCache(modelPath: model, directory: dir, ramBudgetGB: budget, scope: scope,
+                                          maxContext: ctxLen)
             }.value
             guard let self, gen == self.statusGeneration else { return }
             self.packedCacheStatus = s
@@ -763,7 +970,7 @@ public final class AppState {
 
     /// Fast, read-only probe (no weight bytes are read).
     public nonisolated static func probePackedCache(modelPath: String, directory: String, ramBudgetGB: Double,
-                                                    scope: NVMePackScope) -> PackedCacheStatus {
+                                                    scope: NVMePackScope, maxContext: Int = 32_768) -> PackedCacheStatus {
         let fm = FileManager.default
         let det = try? PackedExperts.detectMoELayers(in: modelPath)
         let moeLayers = det?.layers ?? []
@@ -787,25 +994,36 @@ public final class AppState {
 
         var hot = 0
         var footprint: Int64 = 0
+        var feasible = true
         if let cfg = try? MistralModelConfig.load(path: modelPath) {
             let streamed = packedLayers.isEmpty ? scope.layers(from: moeLayers) : packedLayers
             let E = cfg.nRoutedExperts
             if let nonStreamed = try? PackedExperts.nonStreamedBytes(in: modelPath, streamedLayers: streamed) {
+                let headroom = PackedExperts.headroomBytes(forKVCacheBytes: cfg.kvCacheBytes(
+                    maxContext: maxContext, includeMTP: cfg.mtp != nil, maxRows: 32))
                 if let m = manifest, !m.layers.isEmpty {
-                    let cold = PackedExperts.defaultColdSlots(config: cfg, manifest: m)
+                    let sharedCold = m.layers.values.allSatisfy { $0.mode == "oqh2" }
+                    let cold = sharedCold ? PackedExperts.sharedColdSlots(config: cfg)
+                        : PackedExperts.defaultColdSlots(config: cfg, manifest: m)
                     let perSlot = m.layers.values.reduce(0) { $0 + $1.recordBytes }
-                    hot = PackedExperts.planHotSlots(ramBudgetGB: ramBudgetGB, config: cfg, manifest: m,
-                                                     nonStreamedBytes: nonStreamed, coldSlots: cold)
-                    footprint = Int64(nonStreamed) + Int64(min(hot, E) + cold) * Int64(perSlot)
-                        + Int64(PackedExperts.defaultHeadroomBytes)
+                    let plan = PackedExperts.feasiblePerLayerHotSlots(ramBudgetGB: ramBudgetGB, config: cfg, manifest: m,
+                        nonStreamedBytes: nonStreamed, coldSlots: cold, sharedColdSlab: sharedCold,
+                        earlyBoost: 1.5, headroomBytes: headroom)
+                    feasible = plan != nil
+                    if let plan, !plan.isEmpty { hot = plan.values.reduce(0, +) / plan.count }
+                    let coldBytes = sharedCold ? cold * (m.layers.values.map(\.recordBytes).max() ?? 0) : cold * perSlot
+                    let hotBytes = m.layerIndices.reduce(0) {
+                        $0 + (plan?[$1] ?? min(16, m.layer($1)?.numExperts ?? E)) * (m.layer($1)?.recordBytes ?? 0)
+                    }
+                    footprint = Int64(nonStreamed + coldBytes + headroom + hotBytes)
                 } else {
                     let rec = Int((det?.estimatedBytesPerLayer ?? 0) / Int64(max(1, E)))
                     let cold = streamed.count * rec > (100 << 20) ? max(cfg.numExpertsPerTok * 2, 20) : cfg.numExpertsPerTok * 8
                     hot = PackedExperts.planHotSlots(ramBudgetGB: ramBudgetGB, numExperts: E, coldSlots: cold,
                                                      streamedLayers: streamed.count, recordBytes: rec,
-                                                     nonStreamedBytes: nonStreamed)
+                                                     nonStreamedBytes: nonStreamed, headroomBytes: headroom)
                     footprint = Int64(nonStreamed) + Int64(streamed.count) * Int64(min(hot, E) + cold) * Int64(rec)
-                        + Int64(PackedExperts.defaultHeadroomBytes)
+                        + Int64(headroom)
                 }
             }
         }
@@ -814,7 +1032,8 @@ public final class AppState {
         return PackedCacheStatus(directory: directory, packedLayerCount: packedLayers.count,
                                  totalMoELayerCount: totalMoE, packedBytes: packedBytes,
                                  estimatedFullBytes: estFull,
-                                 freeDiskBytes: Int64(free), suggestedHotSlots: hot, estimatedFootprintBytes: footprint)
+                                 freeDiskBytes: Int64(free), suggestedHotSlots: hot, estimatedFootprintBytes: footprint,
+                                 budgetFeasible: feasible)
     }
 
     /// Pack the selected scope's MoE layers into the resolved cache folder (off the main actor, live progress).
@@ -822,6 +1041,14 @@ public final class AppState {
     public func startPackingExperts() -> Task<Void, Never>? {
         guard !isPacking else { return nil }
         let model = modelPath, dir = resolvedPackedExpertsPath, scope = nvmePackScope
+        guard FileManager.default.fileExists(atPath: model) else {
+            packState = .failed("The selected model folder is missing. Select a valid checkpoint before packing.")
+            return nil
+        }
+        guard selectedModel != .flash else {
+            packState = .failed("Flash stores its only copy of the experts in the prepared model folder.")
+            return nil
+        }
         let flag = PackCancelFlag()
         packCancel = flag
         packState = .packing(completed: 0, total: 0, layer: -1, bytesWritten: 0)
@@ -864,40 +1091,49 @@ public final class AppState {
 
     public func cancelPackingExperts() { packCancel?.set() }
 
-    /// Delete ONLY `manifest.json` + `layer_*.bin` (+ partial `.tmp`) inside the resolved cache folder; never touches
-    /// anything else (model checkpoints, other files). Unloads a model that streams from this folder first.
+    /// Only remove layers that can be rebuilt from this checkpoint. Flash stores its only copy here.
     @discardableResult
     public func deletePackedCache() -> Task<Void, Never> {
         guard !isPacking else { return refreshPackedCacheStatus() }
         let dir = resolvedPackedExpertsPath
-        let embedded = (modelPath as NSString).appendingPathComponent("packed_experts")
-        if dir == embedded, ((try? PackedExperts.detectMoELayers(in: modelPath).layers.isEmpty) ?? false) {
-            errorBanner = "This stream-packed checkpoint stores its experts only in packed_experts/ (not duplicated in safetensors)."
+        guard FileManager.default.fileExists(atPath: modelPath) else {
+            errorBanner = "Cannot delete packed files because the selected model folder is missing."
             return refreshPackedCacheStatus()
         }
-        if loadedConfiguration?.packedExpertsPath == dir { unload() }
-        Self.removePackedFiles(in: dir)
+        let directory = URL(fileURLWithPath: dir).resolvingSymlinksInPath().standardizedFileURL
+        guard selectedModel != .flash,
+              let source = try? PackedExperts.detectMoELayers(in: modelPath), !source.layers.isEmpty,
+              let manifest = try? PackedManifest.load(directory: directory.path),
+              !manifest.source.isEmpty, !manifest.layers.isEmpty,
+              URL(fileURLWithPath: manifest.source).resolvingSymlinksInPath().standardizedFileURL.path ==
+                URL(fileURLWithPath: modelPath).resolvingSymlinksInPath().standardizedFileURL.path else {
+            errorBanner = "Cannot verify that the original checkpoint still contains the packed experts."
+            return refreshPackedCacheStatus()
+        }
+        let sourceLayers = Set(source.layers)
+        var disposable = [URL]()
+        for (key, layer) in manifest.layers {
+            let file = directory.appendingPathComponent(layer.file)
+            guard key == String(layer.layerIdx), sourceLayers.contains(layer.layerIdx),
+                  layer.file == String(format: "layer_%02d.bin", layer.layerIdx),
+                  let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
+                  attrs[.type] as? FileAttributeType == .typeRegular,
+                  let size = attrs[.size] as? NSNumber, size.intValue > 0, size.intValue == layer.fileBytes else {
+                errorBanner = "The expert cache does not match the checkpoint. No files were removed."
+                return refreshPackedCacheStatus()
+            }
+            disposable.append(file)
+        }
+        if let loaded = loadedConfiguration?.packedExpertsPath,
+           URL(fileURLWithPath: loaded).resolvingSymlinksInPath().standardizedFileURL.path == directory.path { unload() }
+        do {
+            for file in disposable { try FileManager.default.removeItem(at: file) }
+            try FileManager.default.removeItem(at: directory.appendingPathComponent(PackedExperts.manifestName))
+        } catch {
+            errorBanner = "Could not finish removing the expert cache. " + error.localizedDescription
+        }
         if packState != .idle { packState = .idle }
         return refreshPackedCacheStatus()
-    }
-
-    nonisolated static func isPackedCacheFile(_ name: String) -> Bool {
-        if name == PackedExperts.manifestName { return true }
-        guard name.hasPrefix("layer_") else { return false }
-        var core = name.dropFirst("layer_".count)
-        if core.hasSuffix(".tmp") { core = core.dropLast(4) }
-        guard core.hasSuffix(".bin") else { return false }
-        let digits = core.dropLast(4)
-        return !digits.isEmpty && digits.allSatisfy(\.isNumber)
-    }
-
-    nonisolated static func removePackedFiles(in dir: String) {
-        let fm = FileManager.default
-        guard let names = try? fm.contentsOfDirectory(atPath: dir) else { return }
-        for n in names where isPackedCacheFile(n) {
-            try? fm.removeItem(atPath: (dir as NSString).appendingPathComponent(n))
-        }
-        if (try? fm.contentsOfDirectory(atPath: dir))?.isEmpty == true { try? fm.removeItem(atPath: dir) }
     }
 
     private func runtimeChanged(_ changed: Bool, offload: Bool) {
@@ -938,14 +1174,18 @@ public final class AppState {
     private enum Key {
         static let model = "modelPath", packed = "packedExpertsPath"
         static let useNVMe = "nvme.useStreaming", packScope = "nvme.packScope"
-        static let ram = "ramBudgetGB", selection = "selectedModel"
+        static let ram = "ramBudgetGB", maxContext = "maxContext", selection = "selectedModel"
         static let apiEnabled = "api.enabled", apiPort = "api.port"
-        static let effort = "reasoningEffort", temp = "temperature", maxTok = "maxTokens", spec = "speculative"
+        static let effort = "reasoningEffort", temp = "temperature", topP = "topP"
+        static let repPenalty = "repetitionPenalty", loopBreaker = "loopBreaker"
+        static let maxTok = "maxTokens", spec = "speculative"
         static let system = "systemPrompt"
         static let fastDraftHead = "opt.fastDraftHead", fastMoE = "opt.fastMoEKernel", pld = "opt.usePLD"
         static let adaptiveMTP = "opt.adaptiveMTP", lowLatency = "opt.lowLatencyScheduling"
         static let prefixCache = "opt.usePrefixCache", autoCollapse = "ui.autoCollapseReasoning"
-        static let treeMTP = "opt.treeMTP", flashTurbo = "opt.flashTurbo"
+        static let treeMTP = "opt.treeMTP"
+        /// Flash Turbo left the app on 2026-12-22. The key is only used to clear what earlier versions saved.
+        static let retiredFlashTurbo = "opt.flashTurbo"
     }
 
     // Keep Nano's original keys so upgrades retain existing paths and cache settings.
@@ -962,6 +1202,8 @@ public final class AppState {
         nvmePackScope = d.string(forKey: modelKey(Key.packScope)).flatMap(NVMePackScope.init) ?? .quick4
         let savedRam = d.object(forKey: modelKey(Key.ram)) as? Double ?? 16
         ramBudgetGB = min(savedRam, gpuSafeBudgetGiB)
+        let savedCtx = d.object(forKey: modelKey(Key.maxContext)) as? Int ?? 32_768
+        maxContext = max(1024, savedCtx)
     }
 
     private func restoreSettings() {
@@ -974,6 +1216,9 @@ public final class AppState {
         if d.object(forKey: Key.apiPort) != nil { apiServerPort = d.integer(forKey: Key.apiPort) }
         if let v = d.string(forKey: Key.effort).flatMap(ReasoningEffortLevel.init(stored:)) { reasoningEffort = v }
         if d.object(forKey: Key.temp) != nil { temperature = d.double(forKey: Key.temp) }
+        if d.object(forKey: Key.topP) != nil { topP = min(max(d.double(forKey: Key.topP), 0.05), 1.0) }
+        if d.object(forKey: Key.repPenalty) != nil { repetitionPenalty = min(max(d.double(forKey: Key.repPenalty), 1.0), 2.0) }
+        if d.object(forKey: Key.loopBreaker) != nil { loopBreaker = d.bool(forKey: Key.loopBreaker) }
         if d.object(forKey: Key.maxTok) != nil { maxTokens = max(16, d.integer(forKey: Key.maxTok)) }
         if d.object(forKey: Key.spec) != nil { speculativeEnabled = d.bool(forKey: Key.spec) }
         if let v = d.string(forKey: Key.system) { systemPrompt = v }
@@ -984,7 +1229,7 @@ public final class AppState {
         if d.object(forKey: Key.lowLatency) != nil { lowLatencyScheduling = d.bool(forKey: Key.lowLatency) }
         if d.object(forKey: Key.prefixCache) != nil { usePrefixCache = d.bool(forKey: Key.prefixCache) }
         if d.object(forKey: Key.treeMTP) != nil { treeMTP = d.bool(forKey: Key.treeMTP) }
-        if d.object(forKey: Key.flashTurbo) != nil { flashTurbo = d.bool(forKey: Key.flashTurbo) }
+        d.removeObject(forKey: Key.retiredFlashTurbo)
         if d.object(forKey: Key.autoCollapse) != nil { autoCollapseReasoning = d.bool(forKey: Key.autoCollapse) }
     }
 
@@ -997,10 +1242,14 @@ public final class AppState {
         d.set(useNVMeStreaming, forKey: modelKey(Key.useNVMe))
         d.set(nvmePackScope.rawValue, forKey: modelKey(Key.packScope))
         d.set(ramBudgetGB, forKey: modelKey(Key.ram))
+        d.set(maxContext, forKey: modelKey(Key.maxContext))
         d.set(apiServerEnabled, forKey: Key.apiEnabled)
         d.set(apiServerPort, forKey: Key.apiPort)
         d.set(reasoningEffort.rawValue, forKey: Key.effort)
         d.set(temperature, forKey: Key.temp)
+        d.set(topP, forKey: Key.topP)
+        d.set(repetitionPenalty, forKey: Key.repPenalty)
+        d.set(loopBreaker, forKey: Key.loopBreaker)
         d.set(maxTokens, forKey: Key.maxTok)
         d.set(speculativeEnabled, forKey: Key.spec)
         d.set(systemPrompt, forKey: Key.system)
@@ -1011,7 +1260,6 @@ public final class AppState {
         d.set(lowLatencyScheduling, forKey: Key.lowLatency)
         d.set(usePrefixCache, forKey: Key.prefixCache)
         d.set(treeMTP, forKey: Key.treeMTP)
-        d.set(flashTurbo, forKey: Key.flashTurbo)
         d.set(autoCollapseReasoning, forKey: Key.autoCollapse)
     }
 }

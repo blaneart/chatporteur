@@ -9,6 +9,40 @@ public struct APIRequestError: Error, CustomStringConvertible, Equatable {
     public var description: String { message }
 }
 
+/// Which tool the reply must call, if any.
+public enum ToolChoice: Sendable, Equatable {
+    case auto
+    /// Any one of the offered tools.
+    case required
+    case named(String)
+
+    /// The start of the reply that makes the model call a tool. It skips reasoning, as the hosted APIs do. The empty
+    /// reasoning block matters: without it, the model writes its reasoning where the tool name belongs. A reply that
+    /// continues the client's own text is already past that point.
+    func forcedReply(continuing: Bool) -> [PromptSegment] {
+        let start = (continuing ? "" : MistralOutputParser.thinkOpen + MistralOutputParser.thinkClose) + MistralOutputParser.toolCalls
+        switch self {
+        case .auto: return []
+        case .required: return [.control(start)]
+        case .named(let name): return [.control(start), .text(name), .control(MistralOutputParser.args)]
+        }
+    }
+
+    /// Check the request's choice against the tools it offers.
+    func validated(tools: [JSONValue]) throws -> ToolChoice {
+        let names = tools.compactMap { $0["function"]?["name"]?.stringValue }
+        switch self {
+        case .auto: break
+        case .required where names.isEmpty:
+            throw APIRequestError("tool_choice: a tool call is required but the request has no usable tools")
+        case .named(let name) where !names.contains(name):
+            throw APIRequestError("tool_choice: \"\(name)\" is not one of the usable tools in this request")
+        case .required, .named: break
+        }
+        return self
+    }
+}
+
 /// A chat request normalized from either wire format.
 public struct ParsedChatRequest: Sendable, Equatable {
     public var model: String?
@@ -16,29 +50,51 @@ public struct ParsedChatRequest: Sendable, Equatable {
     public var maxTokens: Int
     public var temperature: Float
     public var topP: Float
+    public var repetitionPenalty: Float = 1.0
+    public var loopBreaker: Bool = true
     public var reasoningEffort: ReasoningEffort
     public var stream: Bool
     /// OpenAI-only `speculative` extension (the app's MLX-server field): false = plain serial decode.
     public var speculative: Bool = true
     /// `[AVAILABLE_TOOLS]` payload: `tools | tojson` of OpenAI/Mistral `{"type": "function", "function": {...}}` tools.
     public var toolsJSON: String? = nil
+    public var toolChoice: ToolChoice = .auto
+    /// The visible answer ends before the first of these.
+    public var stopSequences: [String] = []
 
-    /// Mistral 5 template text; a trailing assistant message is continued (Anthropic "prefill"), not closed.
-    public func renderedPrompt(_ tok: TekkenTokenizer) -> String {
-        tok.renderChat(messages, reasoningEffort: reasoningEffort, toolsJSON: toolsJSON,
-                       continueFinalMessage: messages.last?.role == .assistant)
+    /// True if any message carries one or more image inputs.
+    public var hasImages: Bool { messages.contains(where: \.hasImages) }
+
+    private var forcedReply: [PromptSegment] { toolChoice.forcedReply(continuing: messages.last?.role == .assistant) }
+
+    /// Mistral 5 template; a trailing assistant message is continued (Anthropic "prefill"), not closed.
+    private func segments(_ tok: TekkenTokenizer) -> [PromptSegment] {
+        tok.chatSegments(messages, reasoningEffort: reasoningEffort, toolsJSON: toolsJSON,
+                         continueFinalMessage: messages.last?.role == .assistant) + forcedReply
     }
 
-    /// Mistral 5 template tokens.
-    public func promptTokens(_ tok: TekkenTokenizer) -> [Int] { tok.encode(renderedPrompt(tok)) }
+    /// Readable prompt text, for logs and tests.
+    public func renderedPrompt(_ tok: TekkenTokenizer) -> String { segments(tok).map(\.string).joined() }
 
-    /// Engine options for this request (greedy requests keep MTP / PLD speculation; sampling disables it).
+    /// Mistral 5 template tokens (text-only).
+    public func promptTokens(_ tok: TekkenTokenizer) -> [Int] { tok.encode(segments(tok)) }
+
+    /// Mistral 5 multimodal prompt (expands Pixtral image spans when images are present).
+    public func multimodalPrompt(_ tok: TekkenTokenizer, config: MistralModelConfig) throws -> MultimodalPrompt {
+        try tok.encodeMultimodal(segments(tok), config: config)
+    }
+
+    /// Engine options for this request (both greedy and sampling keep MTP / PLD speculation).
     public func generationOptions(useMTP: Bool, usePrefixCache: Bool) -> GenerationOptions {
-        var o = GenerationOptions(maxTokens: max(1, maxTokens), temperature: max(0, temperature), topP: topP,
-                                  reasoningEffort: reasoningEffort, useMTP: useMTP && speculative)
+        let temp = max(0, temperature)
+        let seed: UInt64 = temp > 0 ? UInt64.random(in: 1...UInt64.max) : 0
+        var o = GenerationOptions(maxTokens: max(1, maxTokens), temperature: temp, topP: topP, seed: seed,
+                                  reasoningEffort: reasoningEffort, useMTP: useMTP && speculative,
+                                  repetitionPenalty: max(1.0, repetitionPenalty), loopBreaker: loopBreaker)
         o.usePrefixCache = usePrefixCache
         if !speculative { o.usePLD = false }
         o.telemetryInterval = 0
+        o.forcedOutputPrefix = forcedReply.map(\.string).joined()
         return o
     }
 }
@@ -64,6 +120,16 @@ public enum JSONText {
         if let d = v as? Double { return Int(d) }
         if let s = v as? String { return Int(s) }
         return nil
+    }
+
+    /// `stop` / `stop_sequences`: a string or a list of strings. Empty strings are ignored.
+    static func stops(_ v: Any?, field: String) throws -> [String] {
+        switch v {
+        case nil, is NSNull: return []
+        case let s as String: return s.isEmpty ? [] : [s]
+        case let a as [String]: return a.filter { !$0.isEmpty }
+        default: throw APIRequestError("\(field): expected a string or an array of strings")
+        }
     }
 
     static func float(_ v: Any?) -> Float? {
@@ -100,7 +166,7 @@ public enum AnthropicAPI {
         }
     }
 
-    /// Text of a `string | [{"type": "text", "text": ...}]` field.
+    /// Text of a `string | [{"type": "text", "text": ...}]` field (system prompt or plain text fallback).
     static func text(_ v: Any?) -> String {
         if let s = v as? String { return s }
         guard let blocks = v as? [[String: Any]] else { return "" }
@@ -111,6 +177,68 @@ public enum AnthropicAPI {
             default: return nil
             }
         }.joined(separator: "\n\n")
+    }
+
+    /// Parse an Anthropic `{"type": "image", "source": {"type": "base64"|"url", ...}}` content block.
+    static func parseImageBlock(_ b: [String: Any]) throws -> ImageInput {
+        guard let src = b["source"] as? [String: Any], let kind = src["type"] as? String else {
+            throw APIRequestError("image block: missing source object")
+        }
+        do {
+            switch kind {
+            case "base64":
+                guard let data = src["data"] as? String else { throw APIRequestError("image source: missing base64 data") }
+                return try ImageFetcher.decodeBase64(data, mediaType: src["media_type"] as? String)
+            case "url":
+                guard let url = src["url"] as? String else { throw APIRequestError("image source: missing url") }
+                return try ImageFetcher.load(urlString: url)
+            default:
+                throw APIRequestError("image source: unsupported type \"\(kind)\"")
+            }
+        } catch let e as APIRequestError {
+            throw e
+        } catch {
+            throw APIRequestError("\(error)")
+        }
+    }
+
+    /// Parse text and image blocks inside a `tool_result` content field.
+    static func parseToolResultContent(_ v: Any?, isError: Bool) throws -> (text: String, parts: [ChatContentPart]?) {
+        if let s = v as? String {
+            return (isError ? "Error: " + s : s, nil)
+        }
+        guard let blocks = v as? [[String: Any]] else {
+            return (isError ? "Error: " : "", nil)
+        }
+        var parts: [ChatContentPart] = []
+        var textSegments: [String] = []
+        var hasImg = false
+        if isError {
+            parts.append(.text("Error: "))
+        }
+        for b in blocks {
+            switch b["type"] as? String {
+            case "text":
+                if let t = b["text"] as? String {
+                    if !textSegments.isEmpty && !hasImg { parts.append(.text("\n\n")) }
+                    else if !parts.isEmpty && !(isError && parts.count == 1) { parts.append(.text("\n\n")) }
+                    parts.append(.text(t))
+                    textSegments.append(t)
+                }
+            case "image":
+                let img = try parseImageBlock(b)
+                parts.append(.image(img))
+                hasImg = true
+            case "document":
+                let t = "[document omitted]"
+                if !parts.isEmpty && !(isError && parts.count == 1) { parts.append(.text("\n\n")) }
+                parts.append(.text(t))
+                textSegments.append(t)
+            default: break
+            }
+        }
+        let joined = (isError ? "Error: " : "") + textSegments.joined(separator: "\n\n")
+        return (joined, hasImg ? parts : nil)
     }
 
     /// Anthropic `tools: [{name, description, input_schema}]` -> Mistral/OpenAI function tools (key order preserved).
@@ -154,19 +282,46 @@ public enum AnthropicAPI {
             case "user":
                 if let s = content as? String { out.append(.user(s)); continue }
                 guard let blocks = content as? [[String: Any]] else { throw APIRequestError("messages[\(i)].content: expected string or blocks") }
-                var pending: [String] = []
+                var pendingParts: [ChatContentPart] = []
+                var pendingTextCount = 0
+                var pendingHasImage = false
+                func flushPendingUser() {
+                    guard !pendingParts.isEmpty else { return }
+                    if pendingHasImage {
+                        out.append(.user(parts: pendingParts))
+                    } else {
+                        let s = pendingParts.compactMap { if case .text(let t) = $0 { return t }; return nil }.joined()
+                        out.append(.user(s))
+                    }
+                    pendingParts.removeAll(keepingCapacity: true)
+                    pendingTextCount = 0
+                    pendingHasImage = false
+                }
                 for b in blocks {
                     switch b["type"] as? String {
                     case "tool_result":
-                        var r = text(b["content"])
-                        if b["is_error"] as? Bool == true { r = "Error: " + r }
-                        out.append(.tool(r, callID: b["tool_use_id"] as? String))
-                    case "text": if let t = b["text"] as? String { pending.append(t) }
-                    case "image", "document": pending.append("[\(b["type"] as! String) omitted]")
+                        flushPendingUser()
+                        let (r, rParts) = try parseToolResultContent(b["content"], isError: b["is_error"] as? Bool == true)
+                        out.append(.tool(r, callID: b["tool_use_id"] as? String, parts: rParts))
+                    case "text":
+                        if let t = b["text"] as? String {
+                            if pendingTextCount > 0 && !pendingHasImage { pendingParts.append(.text("\n\n")) }
+                            else if case .text = pendingParts.last { pendingParts.append(.text("\n\n")) }
+                            pendingParts.append(.text(t))
+                            pendingTextCount += 1
+                        }
+                    case "image":
+                        let img = try parseImageBlock(b)
+                        pendingParts.append(.image(img))
+                        pendingHasImage = true
+                    case "document":
+                        if case .text = pendingParts.last { pendingParts.append(.text("\n\n")) }
+                        pendingParts.append(.text("[document omitted]"))
+                        pendingTextCount += 1
                     default: break
                     }
                 }
-                if !pending.isEmpty { out.append(.user(pending.joined(separator: "\n\n"))) }
+                flushPendingUser()
             case "assistant":
                 if let s = content as? String { out.append(.assistant(s)); continue }
                 guard let blocks = content as? [[String: Any]] else { throw APIRequestError("messages[\(i)].content: expected string or blocks") }
@@ -197,9 +352,30 @@ public enum AnthropicAPI {
                                   maxTokens: JSONText.int(j["max_tokens"]) ?? defaultMaxTokens,
                                   temperature: JSONText.float(j["temperature"]) ?? 0, topP: JSONText.float(j["top_p"]) ?? 1,
                                   reasoningEffort: effort, stream: j["stream"] as? Bool ?? false)
-        let choiceNone = (j["tool_choice"] as? [String: Any])?["type"] as? String == "none"
-        if !choiceNone { r.toolsJSON = TekkenTokenizer.toolsJSON(mistralTools(oj?["tools"])) }
+        if let rp = JSONText.float(j["repetition_penalty"]) { r.repetitionPenalty = max(1.0, rp) }
+        if let lb = j["loop_breaker"] as? Bool { r.loopBreaker = lb }
+        r.stopSequences = try JSONText.stops(j["stop_sequences"], field: "stop_sequences")
+        if let choice = try toolChoice(j["tool_choice"]) {
+            let tools = mistralTools(oj?["tools"])
+            r.toolChoice = try choice.validated(tools: tools)
+            r.toolsJSON = TekkenTokenizer.toolsJSON(tools)
+        }
         return r
+    }
+
+    /// `{"type": "auto" | "any" | "tool" | "none", "name": …}`. Nil means the model gets no tools.
+    static func toolChoice(_ v: Any?) throws -> ToolChoice? {
+        if v == nil || v is NSNull { return .auto }
+        let choice = v as? [String: Any]
+        switch choice?["type"] as? String {
+        case "auto": return .auto
+        case "any": return .required
+        case "none": return nil
+        case "tool":
+            guard let name = choice?["name"] as? String else { throw APIRequestError("tool_choice.name: expected a tool name") }
+            return .named(name)
+        default: throw APIRequestError("tool_choice.type: expected \"auto\", \"any\", \"tool\" or \"none\"")
+        }
     }
 
     public static func stopReason(_ f: FinishReason) -> String {
@@ -224,20 +400,24 @@ public enum AnthropicAPI {
 
     /// Non-streaming `message` object.
     public static func message(id: String, model: String, reasoning: String, text: String, toolCalls: [ToolCall] = [],
-                               stopReason: String, inputTokens: Int, outputTokens: Int, cachedTokens: Int = 0) -> [String: Any] {
+                               stopReason: String, stopSequence: String? = nil, inputTokens: Int, outputTokens: Int,
+                               cachedTokens: Int = 0) -> [String: Any] {
         var content: [[String: Any]] = []
         if !reasoning.isEmpty { content.append(["type": "thinking", "thinking": reasoning, "signature": signature]) }
         let visible = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if toolCalls.isEmpty || !visible.isEmpty { content.append(["type": "text", "text": toolCalls.isEmpty ? text : visible]) }
         content.append(contentsOf: toolCalls.map(toolUseBlock))
         return ["id": id, "type": "message", "role": "assistant", "model": model, "content": content,
-                "stop_reason": stopReason, "stop_sequence": NSNull(),
+                "stop_reason": stopSequence == nil ? stopReason : "stop_sequence", "stop_sequence": stopSequence ?? NSNull(),
                 "usage": usage(input: inputTokens, output: outputTokens, cached: cachedTokens)]
     }
 
     public static func error(_ type: String, _ message: String) -> [String: Any] {
         ["type": "error", "error": ["type": type, "message": message]]
     }
+
+    /// Keeps the connection open while the model reads a long prompt.
+    static let ping = sse("ping", ["type": "ping"])
 
     /// `event: <name>\ndata: <json>\n\n`
     public static func sse(_ event: String, _ data: [String: Any]) -> String {
@@ -320,14 +500,16 @@ public enum AnthropicAPI {
             return s + sse("content_block_stop", ["type": "content_block_stop", "index": index])
         }
 
-        public mutating func finish(stopReason: String, outputTokens: Int, cachedTokens: Int = 0) -> String {
+        public mutating func finish(stopReason: String, stopSequence: String? = nil, outputTokens: Int,
+                                    cachedTokens: Int = 0) -> String {
             guard !finished else { return "" }
             var s = ""
             if index < 0 { s += ensure("text") }   // always at least one (possibly empty) text block
             s += close()
             finished = true
             s += sse("message_delta", ["type": "message_delta",
-                                       "delta": ["stop_reason": stopReason, "stop_sequence": NSNull()] as [String: Any],
+                                       "delta": ["stop_reason": stopSequence == nil ? stopReason : "stop_sequence",
+                                                 "stop_sequence": stopSequence ?? NSNull()] as [String: Any],
                                        "usage": usage(input: inputTokens, output: outputTokens, cached: cachedTokens)])
             return s + sse("message_stop", ["type": "message_stop"])
         }
@@ -337,6 +519,66 @@ public enum AnthropicAPI {
 // MARK: - OpenAI Chat Completions
 
 public enum OpenAIAPI {
+    /// Parse OpenAI `content` (`string` or `[{"type": "text"|"image_url"|"input_image"|"image", ...}]`).
+    static func parseContent(_ v: Any?) throws -> (text: String, parts: [ChatContentPart]?) {
+        if let s = v as? String { return (s, nil) }
+        guard let blocks = v as? [[String: Any]] else { return ("", nil) }
+        var parts: [ChatContentPart] = []
+        var textOnly: [String] = []
+        var hasImage = false
+        for b in blocks {
+            switch b["type"] as? String {
+            case "text", "input_text":
+                if let t = b["text"] as? String {
+                    if case .text = parts.last { parts.append(.text("\n\n")) }
+                    parts.append(.text(t))
+                    textOnly.append(t)
+                }
+            case "image_url":
+                let urlStr: String?
+                if let obj = b["image_url"] as? [String: Any] { urlStr = obj["url"] as? String }
+                else { urlStr = b["image_url"] as? String }
+                guard let urlStr else { throw APIRequestError("image_url block: missing url") }
+                do {
+                    parts.append(.image(try ImageFetcher.load(urlString: urlStr)))
+                    hasImage = true
+                } catch {
+                    throw APIRequestError("\(error)")
+                }
+            case "input_image":
+                let urlStr = (b["image_url"] as? String) ?? (b["url"] as? String)
+                guard let urlStr else { throw APIRequestError("input_image block: missing image_url") }
+                do {
+                    parts.append(.image(try ImageFetcher.load(urlString: urlStr)))
+                    hasImage = true
+                } catch {
+                    throw APIRequestError("\(error)")
+                }
+            case "image":
+                if b["source"] != nil {
+                    parts.append(.image(try AnthropicAPI.parseImageBlock(b)))
+                    hasImage = true
+                } else if let urlStr = (b["url"] as? String) ?? ((b["image_url"] as? [String: Any])?["url"] as? String) {
+                    do {
+                        parts.append(.image(try ImageFetcher.load(urlString: urlStr)))
+                        hasImage = true
+                    } catch {
+                        throw APIRequestError("\(error)")
+                    }
+                } else {
+                    throw APIRequestError("image block: missing url or source")
+                }
+            case "document":
+                if case .text = parts.last { parts.append(.text("\n\n")) }
+                parts.append(.text("[document omitted]"))
+                textOnly.append("[document omitted]")
+            default:
+                break
+            }
+        }
+        return (textOnly.joined(separator: "\n\n"), hasImage ? parts : nil)
+    }
+
     public static func parseRequest(_ body: Data, defaultEffort: ReasoningEffort = .medium,
                                      defaultMaxTokens: Int = 4096) throws -> ParsedChatRequest {
         let j = try JSONText.object(body)
@@ -346,11 +588,14 @@ public enum OpenAIAPI {
         }
         var out: [ChatMessage] = []
         for (i, m) in msgs.enumerated() {
-            let content = AnthropicAPI.text(m["content"])
             switch m["role"] as? String {
-            case "system", "developer": out.append(.system(content))
-            case "user": out.append(.user(content))
+            case "system", "developer":
+                out.append(.system(AnthropicAPI.text(m["content"])))
+            case "user":
+                let (content, parts) = try parseContent(m["content"])
+                if let parts { out.append(.user(parts: parts)) } else { out.append(.user(content)) }
             case "assistant":
+                let content = AnthropicAPI.text(m["content"])
                 var calls: [ToolCall] = []
                 for (k, c) in ((m["tool_calls"] as? [[String: Any]]) ?? []).enumerated() {
                     let fn = c["function"] as? [String: Any] ?? c
@@ -365,7 +610,9 @@ public enum OpenAIAPI {
                 }
                 let r = (m["reasoning_content"] as? String) ?? (m["reasoning"] as? String)
                 out.append(.assistant(content, reasoning: r?.isEmpty == false ? r : nil, toolCalls: calls))
-            case "tool": out.append(.tool(content, callID: m["tool_call_id"] as? String))
+            case "tool":
+                let (content, parts) = try parseContent(m["content"])
+                out.append(.tool(content, callID: m["tool_call_id"] as? String, parts: parts))
             default: throw APIRequestError("messages[\(i)].role: unsupported")
             }
         }
@@ -374,9 +621,33 @@ public enum OpenAIAPI {
                                   maxTokens: JSONText.int(j["max_completion_tokens"]) ?? JSONText.int(j["max_tokens"]) ?? defaultMaxTokens,
                                   temperature: JSONText.float(j["temperature"]) ?? 0, topP: JSONText.float(j["top_p"]) ?? 1,
                                   reasoningEffort: effort, stream: j["stream"] as? Bool ?? false)
+        if let rp = JSONText.float(j["repetition_penalty"]) { r.repetitionPenalty = max(1.0, rp) }
+        if let lb = j["loop_breaker"] as? Bool { r.loopBreaker = lb }
         if let s = j["speculative"] as? Bool { r.speculative = s }
-        if (j["tool_choice"] as? String) != "none" { r.toolsJSON = TekkenTokenizer.toolsJSON(functionTools(oj?["tools"])) }
+        r.stopSequences = try JSONText.stops(j["stop"], field: "stop")
+        if let choice = try toolChoice(j["tool_choice"]) {
+            let tools = functionTools(oj?["tools"])
+            r.toolChoice = try choice.validated(tools: tools)
+            r.toolsJSON = TekkenTokenizer.toolsJSON(tools)
+        }
         return r
+    }
+
+    /// `"auto" | "required" | "none"` or `{"type": "function", "function": {"name": …}}`. Nil means the model gets no
+    /// tools.
+    static func toolChoice(_ v: Any?) throws -> ToolChoice? {
+        if v == nil || v is NSNull { return .auto }
+        switch v as? String {
+        case "auto": return .auto
+        case "required": return .required
+        case "none": return nil
+        default: break
+        }
+        guard let choice = v as? [String: Any], choice["type"] as? String == "function",
+              let name = (choice["function"] as? [String: Any])?["name"] as? String else {
+            throw APIRequestError("tool_choice: expected \"auto\", \"required\", \"none\" or a function to call")
+        }
+        return .named(name)
     }
 
     /// OpenAI `tools` are already Mistral's format; keep `function` tools verbatim (key order preserved).
@@ -405,11 +676,18 @@ public enum OpenAIAPI {
 
     /// `timings` object (same keys as the Python server's `SpeculativeStats.to_dict()`).
     public static func timings(_ t: TelemetrySnapshot) -> [String: Any] {
-        ["prompt_tokens": t.promptTokens, "cached_prefix_tokens": t.cachedPrefixTokens, "generated_tokens": t.generatedTokens,
-         "prefill_ms": t.prefillSeconds * 1000, "decode_ms": t.decodeSeconds * 1000, "ttft_ms": t.prefillSeconds * 1000,
-         "prefill_tps": t.prefillTokensPerSecond, "decode_tps": t.decodeTokensPerSecond, "tokens_per_round": t.tokensPerRound,
-         "acceptance_rate": t.speculativeAcceptanceRate, "proposed_draft_tokens": t.mtpDrafted + t.pldDrafted,
-         "accepted_draft_tokens": t.mtpAccepted + t.pldAccepted, "verification_rounds": t.verifyRounds]
+        var out: [String: Any] = [
+            "prompt_tokens": t.promptTokens, "cached_prefix_tokens": t.cachedPrefixTokens, "generated_tokens": t.generatedTokens,
+            "prefill_ms": t.prefillSeconds * 1000, "decode_ms": t.decodeSeconds * 1000, "ttft_ms": t.prefillSeconds * 1000,
+            "prefill_tps": t.prefillTokensPerSecond, "decode_tps": t.decodeTokensPerSecond, "tokens_per_round": t.tokensPerRound,
+            "acceptance_rate": t.speculativeAcceptanceRate, "proposed_draft_tokens": t.mtpDrafted + t.pldDrafted,
+            "accepted_draft_tokens": t.mtpAccepted + t.pldAccepted, "verification_rounds": t.verifyRounds,
+        ]
+        if t.imageCount > 0 {
+            out["image_count"] = t.imageCount
+            out["vision_encode_ms"] = t.visionEncodeSeconds * 1000
+        }
+        return out
     }
 
     public static func usage(_ t: TelemetrySnapshot) -> [String: Any] {
@@ -446,8 +724,12 @@ public enum OpenAIAPI {
 
     public static func sse(_ obj: [String: Any]) -> String { "data: \(JSONText.encode(obj))\n\n" }
     public static let done = "data: [DONE]\n\n"
+    /// An SSE comment. Clients skip it, but it keeps the connection open while the model reads a long prompt.
+    static let ping = ": ping\n\n"
 
-    public static func error(_ message: String, type: String = "invalid_request_error") -> [String: Any] {
-        ["error": ["message": message, "type": type]]
+    public static func error(_ message: String, type: String = "invalid_request_error", code: String? = nil) -> [String: Any] {
+        var e = ["message": message, "type": type]
+        if let code { e["code"] = code }
+        return ["error": e]
     }
 }

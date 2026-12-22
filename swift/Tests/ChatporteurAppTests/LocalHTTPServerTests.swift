@@ -6,7 +6,7 @@ import XCTest
 
 /// Builds a tiny valid byte-level BPE `tokenizer.json` (vocab <= 512) so `LocalHTTPServer` + `AppState`
 /// end-to-end HTTP tests run standalone without requiring the 35 GB checkpoint on disk.
-private func makeSyntheticTokenizer(in dir: String) throws -> TekkenTokenizer {
+func makeSyntheticTokenizer(in dir: String) throws -> TekkenTokenizer {
     try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
     // GPT-2 byte-to-unicode mapping (matches TekkenTokenizer.byteEncoder).
     var bs: [Int] = Array(33...126) + Array(161...172) + Array(174...255)
@@ -56,7 +56,7 @@ private func makeSyntheticTokenizer(in dir: String) throws -> TekkenTokenizer {
     return try TekkenTokenizer(tokenizerJSON: path)
 }
 
-private func makeTinyEngine(tokenizer: TekkenTokenizer? = nil) throws -> MistralEngine {
+func makeTinyEngine(tokenizer: TekkenTokenizer? = nil) throws -> MistralEngine {
     let ctx = try MetalContext.shared()
     let cfg = MistralModelConfig.synthetic(pattern: "M-M*E", hidden: 256, vocab: 512, experts: 64, topK: 4)
     let store = try SyntheticCheckpoint.build(config: cfg, context: ctx, seed: 7)
@@ -134,6 +134,148 @@ final class LocalHTTPServerTests: XCTestCase {
 
     private static func jsonData(_ obj: [String: Any]) throws -> Data {
         try JSONSerialization.data(withJSONObject: obj)
+    }
+
+    private static func rawHTTP(port: Int, request: String) throws -> (status: Int, headers: [String: String], body: String) {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        defer { Darwin.close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(UInt16(port)).bigEndian
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
+        let rc = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard rc == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        let reqBytes = Array(request.utf8)
+        var sent = 0
+        while sent < reqBytes.count {
+            let n = reqBytes.withUnsafeBytes { Darwin.write(fd, $0.baseAddress! + sent, reqBytes.count - sent) }
+            guard n > 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+            sent += n
+        }
+        var respData = Data()
+        var buf = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = Darwin.read(fd, &buf, buf.count)
+            if n <= 0 { break }
+            respData.append(contentsOf: buf[0..<n])
+        }
+        let raw = String(decoding: respData, as: UTF8.self)
+        let parts = raw.components(separatedBy: "\r\n\r\n")
+        var lines = parts[0].components(separatedBy: "\r\n")
+        let statusLine = lines.removeFirst().split(separator: " ")
+        let status = statusLine.count >= 2 ? (Int(statusLine[1]) ?? 0) : 0
+        var headers: [String: String] = [:]
+        for line in lines {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            headers[line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()] =
+                line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+        }
+        let body = parts.count > 1 ? parts.dropFirst().joined(separator: "\r\n\r\n") : ""
+        return (status, headers, body)
+    }
+
+    func testLoopbackOriginAndHostValidationHelpers() {
+        XCTAssertTrue(LocalHTTPServer.isLoopbackOrigin("http://localhost"))
+        XCTAssertTrue(LocalHTTPServer.isLoopbackOrigin("http://localhost:3000"))
+        XCTAssertTrue(LocalHTTPServer.isLoopbackOrigin("https://localhost:8443"))
+        XCTAssertTrue(LocalHTTPServer.isLoopbackOrigin("http://127.0.0.1:8766"))
+        XCTAssertTrue(LocalHTTPServer.isLoopbackOrigin("http://[::1]:8080"))
+        XCTAssertTrue(LocalHTTPServer.isLoopbackOrigin("https://[::1]"))
+        XCTAssertTrue(LocalHTTPServer.isLoopbackOrigin("HTTP://LOCALHOST:3000"))
+
+        XCTAssertFalse(LocalHTTPServer.isLoopbackOrigin(""))
+        XCTAssertFalse(LocalHTTPServer.isLoopbackOrigin("null"))
+        XCTAssertFalse(LocalHTTPServer.isLoopbackOrigin("https://evil.example"))
+        XCTAssertFalse(LocalHTTPServer.isLoopbackOrigin("http://localhost.evil.com"))
+        XCTAssertFalse(LocalHTTPServer.isLoopbackOrigin("http://127.0.0.1.evil.com:8766"))
+        XCTAssertFalse(LocalHTTPServer.isLoopbackOrigin("http://localhost@evil.com"))
+        XCTAssertFalse(LocalHTTPServer.isLoopbackOrigin("http://localhost:3000/path"))
+        XCTAssertFalse(LocalHTTPServer.isLoopbackOrigin("http://localhost:3000?a=1"))
+        XCTAssertFalse(LocalHTTPServer.isLoopbackOrigin("http://localhost:3000#frag"))
+        XCTAssertFalse(LocalHTTPServer.isLoopbackOrigin("http://localhost:"))
+        XCTAssertFalse(LocalHTTPServer.isLoopbackOrigin("file:///tmp/index.html"))
+
+        XCTAssertTrue(LocalHTTPServer.isLoopbackHostHeader("127.0.0.1"))
+        XCTAssertTrue(LocalHTTPServer.isLoopbackHostHeader("127.0.0.1:8766"))
+        XCTAssertTrue(LocalHTTPServer.isLoopbackHostHeader("localhost"))
+        XCTAssertTrue(LocalHTTPServer.isLoopbackHostHeader("localhost:8766"))
+        XCTAssertTrue(LocalHTTPServer.isLoopbackHostHeader("LOCALHOST:8766"))
+        XCTAssertTrue(LocalHTTPServer.isLoopbackHostHeader("::1"))
+        XCTAssertTrue(LocalHTTPServer.isLoopbackHostHeader("[::1]"))
+        XCTAssertTrue(LocalHTTPServer.isLoopbackHostHeader("[::1]:8766"))
+
+        XCTAssertFalse(LocalHTTPServer.isLoopbackHostHeader(""))
+        XCTAssertFalse(LocalHTTPServer.isLoopbackHostHeader("evil.example"))
+        XCTAssertFalse(LocalHTTPServer.isLoopbackHostHeader("evil.example:8766"))
+        XCTAssertFalse(LocalHTTPServer.isLoopbackHostHeader("localhost.evil.com"))
+        XCTAssertFalse(LocalHTTPServer.isLoopbackHostHeader("127.0.0.1.evil.com:8766"))
+        XCTAssertFalse(LocalHTTPServer.isLoopbackHostHeader("127.0.0.1:abc"))
+        XCTAssertFalse(LocalHTTPServer.isLoopbackHostHeader("127.0.0.1:99999"))
+        XCTAssertFalse(LocalHTTPServer.isLoopbackHostHeader("[::1]:"))
+        XCTAssertFalse(LocalHTTPServer.isLoopbackHostHeader("0.0.0.0:8766"))
+    }
+
+    func testCORSAndDNSRebindingEnforcement() throws {
+        let server = try LocalHTTPServer(config: LocalServerConfig(host: "127.0.0.1", port: 0, autoPickPort: false))
+        server.start()
+        defer { server.stop() }
+        let port = server.boundPort
+
+        // Normal request without Origin: 200 and no ACAO header.
+        let rPlain = try Self.rawHTTP(port: port,
+                                      request: "GET /health HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nConnection: close\r\n\r\n")
+        XCTAssertEqual(rPlain.status, 200)
+        XCTAssertNil(rPlain.headers["access-control-allow-origin"])
+
+        // Loopback Origin on GET: echoes Origin + Vary: Origin.
+        let localOrigin = "http://localhost:3000"
+        let rGetLocal = try Self.rawHTTP(
+            port: port,
+            request: "GET /health HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nOrigin: \(localOrigin)\r\nConnection: close\r\n\r\n"
+        )
+        XCTAssertEqual(rGetLocal.status, 200)
+        XCTAssertEqual(rGetLocal.headers["access-control-allow-origin"], localOrigin)
+        XCTAssertEqual(rGetLocal.headers["vary"], "Origin")
+
+        // Loopback Origin on OPTIONS preflight: 204 with explicit headers.
+        let ipOrigin = "http://127.0.0.1:8766"
+        let rOptLocal = try Self.rawHTTP(
+            port: port,
+            request: "OPTIONS /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nOrigin: \(ipOrigin)\r\nConnection: close\r\n\r\n"
+        )
+        XCTAssertEqual(rOptLocal.status, 204)
+        XCTAssertEqual(rOptLocal.headers["access-control-allow-origin"], ipOrigin)
+        XCTAssertEqual(rOptLocal.headers["vary"], "Origin")
+        XCTAssertTrue(rOptLocal.headers["access-control-allow-headers"]?.contains("x-api-key") == true)
+
+        // Disallowed Origin on OPTIONS and POST: 403 with no ACAO header.
+        let rOptEvil = try Self.rawHTTP(
+            port: port,
+            request: "OPTIONS /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n"
+        )
+        XCTAssertEqual(rOptEvil.status, 403)
+        XCTAssertNil(rOptEvil.headers["access-control-allow-origin"])
+
+        let rPostEvil = try Self.rawHTTP(
+            port: port,
+            request: "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+        )
+        XCTAssertEqual(rPostEvil.status, 403)
+        XCTAssertNil(rPostEvil.headers["access-control-allow-origin"])
+
+        // Disallowed Host header (DNS rebinding): 403 with no ACAO header.
+        let rBadHost = try Self.rawHTTP(
+            port: port,
+            request: "GET /health HTTP/1.1\r\nHost: evil.example:\(port)\r\nConnection: close\r\n\r\n"
+        )
+        XCTAssertEqual(rBadHost.status, 403)
+        XCTAssertNil(rBadHost.headers["access-control-allow-origin"])
     }
 
     func testEphemeralStartEndpointsAndCleanStop() async throws {

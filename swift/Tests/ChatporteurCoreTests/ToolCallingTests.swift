@@ -51,6 +51,7 @@ final class ToolCallingTests: XCTestCase {
         XCTAssertEqual(rendered, golden)
         let goldenIds = [1, 17, 1083, 18, 5, 1091, 3745, 4999, 1557, 1418, 3980, 1588, 1418, 3980, 1557, 6333, 2061, 1557, 1418, 1751, 1095, 45333, 1588, 1418, 8490, 1557, 1418, 4180, 1327, 4606, 29317, 1476, 1263, 11205, 11069, 1418, 27766, 1557, 6333, 4999, 1557, 1418, 6692, 1588, 1418, 58455, 1557, 6333, 27348, 1557, 6333, 4999, 1557, 1418, 3711, 1588, 1418, 8490, 1557, 1418, 27830, 2715, 23665, 2424, 1418, 21036, 1557, 10003, 27348, 6230, 3500, 11686, 6, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 33593, 23665, 37, 3, 14603, 1460, 1327, 29317, 1320, 13125, 4803, 5693, 1063, 4, 34, 60332, 29317, 1046, 35, 9, 1751, 1095, 45333, 32, 3745, 27348, 1557, 1418, 65852, 23665, 9, 1751, 1095, 45333, 32, 3745, 27348, 1557, 1418, 1076, 10201, 23665, 2, 7, 3745, 10338, 3004, 1557, 1032, 1963, 1044, 1418, 32695, 1557, 1418, 46356, 1121, 23665, 8, 7, 3745, 10338, 3004, 1557, 1032, 2023, 1125, 8, 3, 30839, 4]
         XCTAssertEqual(t.encode(rendered), goldenIds)
+        XCTAssertEqual(t.encodeChat(msgs, reasoningEffort: .medium, toolsJSON: tools), goldenIds)
         // tools only before the FIRST user turn; none without tools
         XCTAssertEqual(rendered.components(separatedBy: "[AVAILABLE_TOOLS]").count, 2)
         XCTAssertFalse(t.renderChat(msgs, toolsJSON: nil).contains("[AVAILABLE_TOOLS]"))

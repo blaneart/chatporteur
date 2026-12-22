@@ -344,6 +344,162 @@ final class IOTests: XCTestCase {
         XCTAssertEqual(s2, Array(s1.prefix(2)), "hot hits keep their slots")
         XCTAssertEqual(layer.cache.snapshot.hits, 2)
     }
+
+    func testPlanResolveOrdersByRouterWeightAndDecodeHitsDecay() throws {
+        let E = 10, I = 128, L = 64
+        let (w1, w2) = makeExpertSources(E: E, I: I, L: L, seed: 88)
+        let dir = tmp + "/pe_weight"
+        let blobs: [(String, TensorDType, [Int], [UInt8])] = [
+            ("w1.weight", .u32, [E, I, L / 16], w1.words.withUnsafeBytes { Array($0) }),
+            ("w1.scales", .bf16, [E, I, L / 64], w1.scales.withUnsafeBytes { Array($0) }),
+            ("w1.biases", .bf16, [E, I, L / 64], w1.biases.withUnsafeBytes { Array($0) }),
+            ("w2.weight", .u32, [E, L, I / 16], w2.words.withUnsafeBytes { Array($0) }),
+            ("w2.scales", .bf16, [E, L, I / 64], w2.scales.withUnsafeBytes { Array($0) }),
+            ("w2.biases", .bf16, [E, L, I / 64], w2.biases.withUnsafeBytes { Array($0) }),
+        ]
+        try blobs.map(\.3).withUnsafeBufferPointersHack { ptrs in
+            let sources = zip(blobs, ptrs).map { b, p in
+                PackedExpertsWriter.Source(name: b.0, dtype: b.1, shape: b.2, bytes: p, byteCount: b.3.count)
+            }
+            let lay = try PackedExpertsWriter.layout(layerIdx: 0, sources: sources, mode: "affine", bits: 2, groupSize: 64)
+            try PackedExpertsWriter.writeLayer(lay, sources: sources, directory: dir)
+            try PackedManifest(layers: [0: lay]).save(directory: dir)
+        }
+        let st = try PreadExpertStreamer(directory: dir)
+        let layer = try StreamedExpertLayer(context: TS.ctx, streamer: st, layer: 0, hotSlots: 2, coldSlots: 3, decayInterval: 4)
+        // Before any loads, 2 empty hot slots absorb 2 of 4 unique misses -> only 2 cold slots needed.
+        XCTAssertEqual(layer.maxColdStagingNeeded(for: [1, 2, 3, 4]), 2)
+        // Expert 9 appears last with the highest weight (0.8), expert 5 second-highest (0.5): they must claim hot slots [0, 1].
+        let slots = try layer.resolve(expertIds: [1, 2, 5, 9], scores: [0.05, 0.10, 0.50, 0.80])
+        XCTAssertEqual(Set([slots[2], slots[3]]), Set([0, 1]), "highest-weight experts must claim hot slots first")
+        XCTAssertGreaterThanOrEqual(Int(slots[0]), 2, "lowest-weight experts fall to cold staging")
+        XCTAssertGreaterThanOrEqual(Int(slots[1]), 2)
+
+        // Decode hit feedback preserves clock, boosts sustained hits, and triggers periodic decay.
+        let clkBefore = layer.cache.clock
+        let heatBefore = layer.cache.heat[9]
+        let slot9 = layer.cache.slot(of: 9)
+        layer.cache.recordResidentHits([(slot: slot9, hits: 20)], steps: 3)
+        XCTAssertEqual(layer.cache.clock, clkBefore, "recordResidentHits must not advance clock")
+        XCTAssertEqual(layer.cache.heat[9], (heatBefore + 1) >> 1, "1 prefill + 3 decode steps hit decayInterval=4")
+        XCTAssertEqual(layer.cache.snapshot.decays, 1)
+    }
+
+    func testPlanResolveWavesWarmFractionAndPrefetcherSplit() throws {
+        let E = 16, I = 128, L = 64
+        let (w1, w2) = makeExpertSources(E: E, I: I, L: L, seed: 99)
+        let dir = tmp + "/pe_waves"
+        let blobs: [(String, TensorDType, [Int], [UInt8])] = [
+            ("w1.weight", .u32, [E, I, L / 16], w1.words.withUnsafeBytes { Array($0) }),
+            ("w1.scales", .bf16, [E, I, L / 64], w1.scales.withUnsafeBytes { Array($0) }),
+            ("w1.biases", .bf16, [E, I, L / 64], w1.biases.withUnsafeBytes { Array($0) }),
+            ("w2.weight", .u32, [E, L, I / 16], w2.words.withUnsafeBytes { Array($0) }),
+            ("w2.scales", .bf16, [E, L, I / 64], w2.scales.withUnsafeBytes { Array($0) }),
+            ("w2.biases", .bf16, [E, L, I / 64], w2.biases.withUnsafeBytes { Array($0) }),
+        ]
+        var layout: PackedLayer!
+        try blobs.map(\.3).withUnsafeBufferPointersHack { ptrs in
+            let sources = zip(blobs, ptrs).map { b, p in
+                PackedExpertsWriter.Source(name: b.0, dtype: b.1, shape: b.2, bytes: p, byteCount: b.3.count)
+            }
+            layout = try PackedExpertsWriter.layout(layerIdx: 0, sources: sources, mode: "affine", bits: 2, groupSize: 64)
+            try PackedExpertsWriter.writeLayer(layout, sources: sources, directory: dir)
+            try PackedManifest(layers: [0: layout]).save(directory: dir)
+        }
+        let st = try PreadExpertStreamer(directory: dir)
+        // Test planResolveWaves with a SharedColdSlab (coldSlots=3) and 4 hot slots (2 pre-warmed -> warmFraction 0.5)
+        let shared3 = try SharedColdSlab(context: TS.ctx, recordBytes: layout.recordBytes, slots: 3)
+        let layer = try StreamedExpertLayer(context: TS.ctx, streamer: st, layer: 0, hotSlots: 4, coldSlots: 3, sharedColdSlab: shared3)
+        XCTAssertEqual(layer.warmFraction, 0.0, accuracy: 1e-9)
+
+        // Pre-warm 2 of 4 hot slots -> warmFraction = 0.50
+        _ = try layer.resolve(expertIds: [2, 5])
+        XCTAssertEqual(layer.warmFraction, 0.5, accuracy: 1e-9)
+
+        // Request 12 slots: 11 unique active experts (2 hot hits [2,5] + 2 empty-hot promos + 7 cold misses -> 3 waves) + 1 zero-score slot
+        let ids: [Int32]    = [14, 2, 11, 9, 0, 7, 14, 13, 3, 8, 5, 1, 12]
+        let scores: [Float] = [0.2, 0.4, 0.1, 0.3, 0.0, 0.25, 0.15, 0.2, 0.5, 0.1, 0.35, 0.05, 0.08]
+        let waves = layer.planResolveWaves(expertIds: ids, scores: scores)
+        XCTAssertEqual(layer.warmFraction, 1.0, accuracy: 1e-9)
+        XCTAssertEqual(waves.count, 3, "7 cold misses over 3 coldSlots requires 3 waves (3+3+1)")
+
+        // Every active index appears in EXACTLY ONE wave; zero-score index 4 is -1 in every wave.
+        var covered = [Int](repeating: 0, count: ids.count)
+        for (wi, w) in waves.enumerated() {
+            XCTAssertEqual(w.slots.count, ids.count)
+            XCTAssertEqual(w.slots[4], -1, "zero-score slot must be -1 in wave \(wi)")
+            let coldJobs = w.jobs.filter(\.isCold)
+            XCTAssertLessThanOrEqual(coldJobs.count, 3)
+            // Cold jobs must be in ascending expertId (ascending LBA) order
+            let coldExperts = coldJobs.map(\.expert)
+            XCTAssertEqual(coldExperts, coldExperts.sorted(), "wave \(wi) cold jobs must be sorted by ascending expertId")
+            if wi > 0 {
+                XCTAssertTrue(w.jobs.allSatisfy(\.isCold), "wave \(wi) must only contain cold jobs")
+            }
+            for i in 0..<ids.count where w.slots[i] >= 0 {
+                covered[i] += 1
+            }
+        }
+        for i in 0..<ids.count {
+            XCTAssertEqual(covered[i], scores[i] > 0 ? 1 : 0, "slot \(i) must be covered exactly once iff active")
+        }
+
+        // Verify SelfSpecPrefetcher 80-slot Region A/B split (20 fallback / 60 prefetch) and priority diagnostics
+        let shared80 = try SharedColdSlab(context: TS.ctx, recordBytes: layout.recordBytes, slots: 80)
+        let pf = try XCTUnwrap(SelfSpecPrefetcher(streamer: st, coldSlab: shared80, numLayers: 4))
+        XCTAssertEqual(pf.fallbackSlots, 20)
+        XCTAssertEqual(pf.prefetchSlots, 60)
+        pf.beginRound()
+        pf.enqueue(layer: 0, experts: [6, 7], highPriority: false)
+        pf.enqueue(layer: 0, experts: [1, 2], highPriority: true)
+        pf.stopAndWait()
+        let d = pf.diagnostics
+        XCTAssertEqual(d.highPriorityEnqueued, 2)
+        XCTAssertEqual(d.normalPriorityEnqueued, 2)
+        XCTAssertFalse(pf.isRunning)
+    }
+
+    func testPrefetchedExpertsTakingEmptyHotSlotsNeverOverflowStaging() throws {
+        let E = 64, I = 128, L = 64
+        let (w1, w2) = makeExpertSources(E: E, I: I, L: L, seed: 7)
+        let dir = tmp + "/pe_staging"
+        let blobs: [(String, TensorDType, [Int], [UInt8])] = [
+            ("w1.weight", .u32, [E, I, L / 16], w1.words.withUnsafeBytes { Array($0) }),
+            ("w1.scales", .bf16, [E, I, L / 64], w1.scales.withUnsafeBytes { Array($0) }),
+            ("w1.biases", .bf16, [E, I, L / 64], w1.biases.withUnsafeBytes { Array($0) }),
+            ("w2.weight", .u32, [E, L, I / 16], w2.words.withUnsafeBytes { Array($0) }),
+            ("w2.scales", .bf16, [E, L, I / 64], w2.scales.withUnsafeBytes { Array($0) }),
+            ("w2.biases", .bf16, [E, L, I / 64], w2.biases.withUnsafeBytes { Array($0) }),
+        ]
+        var layout: PackedLayer!
+        try blobs.map(\.3).withUnsafeBufferPointersHack { ptrs in
+            let sources = zip(blobs, ptrs).map { b, p in
+                PackedExpertsWriter.Source(name: b.0, dtype: b.1, shape: b.2, bytes: p, byteCount: b.3.count)
+            }
+            layout = try PackedExpertsWriter.layout(layerIdx: 0, sources: sources, mode: "affine", bits: 2, groupSize: 64)
+            try PackedExpertsWriter.writeLayer(layout, sources: sources, directory: dir)
+            try PackedManifest(layers: [0: layout]).save(directory: dir)
+        }
+        let st = try PreadExpertStreamer(directory: dir)
+        let shared = try SharedColdSlab(context: TS.ctx, recordBytes: layout.recordBytes, slots: 104)
+        let pf = try XCTUnwrap(SelfSpecPrefetcher(streamer: st, coldSlab: shared, numLayers: 4))
+        XCTAssertEqual(pf.fallbackSlots, 26)
+        // 30 unpredicted misses don't fit, however many hot slots are empty: 10 prefetched experts can fill those.
+        XCTAssertFalse(pf.canStage(unpredictedMisses: 30))
+        XCTAssertTrue(pf.canStage(unpredictedMisses: 26))
+
+        // The largest accepted count must plan without throwing while prefetched experts outrank every other miss.
+        let layer = try StreamedExpertLayer(context: TS.ctx, streamer: st, layer: 0, hotSlots: 20, coldSlots: 104,
+                                            sharedColdSlab: shared)
+        _ = try layer.resolve(expertIds: (0..<11).map(Int32.init))
+        let ready = Array(20..<30), unpredicted = Array(30..<56)
+        let plan = try layer.planResolvePrefetched(
+            expertIds: (ready + unpredicted).map(Int32.init), scores: (0..<36).map { 1 - Float($0) * 0.01 },
+            prefetchedReady: Dictionary(uniqueKeysWithValues: ready.enumerated().map { ($1, pf.fallbackSlots + $0) }),
+            prefetchedInFlight: [:], coldCap: pf.fallbackSlots)
+        XCTAssertEqual(plan.jobs.filter(\.isCold).count, 26)
+        XCTAssertTrue(plan.jobs.allSatisfy { !$0.isCold || $0.slot < pf.fallbackSlots })
+    }
 }
 
 extension Array where Element == [UInt8] {

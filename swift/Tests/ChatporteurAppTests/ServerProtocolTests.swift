@@ -182,11 +182,33 @@ final class ServerProtocolTests: XCTestCase {
         XCTAssertEqual(fin.timings?.cachedPrefixTokens, 120)
         XCTAssertEqual(fin.timings?.promptTokens, 140)
         XCTAssertEqual(try XCTUnwrap(fin.timings?.ttftMs), 50, accuracy: 1e-9)
-        XCTAssertEqual(try XCTUnwrap(fin.timings?.decodeTps), 20, accuracy: 1e-9)
+        // Ten output tokens, of which nine were computed after prefill.
+        XCTAssertEqual(try XCTUnwrap(fin.timings?.decodeTps), 18, accuracy: 1e-9)
         XCTAssertEqual(fin.usage?.completionTokens, 10)
         let full = OpenAIAPI.completion(id: "i", model: "m", created: 1, content: "c", reasoning: "", finishReason: "length", telemetry: t)
         let msg = try XCTUnwrap(((full["choices"] as? [[String: Any]])?.first?["message"]) as? [String: Any])
         XCTAssertEqual(msg["content"] as? String, "c")
         XCTAssertNil(msg["reasoning_content"])
+    }
+
+    func testRepetitionPenaltyAndLoopBreakerParsing() throws {
+        let oa = try OpenAIAPI.parseRequest(body("""
+        {"model":"x","temperature":0.4,"top_p":0.9,"repetition_penalty":1.12,"loop_breaker":false,
+         "messages":[{"role":"user","content":"hi"}]}
+        """))
+        XCTAssertEqual(oa.repetitionPenalty, 1.12, accuracy: 1e-5)
+        XCTAssertFalse(oa.loopBreaker)
+        let oaOpts = oa.generationOptions(useMTP: true, usePrefixCache: true)
+        XCTAssertEqual(oaOpts.repetitionPenalty, 1.12, accuracy: 1e-5)
+        XCTAssertFalse(oaOpts.loopBreaker)
+        XCTAssertTrue(oaOpts.useMTP)
+        XCTAssertNotEqual(oaOpts.seed, 0, "temperature > 0 gets a non-zero random seed")
+
+        let ant = try AnthropicAPI.parseRequest(body("""
+        {"model":"m","max_tokens":64,"repetition_penalty":1.08,
+         "messages":[{"role":"user","content":"hi"}]}
+        """))
+        XCTAssertEqual(ant.repetitionPenalty, 1.08, accuracy: 1e-5)
+        XCTAssertTrue(ant.loopBreaker, "loop_breaker defaults on")
     }
 }

@@ -91,6 +91,24 @@ final class NVMeStreamingAppTests: XCTestCase {
         XCTAssertEqual(s.resolvedPackedExpertsPath, AppStoragePaths.root.appendingPathComponent("packed/model").path)
     }
 
+    /// The app must not approve a budget the engine rejects: both plan `sharedColdSlots` staging slots for oQh2 packs.
+    func testOqh2BudgetCheckMatchesEnginePlan() throws {
+        let cfg = try writeModel()
+        let dir = tmp + "/packed"
+        var m = try PackedExperts.packCheckpoint(modelDirectory: tmp + "/model", to: dir)
+        for k in m.layers.keys { m.layers[k]!.mode = "oqh2" }
+        try m.save(directory: dir)
+        let nonStreamed = try PackedExperts.nonStreamedBytes(in: tmp + "/model", streamedLayers: m.layerIndices)
+        let headroom = PackedExperts.headroomBytes(forKVCacheBytes: cfg.kvCacheBytes(maxContext: 512, includeMTP: cfg.mtp != nil, maxRows: 32))
+        let records = m.layers.values.map(\.recordBytes)
+        let minimum = nonStreamed + headroom + PackedExperts.sharedColdSlots(config: cfg) * records.max()! + 16 * records.reduce(0, +)
+        for (bytes, fits) in [(minimum, true), (minimum - 1, false)] {
+            let gib = Double(bytes) / 1_073_741_824
+            let st = AppState.probePackedCache(modelPath: tmp + "/model", directory: dir, ramBudgetGB: gib, scope: .all, maxContext: 512)
+            XCTAssertEqual(st.budgetFeasible, fits)
+        }
+    }
+
     func testPackStatusProbeAndSafeDelete() async throws {
         let cfg = try writeModel()
         let s = makeState()
@@ -122,9 +140,13 @@ final class NVMeStreamingAppTests: XCTestCase {
 
         // a foreign file in the cache folder and the model checkpoint must survive deletion
         try Data("keep".utf8).write(to: URL(fileURLWithPath: tmp + "/packed/notes.txt"))
+        try Data("keep".utf8).write(to: URL(fileURLWithPath: tmp + "/packed/layer_99.bin"))
+        let alias = URL(fileURLWithPath: tmp + "/packed-alias")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: URL(fileURLWithPath: tmp + "/packed"))
+        s.packedExpertsPath = alias.path
         await s.deletePackedCache().value
         XCTAssertEqual(s.loadState, .idle, "a model streaming from the deleted cache is unloaded")
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: tmp + "/packed"), ["notes.txt"])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: tmp + "/packed").sorted(), ["layer_99.bin", "notes.txt"])
         XCTAssertTrue(FileManager.default.fileExists(atPath: tmp + "/model/model.safetensors"))
         XCTAssertTrue(FileManager.default.fileExists(atPath: tmp + "/model/config.json"))
         XCTAssertEqual(s.packedCacheStatus?.packedLayerCount, 0)
@@ -145,18 +167,32 @@ final class NVMeStreamingAppTests: XCTestCase {
 
     func testPackFailureIsReported() async throws {
         let s = makeState()   // no checkpoint on disk
-        let task = try XCTUnwrap(s.startPackingExperts())
-        await task.value
+        XCTAssertNil(s.startPackingExperts())
         guard case .failed = s.packState else { return XCTFail("\(s.packState)") }
     }
 
-    func testPackedCacheFileMatcher() {
-        for n in ["manifest.json", "layer_03.bin", "layer_27.bin", "layer_03.bin.tmp"] {
-            XCTAssertTrue(AppState.isPackedCacheFile(n), n)
-        }
-        for n in ["model.safetensors", "config.json", "layer_.bin", "layer_x.bin", "layer_03.bin.bak", "tokenizer.json"] {
-            XCTAssertFalse(AppState.isPackedCacheFile(n), n)
-        }
+    func testDeletePackedCacheFailsClosedForMissingModel() async throws {
+        let s = makeState()
+        let cache = URL(fileURLWithPath: tmp + "/packed")
+        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        try Data("preserve".utf8).write(to: cache.appendingPathComponent("layer_0.bin"))
+        await s.deletePackedCache().value
+        XCTAssertEqual(try Data(contentsOf: cache.appendingPathComponent("layer_0.bin")), Data("preserve".utf8))
+        XCTAssertNotNil(s.errorBanner)
+    }
+
+    func testDeletePackedCacheProtectsEmbeddedFlashWhenDetectionFails() async throws {
+        let s = makeState()
+        let model = URL(fileURLWithPath: tmp + "/model")
+        try FileManager.default.createDirectory(at: model.appendingPathComponent("packed_experts"), withIntermediateDirectories: true)
+        try Data("preserve".utf8).write(to: model.appendingPathComponent("packed_experts/layer_0.bin"))
+        // A malformed/incomplete source makes MoE detection fail. The embedded
+        // pack may still be the only copy of the experts, so deletion must stop.
+        s.modelPath = model.path
+        s.packedExpertsPath = model.appendingPathComponent("packed_experts").path
+        await s.deletePackedCache().value
+        XCTAssertEqual(try Data(contentsOf: model.appendingPathComponent("packed_experts/layer_0.bin")), Data("preserve".utf8))
+        XCTAssertNotNil(s.errorBanner)
     }
 
     func testScopeLayers() {

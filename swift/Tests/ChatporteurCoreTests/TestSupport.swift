@@ -103,3 +103,21 @@ enum TS {
         return zip(x, w).map { $0 * inv * $1 }
     }
 }
+
+extension GenerationOptions {
+    /// The Turbo preset replaced on 2026-12-22: warm decode picks only among cached experts, so its answers depend on
+    /// earlier prompts. The CLI still reaches it with `--zero-sync`.
+    mutating func applyResidentTurbo() {
+        fastHalfMath = true
+        expertCacheBias = -1
+        promptExpertFloor = 10
+        routerTopP = 0.75
+        routerMinK = 4
+        routerMaxK = 5
+        mtpDepthOverride = 2
+        adaptiveMTP = false
+        treeMTP = true
+        treeMTPBranchB = 1
+        selfSpeculate = false
+    }
+}

@@ -259,13 +259,14 @@ public struct BackendConfiguration: Sendable, Equatable {
     public var modelPath: String
     public var packedExpertsPath: String?
     public var ramBudgetGB: Double?
+    public var maxContext: Int
     /// Instant synthetic weights instead of a checkpoint.
     public var demoMode: Bool
 
     public init(modelPath: String, packedExpertsPath: String? = nil, ramBudgetGB: Double? = nil,
-                demoMode: Bool = false) {
+                maxContext: Int = 32_768, demoMode: Bool = false) {
         self.modelPath = modelPath; self.packedExpertsPath = packedExpertsPath
-        self.ramBudgetGB = ramBudgetGB; self.demoMode = demoMode
+        self.ramBudgetGB = ramBudgetGB; self.maxContext = maxContext; self.demoMode = demoMode
     }
 
     /// Look for a local checkpoint when launched from dist/, SwiftPM, or an installed app.
@@ -290,21 +291,25 @@ public struct BackendConfiguration: Sendable, Equatable {
 public struct BackendInfo: Sendable, Equatable {
     public var modelName: String
     public var hasMTP: Bool
+    public var supportsVision: Bool
     public var detail: String
     public var isDemo: Bool
     public var streaming: StreamingStats?
 
     public init(modelName: String, hasMTP: Bool, detail: String, isDemo: Bool = false,
-                streaming: StreamingStats? = nil) {
-        self.modelName = modelName; self.hasMTP = hasMTP; self.detail = detail
-        self.isDemo = isDemo; self.streaming = streaming
+                supportsVision: Bool = false, streaming: StreamingStats? = nil) {
+        self.modelName = modelName; self.hasMTP = hasMTP; self.supportsVision = supportsVision
+        self.detail = detail; self.isDemo = isDemo; self.streaming = streaming
     }
 }
 
 public struct PromptMessage: Sendable, Equatable {
     public var role: MessageRole
     public var content: String
-    public init(role: MessageRole, content: String) { self.role = role; self.content = content }
+    public var images: [ImageInput]
+    public init(role: MessageRole, content: String, images: [ImageInput] = []) {
+        self.role = role; self.content = content; self.images = images
+    }
 }
 
 /// The six zero-loss Swift + Metal optimizations. None of them touches the official weights or changes greedy
@@ -324,16 +329,13 @@ public struct ZeroLossOptimizations: Sendable, Equatable, Codable {
     public var usePrefixCache: Bool
     /// 2-branch Eagle-2 MTP tree speculation (`[x0, a1..a_m, b1]`): 100% exact greedy, rescues step-1 misses.
     public var treeMTP: Bool
-    /// Opt-in Flash 422B Turbo mode (FP16 AMX + zero-sync resident routing + Row-0 block coalescing + fused Tree MTP;
-    /// official weights remain 100% untouched on disk, toggled live per request).
-    public var flashTurbo: Bool
 
     public init(fastDraftHead: Bool = true, fastMoEKernel: Bool = true, usePLD: Bool = true, adaptiveMTP: Bool = true,
                 lowLatencyScheduling: Bool = true, usePrefixCache: Bool = true,
-                treeMTP: Bool = false, flashTurbo: Bool = false) {
+                treeMTP: Bool = false) {
         self.fastDraftHead = fastDraftHead; self.fastMoEKernel = fastMoEKernel; self.usePLD = usePLD
         self.adaptiveMTP = adaptiveMTP; self.lowLatencyScheduling = lowLatencyScheduling
-        self.usePrefixCache = usePrefixCache; self.treeMTP = treeMTP; self.flashTurbo = flashTurbo
+        self.usePrefixCache = usePrefixCache; self.treeMTP = treeMTP
     }
 
     public init(from decoder: Decoder) throws {
@@ -342,32 +344,22 @@ public struct ZeroLossOptimizations: Sendable, Equatable, Codable {
         self.init(fastDraftHead: b(.fastDraftHead), fastMoEKernel: b(.fastMoEKernel), usePLD: b(.usePLD),
                   adaptiveMTP: b(.adaptiveMTP), lowLatencyScheduling: b(.lowLatencyScheduling),
                   usePrefixCache: b(.usePrefixCache),
-                  treeMTP: b(.treeMTP, default: false), flashTurbo: b(.flashTurbo, default: false))
+                  treeMTP: b(.treeMTP, default: false))
     }
 
     public static let allOn = ZeroLossOptimizations()
     public static let allOff = ZeroLossOptimizations(fastDraftHead: false, fastMoEKernel: false, usePLD: false,
                                                      adaptiveMTP: false, lowLatencyScheduling: false, usePrefixCache: false,
-                                                     treeMTP: false, flashTurbo: false)
+                                                     treeMTP: false)
 
     /// Copy these toggles onto engine generation options.
     public func apply(to o: inout GenerationOptions) {
         o.fastDraftHead = fastDraftHead; o.fastMoEKernel = fastMoEKernel; o.usePLD = usePLD
         o.adaptiveMTP = adaptiveMTP; o.lowLatencyScheduling = lowLatencyScheduling
         o.usePrefixCache = usePrefixCache; o.treeMTP = treeMTP
-        if flashTurbo {
-            o.fastHalfMath = true
-            o.expertCacheBias = -1.0
-            o.routerTopP = 0.75
-            o.routerMinK = 4
-            o.routerMaxK = 5
-            o.expertBlockBias = 2.0
-            o.expertBlockExactJ = 2
-            o.mtpDepthOverride = 6
-            o.adaptiveMTP = false
-            o.treeMTP = true
-            o.treeMTPBranchB = 1
-        }
+        o.certifiedVerifyHead = fastMoEKernel
+        o.autoResidentTreeMTP = fastMoEKernel
+        if !fastMoEKernel { o.selfSpeculate = false }
     }
 }
 
@@ -375,13 +367,18 @@ public struct InferenceRequest: Sendable, Equatable {
     public var messages: [PromptMessage]
     public var reasoningEffort: ReasoningEffortLevel
     public var temperature: Double
+    public var topP: Double
+    public var repetitionPenalty: Double
+    public var loopBreaker: Bool
     public var maxTokens: Int
     public var speculative: Bool
     public var optimizations: ZeroLossOptimizations
 
     public init(messages: [PromptMessage], reasoningEffort: ReasoningEffortLevel = .medium, temperature: Double = 0,
+                topP: Double = 1.0, repetitionPenalty: Double = 1.0, loopBreaker: Bool = true,
                 maxTokens: Int = 1024, speculative: Bool = true, optimizations: ZeroLossOptimizations = .allOn) {
         self.messages = messages; self.reasoningEffort = reasoningEffort; self.temperature = temperature
+        self.topP = topP; self.repetitionPenalty = repetitionPenalty; self.loopBreaker = loopBreaker
         self.maxTokens = maxTokens; self.speculative = speculative; self.optimizations = optimizations
     }
 }
@@ -454,7 +451,7 @@ public actor NativeMetalInferenceClient: InferenceBackend {
         }
         guard FileManager.default.fileExists(atPath: c.modelPath) else { throw InferenceError.invalidPath(c.modelPath) }
         var o = EngineOptions()
-        o.maxContext = 16384
+        o.maxContext = max(1024, c.maxContext)
         if let p = c.packedExpertsPath, !p.isEmpty {
             o.packedExpertsDirectory = p
             o.ramBudgetGB = c.ramBudgetGB
@@ -470,10 +467,13 @@ public actor NativeMetalInferenceClient: InferenceBackend {
         loadedModelName = name
         isDemo = false
         let streamed = e.streamedLayerCount
+        let ctxText = opts.maxContext % 1024 == 0 ? "\(opts.maxContext / 1024)k" : "\(opts.maxContext)"
         return BackendInfo(modelName: name, hasMTP: e.hasMTP,
-                           detail: "In-process Swift+Metal · \(e.config.layerSpecs.count) layers" +
+                           detail: "In-process Swift+Metal · \(e.config.layerSpecs.count) layers · \(ctxText) ctx" +
+                               (e.supportsVision ? " · vision" : "") +
                                (streamed > 0 ? " · \(streamed) NVMe-streamed (\(e.plannedHotSlots) hot/layer)" : "") +
                                " · " + Self.weightSummary(e.weightMemory),
+                           supportsVision: e.supportsVision,
                            streaming: streamed > 0 ? Self.initialStreaming(e) : nil)
     }
 
@@ -497,6 +497,10 @@ public actor NativeMetalInferenceClient: InferenceBackend {
                             tokensPerRound: t.tokensPerRound, acceptanceRate: t.mtpDrafted > 0 ? t.acceptanceRate : nil,
                             generatedTokens: t.generatedTokens, promptTokens: t.promptTokens, isEstimate: !final)
         m.cachedPrefixTokens = t.cachedPrefixTokens > 0 ? t.cachedPrefixTokens : nil
+        if t.imageCount > 0 {
+            m.imageCount = t.imageCount
+            m.visionEncodeMilliseconds = t.visionEncodeSeconds * 1000
+        }
         if t.pldRounds > 0 {
             m.pldRounds = t.pldRounds
             m.pldDrafted = t.pldDrafted
@@ -505,13 +509,18 @@ public actor NativeMetalInferenceClient: InferenceBackend {
         return m
     }
 
-    /// Generation options for a request: sampling + speculation + the six zero-loss toggles.
+    /// Generation options for a request: sampling + speculation + anti-repetition + zero-loss toggles.
     static func generationOptions(for r: InferenceRequest) -> GenerationOptions {
-        var o = GenerationOptions(maxTokens: max(1, r.maxTokens), temperature: Float(r.temperature),
-                                  reasoningEffort: r.reasoningEffort.core, useMTP: r.speculative)
+        let temp = max(0, Float(r.temperature))
+        let seed: UInt64 = temp > 0 ? UInt64.random(in: 1...UInt64.max) : 0
+        var o = GenerationOptions(maxTokens: max(1, r.maxTokens), temperature: temp,
+                                  topP: Float(min(max(r.topP, 0.05), 1.0)), seed: seed,
+                                  reasoningEffort: r.reasoningEffort.core, useMTP: r.speculative,
+                                  repetitionPenalty: Float(max(1.0, r.repetitionPenalty)),
+                                  loopBreaker: r.loopBreaker)
         r.optimizations.apply(to: &o)
-        // "Speculative MTP + PLD" off means plain serial decode: no prompt-lookup drafts either.
-        if !r.speculative { o.usePLD = false }
+        // "Speculative MTP + PLD" off means plain serial decode: no prompt-lookup or self-spec drafts either.
+        if !r.speculative { o.usePLD = false; o.selfSpeculate = false }
         o.telemetryInterval = 8
         return o
     }
@@ -577,7 +586,7 @@ public actor NativeMetalInferenceClient: InferenceBackend {
             let msgs = r.messages.map { m -> ChatporteurCore.ChatMessage in
                 switch m.role {
                 case .system: return .system(m.content)
-                case .user: return .user(m.content)
+                case .user: return .user(m.content, images: m.images)
                 case .assistant: return .assistant(m.content)
                 }
             }

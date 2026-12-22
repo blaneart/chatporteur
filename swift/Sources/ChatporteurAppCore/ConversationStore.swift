@@ -22,6 +22,9 @@ public struct TurnMetrics: Codable, Sendable, Equatable {
     /// Prompt tokens served from the prefix cache instead of being re-prefilled (0 = cold prefill).
     /// Optional so conversations saved before this field existed still decode.
     public var cachedPrefixTokens: Int?
+    /// Vision telemetry (nil for text-only turns).
+    public var imageCount: Int?
+    public var visionEncodeMilliseconds: Double?
 
     public var pldAcceptanceRate: Double? {
         guard let d = pldDrafted, d > 0, let a = pldAccepted else { return nil }
@@ -45,6 +48,7 @@ public struct TurnMetrics: Codable, Sendable, Equatable {
     public var summary: String {
         var parts = [String(format: "%.1f tok/s", decodeTokensPerSecond),
                      String(format: "%.0f ms TTFT", ttftMilliseconds)]
+        if let vms = visionEncodeMilliseconds, vms > 0 { parts.append(String(format: "%.0f ms vision", vms)) }
         if tokensPerRound > 0 { parts.append(String(format: "%.1f tok/rnd", tokensPerRound)) }
         if let r = pldRounds, r > 0 { parts.append("PLD \(pldAccepted ?? 0)/\(pldDrafted ?? 0) in \(r) rnd") }
         parts.append("\(generatedTokens) tok")
@@ -64,6 +68,21 @@ public enum ChatModel: String, Codable, Sendable, CaseIterable {
     public var activeParameters: String { self == .nano ? "6.7B" : "24.1B" }
 }
 
+/// Persisted image attachment saved under `<conversations>/attachments/<filename>`.
+public struct ImageAttachment: Codable, Sendable, Equatable, Identifiable {
+    public var id: UUID
+    public var filename: String
+    public var mimeType: String
+    public var width: Int
+    public var height: Int
+    public var displayName: String?
+
+    public init(id: UUID = UUID(), filename: String, mimeType: String, width: Int, height: Int, displayName: String? = nil) {
+        self.id = id; self.filename = filename; self.mimeType = mimeType
+        self.width = width; self.height = height; self.displayName = displayName
+    }
+}
+
 public struct ChatMessage: Codable, Sendable, Equatable, Identifiable {
     public var id: UUID
     public var role: MessageRole
@@ -75,12 +94,41 @@ public struct ChatMessage: Codable, Sendable, Equatable, Identifiable {
     public var note: String?
     /// Older chats predate the model picker and were generated with Nano.
     public var model: ChatModel?
+    /// Attached user images (empty for text-only messages; optional on disk for backwards compatibility).
+    public var attachments: [ImageAttachment]
 
     public init(id: UUID = UUID(), role: MessageRole, content: String, reasoning: String = "",
-                timestamp: Date = Date(), metrics: TurnMetrics? = nil, note: String? = nil, model: ChatModel? = nil) {
+                timestamp: Date = Date(), metrics: TurnMetrics? = nil, note: String? = nil,
+                model: ChatModel? = nil, attachments: [ImageAttachment] = []) {
         self.id = id; self.role = role; self.content = content; self.reasoning = reasoning
         self.timestamp = timestamp; self.metrics = metrics; self.note = note
-        self.model = model
+        self.model = model; self.attachments = attachments
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, role, content, reasoning, timestamp, metrics, note, model, attachments
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        role = try c.decode(MessageRole.self, forKey: .role)
+        content = try c.decode(String.self, forKey: .content)
+        reasoning = try c.decode(String.self, forKey: .reasoning)
+        timestamp = try c.decode(Date.self, forKey: .timestamp)
+        metrics = try c.decodeIfPresent(TurnMetrics.self, forKey: .metrics)
+        note = try c.decodeIfPresent(String.self, forKey: .note)
+        model = try c.decodeIfPresent(ChatModel.self, forKey: .model)
+        attachments = try c.decodeIfPresent([ImageAttachment].self, forKey: .attachments) ?? []
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id); try c.encode(role, forKey: .role)
+        try c.encode(content, forKey: .content); try c.encode(reasoning, forKey: .reasoning)
+        try c.encode(timestamp, forKey: .timestamp); try c.encodeIfPresent(metrics, forKey: .metrics)
+        try c.encodeIfPresent(note, forKey: .note); try c.encodeIfPresent(model, forKey: .model)
+        if !attachments.isEmpty { try c.encode(attachments, forKey: .attachments) }
     }
 }
 
@@ -112,7 +160,12 @@ public struct ConversationRecord: Codable, Sendable, Equatable, Identifiable {
         messages.append(message)
         updatedAt = message.timestamp
         if isAutoTitled, message.role == .user, messages.filter({ $0.role == .user }).count == 1 {
-            title = Self.autoTitle(from: message.content)
+            let trimmed = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                title = Self.autoTitle(from: trimmed)
+            } else if let firstImg = message.attachments.first {
+                title = Self.autoTitle(from: firstImg.displayName ?? "Image")
+            }
         }
     }
 
@@ -223,7 +276,45 @@ public final class ConversationStore: Sendable {
         return rec
     }
 
+    public var attachmentsDirectory: URL {
+        directory.appendingPathComponent("attachments", isDirectory: true)
+    }
+
+    public func attachmentURL(for attachment: ImageAttachment) -> URL {
+        attachmentsDirectory.appendingPathComponent(attachment.filename)
+    }
+
+    public func loadAttachmentData(for attachment: ImageAttachment) -> Data? {
+        try? Data(contentsOf: attachmentURL(for: attachment))
+    }
+
+    public func saveAttachment(data: Data, mimeType: String, width: Int, height: Int,
+                               displayName: String? = nil) throws -> ImageAttachment {
+        try FileManager.default.createDirectory(at: attachmentsDirectory, withIntermediateDirectories: true)
+        let id = UUID()
+        let ext: String
+        switch mimeType.lowercased() {
+        case "image/jpeg": ext = "jpg"
+        case "image/webp": ext = "webp"
+        case "image/gif": ext = "gif"
+        case "image/heic", "image/heif": ext = "heic"
+        case "image/tiff": ext = "tiff"
+        default: ext = "png"
+        }
+        let filename = "\(id.uuidString).\(ext)"
+        try data.write(to: attachmentsDirectory.appendingPathComponent(filename), options: .atomic)
+        return ImageAttachment(id: id, filename: filename, mimeType: mimeType, width: width, height: height,
+                               displayName: displayName)
+    }
+
     public func delete(id: UUID) throws {
+        if let rec = try? load(id: id) {
+            for msg in rec.messages {
+                for a in msg.attachments {
+                    try? FileManager.default.removeItem(at: attachmentURL(for: a))
+                }
+            }
+        }
         let u = url(for: id)
         if FileManager.default.fileExists(atPath: u.path) { try FileManager.default.removeItem(at: u) }
     }

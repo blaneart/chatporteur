@@ -128,4 +128,14 @@ enum Format {
         let g = Double(bytes) / 1e9
         return g >= 10 ? String(format: "%.0f GB", g) : String(format: "%.1f GB", g)
     }
+    /// Binary RAM size, e.g. `724 MiB`, `1.4 GiB`.
+    static func mem(_ bytes: Int) -> String {
+        let gib = Double(bytes) / Double(1 << 30)
+        if gib >= 1 { return String(format: "%.2f GiB", gib) }
+        return "\(Int((Double(bytes) / Double(1 << 20)).rounded())) MiB"
+    }
+    /// Compact token count label, e.g. `32k`, `128k`, `4096`.
+    static func contextTokens(_ tokens: Int) -> String {
+        tokens >= 1024 && tokens % 1024 == 0 ? "\(tokens / 1024)k" : "\(tokens)"
+    }
 }

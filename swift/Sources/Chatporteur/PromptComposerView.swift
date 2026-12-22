@@ -1,14 +1,111 @@
+import AppKit
 import ChatporteurAppCore
 import SwiftUI
+import UniformTypeIdentifiers
+
+@MainActor
+enum ImageAttachmentActions {
+    static let allowedTypes: [UTType] = [.png, .jpeg, .webP, .heic, .tiff, .gif, .bmp]
+    static let dropTypes: [UTType] = [.fileURL, .image, .png, .jpeg, .tiff]
+
+    static func pickImages(into state: AppState) {
+        guard state.supportsVision else {
+            state.errorBanner = "The selected model is text-only. Switch to Nano to attach images."
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.title = "Attach Images"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = allowedTypes
+        if panel.runModal() == .OK {
+            for url in panel.urls { state.addPendingImage(url: url) }
+        }
+    }
+
+    /// If the pasteboard has an image (or image file URL) and no plain text, attach it and return true.
+    @discardableResult
+    static func pasteImageIfPresent(into state: AppState) -> Bool {
+        let pb = NSPasteboard.general
+        // Let normal text paste win whenever plain text is on the clipboard (unless it's a Finder image file copy).
+        if let urls = pb.readObjects(forClasses: [NSURL.self],
+                                     options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           !urls.isEmpty {
+            let imageURLs = urls.filter { isImageFile($0) }
+            if !imageURLs.isEmpty {
+                for u in imageURLs { state.addPendingImage(url: u) }
+                return true
+            }
+        }
+        if let str = pb.string(forType: .string), !str.isEmpty { return false }
+        if let data = pb.data(forType: .png) {
+            state.addPendingImage(data: data, mimeType: "image/png", displayName: "Pasted image")
+            return true
+        }
+        if let tiff = pb.data(forType: .tiff),
+           let rep = NSBitmapImageRep(data: tiff),
+           let png = rep.representation(using: .png, properties: [:]) {
+            state.addPendingImage(data: png, mimeType: "image/png", displayName: "Pasted image")
+            return true
+        }
+        return false
+    }
+
+    static func handleDrop(providers: [NSItemProvider], into state: AppState) -> Bool {
+        guard !providers.isEmpty else { return false }
+        var accepted = false
+        for p in providers {
+            if p.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                accepted = true
+                p.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                    let url: URL?
+                    if let d = item as? Data { url = URL(dataRepresentation: d, relativeTo: nil) }
+                    else if let u = item as? URL { url = u }
+                    else if let s = item as? String { url = URL(string: s) }
+                    else { url = nil }
+                    guard let url, url.isFileURL else { return }
+                    Task { @MainActor in state.addPendingImage(url: url) }
+                }
+            } else if p.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                accepted = true
+                p.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+                    guard let data, !data.isEmpty else { return }
+                    Task { @MainActor in
+                        if let rep = NSBitmapImageRep(data: data),
+                           let png = rep.representation(using: .png, properties: [:]) {
+                            state.addPendingImage(data: png, mimeType: "image/png", displayName: "Dropped image")
+                        } else {
+                            state.addPendingImage(data: data, displayName: "Dropped image")
+                        }
+                    }
+                }
+            }
+        }
+        return accepted
+    }
+
+    private static func isImageFile(_ url: URL) -> Bool {
+        guard let t = UTType(filenameExtension: url.pathExtension) else { return false }
+        return t.conforms(to: .image)
+    }
+}
 
 struct PromptComposerView: View {
     @Environment(AppState.self) private var state
     @FocusState private var focused: Bool
+    @State private var pasteMonitor: Any?
 
     var body: some View {
         @Bindable var state = state
         VStack(spacing: 6) {
             VStack(alignment: .leading, spacing: 8) {
+                if !state.pendingAttachments.isEmpty {
+                    PendingAttachmentsStrip(attachments: state.pendingAttachments) { id in
+                        state.removePendingAttachment(id)
+                    }
+                }
+
                 ZStack(alignment: .topLeading) {
                     // invisible sizing text makes the editor grow with content
                     Text(state.composerText.isEmpty ? " " : state.composerText + " ")
@@ -39,8 +136,9 @@ struct PromptComposerView: View {
                 .frame(minHeight: 22, maxHeight: 200)
                 .fixedSize(horizontal: false, vertical: true)
 
-                HStack(spacing: 0) {
+                HStack(spacing: 6) {
                     EffortPill(selection: $state.reasoningEffort)
+                    attachButton
                     Spacer(minLength: 6)
                     if state.selectedConversation?.messages.isEmpty == false {
                         TabbyView(model: state.selectedModel, placement: .composer, thinking: state.isGenerating)
@@ -58,12 +156,46 @@ struct PromptComposerView: View {
         .padding(.horizontal, 24)
         .padding(.bottom, 18)
         .padding(.top, 4)
-        .onAppear { focused = true }
+        .onAppear {
+            focused = true
+            if pasteMonitor == nil {
+                pasteMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [state] event in
+                    let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                    if mods == .command, event.charactersIgnoringModifiers?.lowercased() == "v" {
+                        if ImageAttachmentActions.pasteImageIfPresent(into: state) { return nil }
+                    }
+                    return event
+                }
+            }
+        }
+        .onDisappear {
+            if let m = pasteMonitor { NSEvent.removeMonitor(m); pasteMonitor = nil }
+        }
+    }
+
+    private var attachButton: some View {
+        Button {
+            ImageAttachmentActions.pickImages(into: state)
+        } label: {
+            Image(systemName: "photo.badge.plus")
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(state.supportsVision ? Theme.ink.opacity(0.8) : .secondary.opacity(0.45))
+                .frame(width: 28, height: 28)
+                .background(RoundedRectangle(cornerRadius: 7).fill(Theme.soft))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!state.supportsVision || state.isGenerating)
+        .help(state.supportsVision
+              ? "Attach image (⇧⌘A) · Paste (⌘V) or drop images"
+              : "Flash is text-only — switch to Nano for vision")
     }
 
     private var placeholder: String {
         switch state.loadState {
-        case .ready: return "Ask Mistral anything…"
+        case .ready:
+            if !state.pendingAttachments.isEmpty { return "Ask about the attached image…" }
+            return state.supportsVision ? "Ask Mistral anything or drop an image…" : "Ask Mistral anything…"
         case .loading: return "Model is loading…"
         default: return "Load a model in the Inspector, then type a message…"
         }
@@ -112,5 +244,53 @@ struct EffortPill: View {
         .padding(2)
         .background(RoundedRectangle(cornerRadius: 6).fill(Theme.rail))
         .help("Reasoning effort")
+    }
+}
+
+private struct PendingAttachmentsStrip: View {
+    let attachments: [PendingImageAttachment]
+    let onRemove: (UUID) -> Void
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(attachments) { item in
+                    ZStack(alignment: .topTrailing) {
+                        VStack(spacing: 3) {
+                            Group {
+                                if let img = NSImage(data: item.input.data) {
+                                    Image(nsImage: img)
+                                        .resizable()
+                                        .scaledToFill()
+                                } else {
+                                    ZStack {
+                                        Theme.soft
+                                        Image(systemName: "photo").foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                            .frame(width: 60, height: 60)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.separator))
+
+                            Text("\(item.width)×\(item.height)")
+                                .font(.system(size: 9.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                        Button { onRemove(item.id) } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 14))
+                                .symbolRenderingMode(.palette)
+                                .foregroundStyle(.white, Color.black.opacity(0.75))
+                        }
+                        .buttonStyle(.plain)
+                        .offset(x: 5, y: -5)
+                        .help("Remove \(item.displayName)")
+                    }
+                    .padding(.top, 5)
+                    .padding(.trailing, 4)
+                }
+            }
+        }
     }
 }

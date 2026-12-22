@@ -174,11 +174,18 @@ struct TelemetrySection: View {
                 // phys_footprint omits file-backed zero-copy mmap weights; Metal's allocation count does not.
                 HUDMetricView(title: "GPU Allocated", value: Format.num(state.gpuAllocatedGiB, 2), unit: "GiB",
                               footnote: "Metal buffers incl. mmap")
+                let activeCtx = state.isDemoLoaded ? 2048 : (state.loadedConfiguration?.maxContext ?? state.maxContext)
                 HUDMetricView(title: "Context", value: m.map { "\($0.promptTokens + $0.generatedTokens)" } ?? "—",
-                              unit: "tok", footnote: "prompt + generated")
+                              unit: "tok", footnote: "of \(Format.contextTokens(activeCtx)) (prompt + gen)")
                 HUDMetricView(title: "Prefix Cache", value: m.map { "\($0.cachedPrefixTokens ?? 0)" } ?? "—", unit: "tok",
                               tint: (m?.cachedPrefixTokens ?? 0) > 0 ? .green : .secondary,
                               footnote: state.usePrefixCache ? "reused, not re-prefilled" : "off")
+                if let vms = m?.visionEncodeMilliseconds, vms > 0 {
+                    let count = m?.imageCount ?? 1
+                    HUDMetricView(title: "Vision Encode", value: Format.num(vms, 0), unit: "ms",
+                                  tint: Theme.accentText,
+                                  footnote: count == 1 ? "1 image (Pixtral)" : "\(count) images (Pixtral)")
+                }
             }
             if state.isStreamingActive, let s, s.enabled {
                 VStack(alignment: .leading, spacing: 6) {
@@ -219,6 +226,13 @@ struct RuntimeSection: View {
             HStack {
                 StatusDot(color: state.loadState.dotColor, pulsing: state.loadState.isLoading)
                 Text(state.selectedModel.name).fontWeight(.semibold)
+                if state.supportsVision {
+                    Text("Vision")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Theme.accentText)
+                        .padding(.horizontal, 5).padding(.vertical, 1.5)
+                        .background(Capsule().fill(Theme.ember.opacity(0.14)))
+                }
                 Spacer()
                 Text("\(state.selectedModel.activeParameters) active").foregroundStyle(.secondary)
             }
@@ -236,6 +250,7 @@ struct RuntimeSection: View {
             PathField(title: "Model folder", path: $state.modelPath, placeholder: "Choose \(state.selectedModel.label) weights")
                 .disabled(!state.canSwitchModels)
             if !state.needsModelFolder {
+                ContextWindowControl()
                 NVMeStreamingControls()
             }
             if state.needsReload {
@@ -403,6 +418,37 @@ struct APIServerSection: View {
     }
 }
 
+/// Load-time KV-cache context window selector (`8k`..`128k`).
+struct ContextWindowControl: View {
+    @Environment(AppState.self) private var state
+
+    var body: some View {
+        @Bindable var state = state
+        let options: [Int] = {
+            var list = AppState.contextWindowOptions
+            if !list.contains(state.maxContext) { list.append(state.maxContext); list.sort() }
+            return list
+        }()
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("Context window").font(.system(size: 12))
+                Spacer()
+                Text("~\(Format.mem(state.estimatedKVCacheBytes)) KV")
+                    .font(.system(size: 10.5)).monospacedDigit().foregroundStyle(.secondary)
+            }
+            Picker("Context window", selection: $state.maxContext) {
+                ForEach(options, id: \.self) { n in
+                    Text(Format.contextTokens(n)).tag(n)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.small)
+            .disabled(state.loadState.isLoading)
+        }
+    }
+}
+
 /// NVMe Expert Streaming (LFRU): toggle, RAM budget, packed-cache status, packer and cache folder. Both backends.
 struct NVMeStreamingControls: View {
     @Environment(AppState.self) private var state
@@ -424,7 +470,7 @@ struct NVMeStreamingControls: View {
             if state.useNVMeStreaming {
                 budgetSlider
                 cacheBadge
-                packControls
+                if state.selectedModel == .nano { packControls }
                 DisclosureGroup(isExpanded: $showFolder) {
                     PathField(title: "Cache folder (empty = Application Support)", path: $state.packedExpertsPath,
                               placeholder: state.resolvedPackedExpertsPath)
@@ -455,7 +501,9 @@ struct NVMeStreamingControls: View {
                 .font(.system(size: 10)).foregroundStyle(.tertiary).monospacedDigit()
             if let fp = state.packedCacheStatus?.estimatedFootprintBytes, fp > 0,
                Double(fp) > state.ramBudgetGB * 1_073_741_824 {
-                Text("Est. \(Format.gb(fp)) with this pack — pack more layers to reach the target")
+                Text(state.packedCacheStatus?.budgetFeasible == false
+                     ? "Budget too small: minimum 16 hot slots per layer plus cold cache and runtime headroom needs about \(Format.gb(fp))"
+                     : "Est. \(Format.gb(fp)) with this pack — pack more layers to reach the target")
                     .font(.system(size: 10)).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -468,8 +516,10 @@ struct NVMeStreamingControls: View {
                       systemImage: "checkmark.circle.fill")
                     .foregroundStyle(.green).lineLimit(1).minimumScaleFactor(0.8)
                 Spacer(minLength: 4)
-                Button("Delete Cache", role: .destructive) { state.deletePackedCache() }
-                    .controlSize(.mini).disabled(state.isPacking)
+                if state.selectedModel == .nano {
+                    Button("Delete Cache", role: .destructive) { state.deletePackedCache() }
+                        .controlSize(.mini).disabled(state.isPacking || state.loadState.isLoading)
+                }
             }
             .font(.system(size: 11, weight: .medium))
         } else {
@@ -504,7 +554,7 @@ struct NVMeStreamingControls: View {
             }
             if let st = state.packedCacheStatus, st.estimatedFullBytes > 0, st.totalMoELayerCount > 0 {
                 let n = state.nvmePackScope.layers(from: Array(0..<st.totalMoELayerCount)).count
-                Text("Writes ~\(Format.gb(st.estimatedFullBytes / Int64(st.totalMoELayerCount) * Int64(n))) to disk · RAM stays bounded")
+                Text("Writes ~\(Format.gb(Int64(Double(st.estimatedFullBytes) * Double(n) / Double(st.totalMoELayerCount)))) to disk · RAM stays bounded")
                     .font(.system(size: 10)).foregroundStyle(.tertiary)
             }
             if case .failed(let e) = state.packState {
@@ -569,21 +619,53 @@ struct SamplingSection: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack {
+                    Text("Top-p").font(.system(size: 12))
+                    Spacer()
+                    Text(state.temperature == 0 ? "greedy" : Format.num(state.topP, 2))
+                        .font(.system(size: 11.5)).monospacedDigit().foregroundStyle(.secondary)
+                }
+                Slider(value: $state.topP, in: 0.1...1.0, step: 0.05)
+                    .disabled(state.temperature == 0)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack {
+                    Text("Repetition penalty").font(.system(size: 12))
+                    Spacer()
+                    Text(state.repetitionPenalty <= 1.001 ? "off" : "\(Format.num(state.repetitionPenalty, 2))×")
+                        .font(.system(size: 11.5)).monospacedDigit().foregroundStyle(.secondary)
+                }
+                Slider(value: $state.repetitionPenalty, in: 1.0...1.5, step: 0.02)
+            }
+
+            let maxTokUpper = max(64, state.maxContext)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack {
                     Text("Max tokens").font(.system(size: 12))
                     Spacer()
-                    Stepper(value: $state.maxTokens, in: 16...32768, step: 128) {
+                    Stepper(value: $state.maxTokens, in: 16...max(maxTokUpper, state.maxTokens), step: 128) {
                         Text("\(state.maxTokens)").font(.system(size: 11.5)).monospacedDigit()
                     }
                     .controlSize(.small)
                 }
-                Slider(value: Binding(get: { Double(state.maxTokens) }, set: { state.maxTokens = Int($0) }),
-                       in: 64...8192, step: 64)
+                Slider(value: Binding(get: { min(max(Double(state.maxTokens), 64), Double(maxTokUpper)) },
+                                      set: { state.maxTokens = Int($0) }),
+                       in: 64...Double(maxTokUpper), step: 64)
             }
+
+            Toggle(isOn: $state.loopBreaker) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Loop breaker").font(.system(size: 12))
+                    Text("Detects verbatim cycles & escapes [THINK] spirals (zero cost when idle)")
+                        .font(.system(size: 10)).foregroundStyle(.tertiary)
+                }
+            }
+            .toggleStyle(.switch).controlSize(.small)
 
             Toggle(isOn: $state.speculativeEnabled) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Speculative MTP + PLD").font(.system(size: 12))
-                    Text("Exact greedy speculation; disabled when temperature > 0")
+                    Text("Exact speculation for both greedy and sampled decode")
                         .font(.system(size: 10)).foregroundStyle(.tertiary)
                 }
             }
@@ -612,7 +694,7 @@ struct SamplingSection: View {
     }
 }
 
-/// Runtime settings apply to the next request. Flash Turbo can change greedy output.
+/// Runtime settings apply to the next request. All of them are meant to leave greedy output unchanged.
 struct OptimizationsSection: View {
     @Environment(AppState.self) private var state
 
@@ -638,11 +720,8 @@ struct OptimizationsSection: View {
             OptimizationToggle(title: "Eagle-2 Tree MTP",
                                subtitle: "Verify MTP #2 candidate alongside main chain (100% exact greedy)",
                                isOn: $state.treeMTP)
-            Divider().padding(.vertical, 2)
-            OptimizationToggle(title: "Flash Turbo (experimental)",
-                               subtitle: "Favors experts already in memory to reduce SSD reads. This can change the answer, even at temperature zero.",
-                               isOn: $state.flashTurbo)
             if state.temperature > 0 || !state.speculativeEnabled {
+                Divider().padding(.vertical, 2)
                 Text("Speculative drafting (draft head, PLD, adaptive MTP) runs only with greedy speculative decoding.")
                     .font(.system(size: 10)).foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)

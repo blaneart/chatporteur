@@ -3,7 +3,7 @@ import Metal
 
 public struct EngineOptions: Sendable {
     /// KV-cache capacity in tokens.
-    public var maxContext: Int = 8192
+    public var maxContext: Int = 32_768
     /// Scratch rows = widest verify block (anchor + up to 31 PLD drafts). Activation scratch is tiny
     /// (32 x 3072 x 4 B per buffer); GDP rollback for blocks wider than `historyRows` uses snapshot + replay,
     /// so this does not scale the 786 KB-per-row GDP history.
@@ -106,24 +106,24 @@ final class GPUSession {
         encodingActive = true
     }
 
-    private func flush() throws {
+    private func flush(midSync: Bool = false) throws {
         if encodingActive {
             encodingActive = false
             ke.encoder.endEncoding()
         }
-        MetalContext.commitAndWait(cb, lowLatency: lowLatency)
+        MetalContext.commitAndWait(cb, lowLatency: lowLatency, kind: midSync ? .midSync : .sessionEnd)
         try collectInFlight()
         if let e = cb.error { throw MetalError.commandBuffer("\(e)") }
         gpuSeconds += max(0, cb.gpuEndTime - cb.gpuStartTime)
     }
 
     func sync() throws {
-        try flush()
+        try flush(midSync: true)
         (cb, ke) = try Self.make(ctx, lowLatency, qmvMaxRows, fastQMV, useTiledQMM, halfQ4Math)
         encodingActive = true
     }
 
-    func end() throws { try flush() }
+    func end() throws { try flush(midSync: false) }
 
     deinit {
         if encodingActive { ke.encoder.endEncoding() }
@@ -147,6 +147,61 @@ final class FastDraftHead {
         self.nCand = nCand; self.draftVocabLimit = draftVocabLimit; self.draftNCand = draftNCand
         self.maxExtraCands = maxExtraCands; self.weight = weight; self.scales = scales; self.biases = biases
         self.cand = cand; self.draftCand = draftCand; self.buildSeconds = buildSeconds
+    }
+}
+
+/// Mathematically certified 4-bit AMX screening + exact FP32 Q8/Q4 rescoring head (100% provably bit-exact greedy).
+/// Kept separate from `FastDraftHead` so MTP drafting and residency tests remain isolated.
+final class CertifiedVerifyHead {
+    let srcBits, vocab, maxCands: Int
+    let hasMean: Bool
+    let muNorm: Float
+    let weight, scales, biases, mu: MTLBuffer?
+    let errEff, ubBuf, candBuf, metaBuf: MTLBuffer
+    let buildSeconds: Double
+    var pinnedBuffers: [MTLBuffer] { [weight, scales, biases, mu, errEff].compactMap { $0 } }
+    var bytes: Int {
+        ([weight, scales, biases, mu].compactMap { $0 } + [errEff, ubBuf, candBuf, metaBuf]).reduce(0) { $0 + $1.length }
+    }
+
+    init(srcBits: Int, vocab: Int, maxCands: Int, hasMean: Bool, muNorm: Float,
+         weight: MTLBuffer?, scales: MTLBuffer?, biases: MTLBuffer?, mu: MTLBuffer?,
+         errEff: MTLBuffer, ubBuf: MTLBuffer, candBuf: MTLBuffer, metaBuf: MTLBuffer,
+         buildSeconds: Double) {
+        self.srcBits = srcBits; self.vocab = vocab; self.maxCands = maxCands
+        self.hasMean = hasMean; self.muNorm = muNorm
+        self.weight = weight; self.scales = scales; self.biases = biases; self.mu = mu
+        self.errEff = errEff; self.ubBuf = ubBuf; self.candBuf = candBuf; self.metaBuf = metaBuf
+        self.buildSeconds = buildSeconds
+    }
+}
+
+/// Settings that can change the hidden/KV/recurrent state produced by a prefix.
+/// Decode-only choices (sampling, MTP depth, PLD, scheduling) intentionally do not participate.
+struct PrefixStateProfile: Equatable {
+    let fastMoEKernel: Bool
+    let fastHalfMath: Bool
+    let routerTopP: Float
+    let routerMinK: Int
+    let routerMaxK: Int
+    let promptExpertFloor: Int
+    let expertCacheBias: Float
+    let expertCacheExactTopJ: Int
+    let expertCacheRefreshEvery: Int
+    let expertBlockBias: Float
+    let expertBlockExactJ: Int
+    let denseShadowSharedBits: Int
+    let denseShadowGDPBits: Int
+
+    init(_ o: GenerationOptions) {
+        fastMoEKernel = o.fastMoEKernel
+        fastHalfMath = o.fastHalfMath
+        routerTopP = o.routerTopP; routerMinK = o.routerMinK; routerMaxK = o.routerMaxK
+        promptExpertFloor = o.promptExpertFloor
+        expertCacheBias = o.expertCacheBias; expertCacheExactTopJ = o.expertCacheExactTopJ
+        expertCacheRefreshEvery = o.expertCacheRefreshEvery
+        expertBlockBias = o.expertBlockBias; expertBlockExactJ = o.expertBlockExactJ
+        denseShadowSharedBits = o.denseShadowSharedBits; denseShadowGDPBits = o.denseShadowGDPBits
     }
 }
 
@@ -222,12 +277,13 @@ public final class MistralEngine: @unchecked Sendable {
     struct Scratch {
         let tokens, mtpTokens, streams, h, mixIn, shortIn, ffnIn, mixOut, ffnOut, hidden: MTLBuffer
         let gdpQKVG, gdpDB, gdpConvOut, gdpY, gdpNormed: MTLBuffer
-        let mqaQKV, mqaAttn, idxNormed, idxQ, idxW, idxScores, sel: MTLBuffer
+        let mqaQKV, mqaAttn, mqaSplitO, mqaSplitM, mqaSplitL, idxNormed, idxQ, idxW, idxScores, sel: MTLBuffer
         let denseH, moeLogits, moeIds, moeW, moeSlotIds, routedIn, routedRot, moeH, routedOut, routedNormed, sharedH: MTLBuffer
         let partMax, partIdx, partSum, outIdx, outProb, logits: MTLBuffer
         let verifyCand, lmHeadGroups, draftLogits: MTLBuffer
-        let moeGroup, moePart: MTLBuffer
+        let moeGroup, moePart, routerStats: MTLBuffer
         let mtpE, mtpCat, mtpX, mtpResid, mtpTmp, mtpOut, mtpPrev, mtpRootPrev: MTLBuffer
+        let visionRowMap, mtpVisionRowMap: MTLBuffer
     }
 
     // MARK: Properties
@@ -268,30 +324,52 @@ public final class MistralEngine: @unchecked Sendable {
     var lowLatency = false
     var useFastDraftHead = false
     var useFastVerifyHead = false
+    var useCertifiedVerifyHead = true
     var fastHalfMath = false
     var asyncExpertOverlap = true
     var routerTopP: Float = 1.0
     var routerMinK: Int = 10
     var routerMaxK: Int = 0
+    var promptExpertFloor: Int = 0
     var expertCacheBias: Float = 0.0
     var expertCacheExactTopJ: Int = 3
     var expertBlockBias: Float = 0.0
     var expertBlockExactJ: Int = 2
     var allowZeroSyncResident: Bool = false
+    /// Allows zero-sync RAM-only Turbo drafting at `warmFraction >= 0.55` during exact self-speculation
+    /// (decoding with `--zero-sync` alone keeps the stricter `isCacheWarm` 80% threshold).
+    var allowPartialResidentDraft: Bool = false
     var prefillForcePromote: Bool = false
     var softRefreshActive: Bool = false
-    /// Accepted-prefix length of a wide verify block whose GDP state must still be replayed on the GPU.
-    private var pendingReplayRows: Int?
-    /// History row index (`keep - 1`) to restore from `g.history` -> `g.state` on the GPU before the next trunk pass.
+    /// Specific MoE layer indices scheduled for selective async soft-refresh on the current decode round.
+    var refreshLayers: Set<Int> = []
+    /// When true, `refreshLayers` run exact full top-K routing (used on `T = 1` starved-row healing retries).
+    var starveExactRefresh: Bool = false
+    /// Bitmask of MoE layer indices that actually executed zero-sync resident routing (and wrote `routerStats`) in the last forward.
+    var zeroSyncRanMask: UInt64 = 0
+    /// Prefill chunk counter in Turbo mode (`expertCacheBias < 0`) so LFRU heat decays smoothly across topic shifts
+    /// even though zero-sync decode skips `cache.access` (preventing `decayInterval = 512` from never firing).
+    private var turboPrefillChunks: Int = 0
+    /// Which of `(g.state, g.snapshot)` currently holds the committed state (`0 = state, 1 = snapshot`).
+    /// The other buffer holds the pre-block (linear) or post-t0 (tree) checkpoint.
+    private var activeGDPBuf: Int = 0
+    /// Which half of `g.wideConvOut` / `g.wideDB` (`0` = rows `0..<half`, `1` = rows `half..<2*half`) holds the last captured block.
+    private var activeWideBank: Int = 0
+    /// Pending GDP replay from `gdpSnap(g)` over `wideConvOut/wideDB[activeWideBank][startRow ..< startRow + count]`.
+    private var pendingGDPReplay: (startRow: Int, count: Int)?
+    /// History row index (`keep - 1`) to restore from `g.history` -> `gdpState(g)` on the GPU before the next trunk pass.
     private var pendingHistoryRow: Int?
     /// Accepted-prefix `keep` count for deferred GPU `convState` restore (0-CPU-stall rollback!).
     private var pendingConvKeep: Int?
     private var pendingConvBranchStart: Int = 1
-    /// Accepted-branch replay after a 2-branch tree verify round (replays `count` rows from `startRow` starting at post-t0 snapshot).
-    private var pendingTreeReplay: (startRow: Int, count: Int)?
     /// When branch B wins a 2-branch tree verify round, compact its accepted KV rows from `base + srcOff` -> `base + 1`.
     private var pendingMQATreeCopy: (base: Int, srcOff: Int, count: Int)?
     private(set) var fastHead: FastDraftHead?
+    private(set) var certifiedHead: CertifiedVerifyHead?
+    /// Lazily allocated multi-row logits buffer (`<= verifyLogitsMaxRows * vocabSize * 4` B) for speculative sampling
+    /// and repetition-penalized verify rounds.
+    private var verifyLogitsBuffer: MTLBuffer?
+    private static let verifyLogitsMaxRows = 8
     private let lmHeadColEnergy: MTLBuffer?
     private var fastHeadExtraCount: Int = 0
     private var fastHeadExtraSet = Set<Int>()
@@ -302,16 +380,38 @@ public final class MistralEngine: @unchecked Sendable {
     private var shadowSharedW2: [Int: Linear] = [:]
     private var shadowGDPWqkvg: [Int: Linear] = [:]
     private var shadowBuffers: [MTLBuffer] = []
+    /// Gates whether loaded dense shadows are active in the current forward pass (false during exact self-spec verify).
+    private var useDenseShadows = true
+    /// Lazily allocated GPU checkpoint buffers for exact GDP state during Resident-Expert Self-Speculation (~58 MB on 422B).
+    private var selfSpecStateBuf: MTLBuffer?
+    private var selfSpecConvBuf: MTLBuffer?
+    /// Active Turbo-guided speculative NVMe prefetcher during a self-speculation verify round (nil otherwise).
+    private var selfSpecPrefetcher: SelfSpecPrefetcher?
+    private var activePrefetcher: SelfSpecPrefetcher?
     /// Tests only: replaces prompt-lookup proposals with `(generatedCount, maxDrafts) -> drafts` (still verified).
     var testDraftProvider: ((Int, Int) -> [Int])?
+    /// Tests only: runs inside each self-speculation draft pass, after the prefetcher started; may throw.
+    var testSelfSpecDraftFault: (() throws -> Void)?
+    /// Tests only: the background prefetcher still has a live worker.
+    var isSelfSpecPrefetcherRunning: Bool { selfSpecPrefetcher?.isRunning ?? false }
 
     /// Tokens currently in the main KV / recurrent state.
     public internal(set) var position = 0
     private(set) var mtpPosition = 0
     /// Exact token sequence held by the live GPU state (`count == position`); empty = unknown / invalid.
     private(set) var liveTokens: [Int] = []
+    /// Media spans embedded inside `liveTokens` (empty for text-only conversations).
+    private(set) var liveMediaSpans: [MediaSpan] = []
+    /// Optional streaming Pixtral vision encoder + multimodal projector (nil for text-only checkpoints like Flash).
+    public let visionEncoder: PixtralVisionEncoder?
+    /// Transient GPU buffer holding encoded vision embeddings during multimodal prefill.
+    private var activeVisionEmbeds: MTLBuffer?
+    /// Prompt position -> row index inside `activeVisionEmbeds`.
+    private var activeVisionPosMap: [Int: Int] = [:]
     /// The MTP KV cache tracks `liveTokens` (rows `< mtpPosition` fed; the rest pending in `scratch.hidden[0...]`).
     private var liveMTPAligned = false
+    /// Profile that produced `liveTokens` and every pooled prefix snapshot. Nil means the state provenance is unknown.
+    private var livePrefixStateProfile: PrefixStateProfile?
     /// CPU snapshots for multi-turn / multi-chat prefix reuse (see `HotSessionCache.swift`).
     public let sessionPool: HotSessionPool
     private let generationLock = NSLock()
@@ -319,6 +419,7 @@ public final class MistralEngine: @unchecked Sendable {
     private var gpuSecondsTotal = 0.0
 
     public var hasMTP: Bool { mtp != nil }
+    public var supportsVision: Bool { visionEncoder != nil }
 
     /// Where the checkpoint weights live in unified memory.
     public struct WeightMemory: Sendable, Equatable {
@@ -358,12 +459,6 @@ public final class MistralEngine: @unchecked Sendable {
     /// LFRU slabs replace them, so resident memory drops by (almost) their full size.
     public static func load(reader: SafetensorsReader, config cfg: MistralModelConfig, tokenizer tok: TekkenTokenizer? = nil,
                             options: EngineOptions = EngineOptions(), context ctx: MetalContext) throws -> MistralEngine {
-        if let dir = options.packedExpertsDirectory {
-            reader.exclude(PackedExperts.streamedTensorNames(try PackedManifest.load(directory: dir)))
-        }
-        // MLX writes unpadded headers, so most real tensors are misaligned for GPU loads: copy those up front
-        // in parallel (Apple GPUs silently read wrong bytes through misaligned bindings).
-        try reader.prefetchAlignedCopies(context: ctx) { name in options.loadMTP || !name.hasPrefix("mtp.") }
         return try MistralEngine(config: cfg, weights: SafetensorsWeightStore(reader: reader, context: ctx),
                                  tokenizer: tok, options: options, context: ctx)
     }
@@ -377,7 +472,6 @@ public final class MistralEngine: @unchecked Sendable {
         self.weights = weights
         self.specs = config.layerSpecs
         self.maxRows = max(1, min(32, options.maxBatchRows))
-        self.chunkRows = max(1, min(options.packedExpertsDirectory == nil ? 32 : 8, options.prefillChunkRows, maxRows))
         self.historyRows = max(0, min(options.historyRows, maxRows))
         self.eps = config.rmsNormEps
         self.sessionPool = HotSessionPool(maxSessionSlots: options.sessionSlots)
@@ -387,19 +481,24 @@ public final class MistralEngine: @unchecked Sendable {
         let D = config.hiddenSize
         let maxCtx = options.maxContext
 
-        func f32(_ name: String) throws -> BufferRef {
-            BufferRef(try ctx.makeBuffer(array: try w.floats(name), label: name))
+        func f32(_ name: String, transform: ((Float) -> Float)? = nil) throws -> BufferRef {
+            let vals = try w.floats(name)
+            return BufferRef(try ctx.makeBuffer(array: transform.map { vals.map($0) } ?? vals, label: name))
         }
-        func optF32(_ name: String) throws -> BufferRef? { w.has(name) ? try f32(name) : nil }
+        func optF32(_ name: String, transform: ((Float) -> Float)? = nil) throws -> BufferRef? {
+            w.has(name) ? try f32(name, transform: transform) : nil
+        }
         func lin(_ name: String) throws -> Linear { try Linear.load(w, name, context: ctx) }
         func zeros(_ n: Int, _ label: String) throws -> MTLBuffer {
             let b = try ctx.makeBuffer(length: n * 4, label: label)
             memset(b.contents(), 0, b.length)
             return b
         }
+        let maxForget = config.wideResidualMaxForget
         func wideRes(_ p: String) throws -> WideRes {
-            WideRes(read: try f32("\(p).read_logit"), write: try f32("\(p).write_logit"),
-                    retention: try f32("\(p).retention_logit"))
+            WideRes(read: try f32("\(p).read_logit") { 1.0 / (1.0 + expf(-$0)) },
+                    write: try f32("\(p).write_logit") { 2.0 / (1.0 + expf(-$0)) },
+                    retention: try f32("\(p).retention_logit") { 1.0 - maxForget / (1.0 + expf($0)) })
         }
 
         var streamer: PreadExpertStreamer?
@@ -408,28 +507,27 @@ public final class MistralEngine: @unchecked Sendable {
         }
         self.streamer = streamer
         let allOqh2 = streamer.map { !$0.manifest.layers.isEmpty && $0.manifest.layers.values.allSatisfy { $0.mode == "oqh2" } } ?? false
+        let streamerChunkCap = (streamer == nil || allOqh2) ? 32 : 8
+        self.chunkRows = max(1, min(streamerChunkCap, options.prefillChunkRows, maxRows))
         let useSharedCold = options.sharedColdSlab && allOqh2
         let coldSlots: Int
         if let cs = options.coldSlots {
             coldSlots = cs
         } else if useSharedCold {
-            // Single shared slab: 64 slots = ~354 MB total (vs 3.9 GiB for 36 per-layer slabs!)
-            coldSlots = max(config.numExpertsPerTok * 6, 64)
+            coldSlots = PackedExperts.sharedColdSlots(config: config)
         } else if let st = streamer {
             coldSlots = PackedExperts.defaultColdSlots(config: config, manifest: st.manifest, maxRows: maxRows)
         } else {
             coldSlots = config.numExpertsPerTok * max(1, min(8, maxRows))
         }
         var sharedCold: SharedColdSlab? = nil
-        if useSharedCold, let st = streamer {
-            let maxRec = st.manifest.layers.values.map(\.recordBytes).max() ?? PackedExperts.pageSize
-            sharedCold = try SharedColdSlab(context: ctx, recordBytes: maxRec, slots: coldSlots)
-        }
-        self.sharedColdSlab = sharedCold
 
         var hotSlotsByLayer: [Int: Int] = [:]
         var avgHotSlots = options.hotSlots
-        if let st = streamer, let rawBudget = options.ramBudgetGB, rawBudget > 0 {
+        if let st = streamer, let rawBudget = options.ramBudgetGB {
+            guard rawBudget.isFinite, rawBudget > 0, options.earlyLayerBoost.isFinite, options.earlyLayerBoost > 0 else {
+                throw MetalError.unsupported("RAM budget and early-layer boost must be positive finite numbers.")
+            }
             // Never exceed macOS Metal's recommended GPU working set (leaves 2 GiB headroom for KV/scratch/WindowServer
             // so MTLCommandBuffer never hits kIOGPUCommandBufferCallbackErrorOutOfMemory).
             let maxSafeGiB = max(8.0, Double(ctx.device.recommendedMaxWorkingSetSize) / 1_073_741_824.0 - 2.0)
@@ -440,14 +538,29 @@ public final class MistralEngine: @unchecked Sendable {
                       let (dt, shape) = w.tensorShape(n) else { return acc }
                 return acc + shape.reduce(1, *) * dt.byteSize
             }
-            hotSlotsByLayer = PackedExperts.planPerLayerHotSlots(
+            let willLoadMTP = options.loadMTP && config.mtp != nil && w.has("mtp.eagle_linear.weight")
+            let kvBytes = config.kvCacheBytes(maxContext: maxCtx, includeMTP: willLoadMTP, maxRows: maxRows)
+            let headroom = PackedExperts.headroomBytes(forKVCacheBytes: kvBytes)
+            guard let plan = PackedExperts.feasiblePerLayerHotSlots(
                 ramBudgetGB: budget, config: config, manifest: st.manifest,
                 nonStreamedBytes: nonStreamed, coldSlots: coldSlots,
-                sharedColdSlab: useSharedCold, earlyBoost: options.earlyLayerBoost)
+                sharedColdSlab: useSharedCold, earlyBoost: options.earlyLayerBoost,
+                headroomBytes: headroom) else { throw PackedExperts.InfeasibleRAMBudget(budgetGiB: budget) }
+            hotSlotsByLayer = plan
             if !hotSlotsByLayer.isEmpty {
                 avgHotSlots = hotSlotsByLayer.values.reduce(0, +) / hotSlotsByLayer.count
             }
         }
+        // Validate the plan before copying any weights or allocating the staging slab.
+        if let store = w as? SafetensorsWeightStore {
+            if let st = streamer { store.reader.exclude(PackedExperts.streamedTensorNames(st.manifest)) }
+            try store.reader.prefetchAlignedCopies(context: ctx) { name in options.loadMTP || !name.hasPrefix("mtp.") }
+        }
+        if useSharedCold, let st = streamer {
+            let maxRec = st.manifest.layers.values.map(\.recordBytes).max() ?? PackedExperts.pageSize
+            sharedCold = try SharedColdSlab(context: ctx, recordBytes: maxRec, slots: coldSlots)
+        }
+        self.sharedColdSlab = sharedCold
         self.plannedHotSlots = streamer == nil ? 0 : avgHotSlots
         self.plannedColdSlots = streamer == nil ? 0 : coldSlots
 
@@ -517,7 +630,7 @@ public final class MistralEngine: @unchecked Sendable {
                                  w2: (try w.bufferRef("\(sw).w2.weight"), try w.bufferRef("\(sw).w2.scales", alignment: 1)),
                                  w1S: (w1s[1] * w1s[2], s1s[1] * s1s[2]), w2S: (w2s[1] * w2s[2], s2s[1] * s2s[2]))
             }
-            return MoELayer(shortcutRead: wideShortcut ? try optF32("\(p).mlp.shortcut_wide_residual.read_logit") : nil,
+            return MoELayer(shortcutRead: wideShortcut ? try optF32("\(p).mlp.shortcut_wide_residual.read_logit") { 1.0 / (1.0 + expf(-$0)) } : nil,
                             shortcutNorm: try optF32("\(p).mlp.shortcut_norm.weight"),
                             gate: try lin("\(p).mlp.gate"), routerBias: try optF32("\(p).mlp.router_biases"),
                             down: try lin("\(p).mlp.routed_expert_down_proj"), up: try lin("\(p).mlp.routed_expert_up_proj"),
@@ -547,9 +660,9 @@ public final class MistralEngine: @unchecked Sendable {
                                history: try zeros(max(1, historyRows * stateN), "\(p).gdp_hist"),
                                convBackup: try zeros(max(1, K - 1) * C, "\(p).conv_backup"),
                                convInputSave: try zeros(maxRows * C, "\(p).conv_in"),
-                               snapshot: try zeros(maxRows > historyRows ? stateN : 1, "\(p).gdp_snap"),
-                               wideConvOut: try zeros(maxRows > historyRows ? maxRows * C : 1, "\(p).gdp_wide_conv"),
-                               wideDB: try zeros(maxRows > historyRows ? maxRows * config.gdpDecayBetaDim : 1, "\(p).gdp_wide_db"))
+                               snapshot: try zeros(stateN, "\(p).gdp_snap"),
+                               wideConvOut: try zeros(maxRows * C, "\(p).gdp_wide_conv"),
+                               wideDB: try zeros(maxRows * config.gdpDecayBetaDim, "\(p).gdp_wide_db"))
             } else {
                 mq = try mqa(p, hasIndexer: spec.hasIndexer, sparse: spec.useSparse, topK: config.indexTopk,
                              heads: config.indexNHeads, dim: config.indexHeadDim, ieps: config.indexerNormEps)
@@ -568,7 +681,7 @@ public final class MistralEngine: @unchecked Sendable {
         embed = try lin("model.embed_tokens")
         head = config.tieWordEmbeddings || !w.has("lm_head.weight") ? embed : try lin("lm_head")
         finalNorm = try f32("model.norm.weight")
-        readout = try f32("model.wide_residual_readout.read_logit")
+        readout = try f32("model.wide_residual_readout.read_logit") { 1.0 / (1.0 + expf(-$0)) }
 
         // MTP head
         if options.loadMTP, let m = config.mtp, w.has("mtp.eagle_linear.weight") {
@@ -593,7 +706,11 @@ public final class MistralEngine: @unchecked Sendable {
         let bitsList = [4, 6, 8]
         let maxParts = bitsList.map { KernelEncoder.lmHeadPartitions(vocab: config.vocabSize, bits: $0, m: 2, passes: options.lmHeadPasses) }.max()!
         let maxParts1 = bitsList.map { KernelEncoder.lmHeadPartitions(vocab: config.vocabSize, bits: $0, m: 1, passes: options.lmHeadPasses) }.max()!
-        let partsN = max(maxParts * 8, maxParts1, 4096)
+        let certPasses = max(16, options.lmHeadPasses)
+        let certParts = ((config.vocabSize + 16 * certPasses - 1) / (16 * certPasses)) * 8
+        let partsN = max(maxParts * 8, maxParts1, certParts, 4096)
+        let mqaSplitCap = (config.numAttentionHeads >= 16 && config.headDim == 256 && config.vHeadDim == 256)
+            ? (3 * config.numAttentionHeads * 16) : 1
         func b(_ n: Int, _ l: String) throws -> MTLBuffer { try zeros(max(1, n), "scratch.\(l)") }
         scratch = Scratch(
             tokens: try b(R, "tokens"), mtpTokens: try b(R, "mtpTokens"), streams: try b(R * S * D, "streams"),
@@ -604,6 +721,8 @@ public final class MistralEngine: @unchecked Sendable {
             gdpConvOut: try b(R * config.gdpConvDim, "gdpConv"), gdpY: try b(R * config.gdpOutDim, "gdpY"),
             gdpNormed: try b(R * config.gdpOutDim, "gdpNormed"),
             mqaQKV: try b(R * config.mqaQKVSize, "mqaQKV"), mqaAttn: try b(R * config.numAttentionHeads * config.vHeadDim, "mqaAttn"),
+            mqaSplitO: try b(mqaSplitCap * 256, "mqaSplitO"), mqaSplitM: try b(mqaSplitCap, "mqaSplitM"),
+            mqaSplitL: try b(mqaSplitCap, "mqaSplitL"),
             idxNormed: try b(R * D, "idxNormed"), idxQ: try b(R * idxQ, "idxQ"),
             idxW: try b(R * max(8, config.indexNHeads, config.mtp?.dsaHeads ?? 8), "idxW"),
             idxScores: try b(R * maxCtx, "idxScores"), sel: try b(R * maxIdxTop, "sel"),
@@ -618,10 +737,17 @@ public final class MistralEngine: @unchecked Sendable {
             verifyCand: try b(8 * 4096, "verifyCand"), lmHeadGroups: try b(128, "lmHeadGroups"), draftLogits: try b(R, "draftLogits"),
             moeGroup: try b(MoEGroupTable.byteCount(maxSlots: R * kTop, maxTok: R) / 4 + 1, "moeGroup"),
             moePart: try b(R * kTop * config.moeLatentSize, "moePart"),
+            routerStats: try zeros(max(1, config.numHiddenLayers) * 192, "routerStats"),
             mtpE: try b(R * D, "mtpE"), mtpCat: try b(R * 2 * D, "mtpCat"), mtpX: try b(R * D, "mtpX"),
             mtpResid: try b(R * D, "mtpResid"), mtpTmp: try b(R * D, "mtpTmp"), mtpOut: try b(R * D, "mtpOut"),
-            mtpPrev: try b(D, "mtpPrev"), mtpRootPrev: try b(D, "mtpRootPrev"))
+            mtpPrev: try b(D, "mtpPrev"), mtpRootPrev: try b(D, "mtpRootPrev"),
+            visionRowMap: try b(R, "visionRowMap"), mtpVisionRowMap: try b(R, "mtpVisionRowMap"))
         moeTable = MoEGroupTable.carve(scratch.moeGroup, maxSlots: R * kTop, maxTok: R)
+        if let st = weights as? SafetensorsWeightStore {
+            visionEncoder = PixtralVisionEncoder(config: config, source: .safetensors(st.reader), context: ctx)
+        } else {
+            visionEncoder = PixtralVisionEncoder(config: config, source: .store(weights), context: ctx)
+        }
 
         // Precompute per-group (g=64) lm_head scale² column energy (~0.2 ms, 352 bytes) for zero-RAM Sub-K FastVerifyHead.
         if case .affine(let hBits, let scl, _) = head.kind, hBits == 4, D % 64 == 0, D / 64 > 32, config.vocabSize >= 4096 {
@@ -656,6 +782,9 @@ public final class MistralEngine: @unchecked Sendable {
             ctx.makeResident(pins)
             pinnedBuffers = pins
         }
+        if config.numHiddenLayers >= 16 {
+            ctx.prewarmCommonPipelines()
+        }
     }
 
     /// Unpin this engine's weights from the shared residency set. Idempotent; also called from `deinit`.
@@ -665,10 +794,92 @@ public final class MistralEngine: @unchecked Sendable {
         defer { generationLock.unlock() }
         isReleased = true
         releaseFastDraftHead()
+        releaseCertifiedVerifyHead()
         releaseDenseShadows()
+        visionEncoder?.clearCache()
+        activeVisionEmbeds = nil
+        activeVisionPosMap.removeAll()
+        verifyLogitsBuffer = nil
+        if options.pinResidency {
+            let ssBufs = [selfSpecStateBuf, selfSpecConvBuf].compactMap { $0 }
+            if !ssBufs.isEmpty { context.removeResident(ssBufs) }
+        }
+        selfSpecStateBuf = nil
+        selfSpecConvBuf = nil
+        selfSpecPrefetcher?.stopAndWait()
+        selfSpecPrefetcher = nil
+        activePrefetcher = nil
         guard !pinnedBuffers.isEmpty else { return }
         context.removeResident(pinnedBuffers)
         pinnedBuffers = []
+    }
+
+    private func ensureVerifyLogits(rows: Int) throws -> MTLBuffer {
+        if rows <= 1 { return scratch.logits }
+        let cap = max(1, min(maxRows, Self.verifyLogitsMaxRows))
+        let needed = min(rows, cap) * config.vocabSize * 4
+        if let b = verifyLogitsBuffer, b.length >= needed { return b }
+        let b = try context.makeBuffer(length: cap * config.vocabSize * 4, label: "scratch.verifyLogits")
+        verifyLogitsBuffer = b
+        return b
+    }
+
+    private func ensureSelfSpecBuffers() throws {
+        let nGDP = layers.reduce(0) { $0 + ($1.gdp != nil ? 1 : 0) }
+        guard nGDP > 0 else { return }
+        var added: [MTLBuffer] = []
+        let stateN = config.linearNumValueHeads * config.linearValueHeadDim * config.linearKeyHeadDim
+        if selfSpecStateBuf == nil {
+            let b = try context.makeBuffer(length: nGDP * stateN * 4, label: "selfSpec.gdpState")
+            selfSpecStateBuf = b
+            added.append(b)
+        }
+        let K = config.linearConvKernelDim
+        if K > 1 && selfSpecConvBuf == nil {
+            let convN = (K - 1) * config.gdpConvDim
+            let b = try context.makeBuffer(length: nGDP * convN * 4, label: "selfSpec.gdpConv")
+            selfSpecConvBuf = b
+            added.append(b)
+        }
+        if options.pinResidency && !added.isEmpty { context.makeResident(added) }
+    }
+
+    /// GPU-to-GPU checkpoint of exact GDP `state` and `convState` before RAM-only Turbo self-speculation (~0.2 ms).
+    private func encodeSelfSpecSave(_ s: GPUSession) throws {
+        guard let sb = selfSpecStateBuf else { return }
+        let stateN = config.linearNumValueHeads * config.linearValueHeadDim * config.linearKeyHeadDim
+        let K = config.linearConvKernelDim, C = config.gdpConvDim
+        let cb = selfSpecConvBuf
+        var gi = 0
+        for l in layers {
+            guard let g = l.gdp else { continue }
+            try s.ke.copyRows(src: ref(gdpState(g)), dst: ref(sb, floats: gi * stateN),
+                              rows: 1, cols: stateN, srcStride: stateN, dstStride: stateN)
+            if K > 1, let cb {
+                try s.ke.copyRows(src: ref(g.convState), dst: ref(cb, floats: gi * (K - 1) * C),
+                                  rows: K - 1, cols: C, srcStride: C, dstStride: C)
+            }
+            gi += 1
+        }
+    }
+
+    /// GPU-to-GPU restore of exact GDP `state` and `convState` before batched exact Flash verification (~0.2 ms).
+    private func encodeSelfSpecRestore(_ s: GPUSession) throws {
+        guard let sb = selfSpecStateBuf else { return }
+        let stateN = config.linearNumValueHeads * config.linearValueHeadDim * config.linearKeyHeadDim
+        let K = config.linearConvKernelDim, C = config.gdpConvDim
+        let cb = selfSpecConvBuf
+        var gi = 0
+        for l in layers {
+            guard let g = l.gdp else { continue }
+            try s.ke.copyRows(src: ref(sb, floats: gi * stateN), dst: ref(gdpState(g)),
+                              rows: 1, cols: stateN, srcStride: stateN, dstStride: stateN)
+            if K > 1, let cb {
+                try s.ke.copyRows(src: ref(cb, floats: gi * (K - 1) * C), dst: ref(g.convState),
+                                  rows: K - 1, cols: C, srcStride: C, dstStride: C)
+            }
+            gi += 1
+        }
     }
 
     // MARK: Fast draft head (lazy, runtime toggle)
@@ -721,6 +932,68 @@ public final class MistralEngine: @unchecked Sendable {
         guard let f = fastHead else { return }
         if options.pinResidency { context.removeResident(f.buffers) }
         fastHead = nil
+    }
+
+    // MARK: Certified exact verify lm_head (lazy, runtime toggle)
+
+    public var certifiedVerifyHeadBytes: Int { certifiedHead?.bytes ?? 0 }
+    public var isCertifiedVerifyHeadBuilt: Bool { certifiedHead != nil }
+    public var certifiedVerifyHeadBuildSeconds: Double { certifiedHead?.buildSeconds ?? 0 }
+
+    /// Build or release the mathematically certified exact verify head (4-bit MSE-refit for 8-bit `lm_head`,
+    /// or zero-extra-weight-RAM AMX certified bounds for 4-bit `lm_head`). Provably 100% bit-exact greedy.
+    @discardableResult
+    public func setCertifiedVerifyHead(_ enabled: Bool) throws -> Bool {
+        if !enabled { releaseCertifiedVerifyHead(); return false }
+        if certifiedHead != nil { return true }
+        guard case .affine(let srcBits, let scl, let bia) = head.kind,
+              srcBits == 8 || srcBits == 4, config.hiddenSize % 64 == 0, config.vocabSize > 0 else { return false }
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        let V = config.vocabSize, D = config.hiddenSize, maxCands = 8192
+        let errEff = try context.makeBuffer(length: V * 2, label: "certifiedHead.errEff")
+        let ubBuf = try context.makeBuffer(length: 8 * V * 2, label: "certifiedHead.ub")
+        let candBuf = try context.makeBuffer(length: 8 * maxCands * 4, label: "certifiedHead.cand")
+        let metaBuf = try context.makeBuffer(length: 256, label: "certifiedHead.meta")
+        let w4: MTLBuffer?, s4: MTLBuffer?, b4: MTLBuffer?, muBuf: MTLBuffer?
+        let hasMean: Bool
+        let muNorm: Float
+        if srcBits == 8 {
+            let mu = try context.makeBuffer(length: D * 4, label: "certifiedHead.mu")
+            let w = try context.makeBuffer(length: V * D / 2, label: "certifiedHead.q4.weight")
+            let sc = try context.makeBuffer(length: V * (D / 64) * 2, label: "certifiedHead.q4.scales")
+            let bi = try context.makeBuffer(length: V * (D / 64) * 2, label: "certifiedHead.q4.biases")
+            try context.run { e in
+                try e.lmHeadColMeanQ8(srcWeight: head.weight, srcScales: scl, srcBiases: bia,
+                                      muOut: BufferRef(mu), rows: V, inDim: D)
+                try e.lmHeadRequantQ8CertQ4(srcWeight: head.weight, srcScales: scl, srcBiases: bia, mu: BufferRef(mu),
+                                            dstWeight: BufferRef(w), dstScales: BufferRef(sc), dstBiases: BufferRef(bi),
+                                            errEff: BufferRef(errEff), rows: V, inDim: D, iters: 3)
+            }
+            let mp = mu.contents().assumingMemoryBound(to: Float.self)
+            var ms = 0.0
+            for i in 0..<D { let v = Double(mp[i]); ms += v * v }
+            w4 = w; s4 = sc; b4 = bi; muBuf = mu; hasMean = true; muNorm = Float(ms.squareRoot())
+        } else {
+            try context.run { e in
+                try e.lmHeadNormsQ4Cert(srcWeight: head.weight, srcScales: scl, srcBiases: bia,
+                                        errEff: BufferRef(errEff), rows: V, inDim: D)
+            }
+            w4 = nil; s4 = nil; b4 = nil; muBuf = nil; hasMean = false; muNorm = 0
+        }
+        let ch = CertifiedVerifyHead(
+            srcBits: srcBits, vocab: V, maxCands: maxCands, hasMean: hasMean, muNorm: muNorm,
+            weight: w4, scales: s4, biases: b4, mu: muBuf,
+            errEff: errEff, ubBuf: ubBuf, candBuf: candBuf, metaBuf: metaBuf,
+            buildSeconds: Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e9)
+        if options.pinResidency { context.makeResident(ch.pinnedBuffers) }
+        certifiedHead = ch
+        return true
+    }
+
+    private func releaseCertifiedVerifyHead() {
+        guard let ch = certifiedHead else { return }
+        if options.pinResidency { context.removeResident(ch.pinnedBuffers) }
+        certifiedHead = nil
     }
 
     // MARK: Opt-in runtime GPU dense weight shadow (never touches official weights on disk)
@@ -803,21 +1076,27 @@ public final class MistralEngine: @unchecked Sendable {
 
     // MARK: State
 
+    @inline(__always) private func gdpState(_ g: GDPLayer) -> MTLBuffer { activeGDPBuf == 0 ? g.state : g.snapshot }
+    @inline(__always) private func gdpSnap(_ g: GDPLayer) -> MTLBuffer { activeGDPBuf == 0 ? g.snapshot : g.state }
+    private var wideHalfRows: Int { maxRows / 2 }
+
     /// Clear KV caches and recurrent states.
     public func reset() {
         position = 0
         mtpPosition = 0
-        pendingReplayRows = nil
+        activeGDPBuf = 0
+        activeWideBank = 0
+        pendingGDPReplay = nil
         pendingHistoryRow = nil
         pendingConvKeep = nil
         pendingConvBranchStart = 1
-        pendingTreeReplay = nil
         pendingMQATreeCopy = nil
         invalidateLive()
         for l in layers {
             if let g = l.gdp {
                 memset(g.convState.contents(), 0, g.convState.length)
                 memset(g.state.contents(), 0, g.state.length)
+                memset(g.snapshot.contents(), 0, g.snapshot.length)
             }
         }
     }
@@ -826,6 +1105,7 @@ public final class MistralEngine: @unchecked Sendable {
 
     private func invalidateLive() {
         liveTokens = []
+        liveMediaSpans = []
         liveMTPAligned = false
         sessionPool.setLiveTokens(0)
     }
@@ -844,7 +1124,7 @@ public final class MistralEngine: @unchecked Sendable {
             if let ix = a.indexer { out.append((ix.keyCache, n * ix.dim * 4)) }
         }
         for l in layers {
-            if let g = l.gdp { out.append((g.convState, g.convState.length)); out.append((g.state, g.state.length)) }
+            if let g = l.gdp { out.append((g.convState, g.convState.length)); out.append((gdpState(g), g.state.length)) }
             if let a = l.mqa { kv(a, rows) }
         }
         if let m = mtp { kv(m.mqa, mtpRows) }
@@ -854,8 +1134,8 @@ public final class MistralEngine: @unchecked Sendable {
 
     /// Run a pending GDP replay or lazy GPU history/conv restore so the recurrent state buffers hold the committed state.
     private func flushPendingReplay() throws {
-        guard pendingReplayRows != nil || pendingHistoryRow != nil || pendingConvKeep != nil
-            || pendingTreeReplay != nil || pendingMQATreeCopy != nil else { return }
+        guard pendingGDPReplay != nil || pendingHistoryRow != nil || pendingConvKeep != nil
+            || pendingMQATreeCopy != nil else { return }
         let s = try makeSession()
         try encodePendingReplay(s)
         try s.end()
@@ -863,14 +1143,16 @@ public final class MistralEngine: @unchecked Sendable {
     }
 
     /// CPU copy of the current state, which must hold exactly `tokens` (GPU idle; buffers are shared storage).
-    func captureSnapshot(kind: SessionSnapshot.Kind, tokens: [Int], mtpAligned: Bool) throws -> SessionSnapshot {
+    func captureSnapshot(kind: SessionSnapshot.Kind, tokens: [Int], mediaSpans: [MediaSpan] = [],
+                         mtpAligned: Bool) throws -> SessionSnapshot {
         precondition(tokens.count == position, "snapshot tokens (\(tokens.count)) != position (\(position))")
         try flushPendingReplay()
         let aligned = mtpAligned && mtp != nil
         let mtpRows = aligned ? mtpPosition : 0
         let layout = snapshotLayout(rows: position, mtpRows: mtpRows, pendingRows: aligned ? position - mtpPosition : 0)
         let blobs = layout.map { Data(bytes: $0.0.contents(), count: $0.1) }
-        return SessionSnapshot(kind: kind, tokens: tokens, mtpPosition: mtpRows, mtpAligned: aligned, blobs: blobs)
+        return SessionSnapshot(kind: kind, tokens: tokens, mediaSpans: mediaSpans,
+                               mtpPosition: mtpRows, mtpAligned: aligned, blobs: blobs)
     }
 
     /// Copy a snapshot back into the GPU buffers (validated against this engine's layout before anything changes).
@@ -883,32 +1165,39 @@ public final class MistralEngine: @unchecked Sendable {
               s.pendingMTPRows <= maxRows, !s.mtpAligned || mtp != nil else {
             throw SessionFileError.corrupt("state layout does not match this engine")
         }
-        pendingReplayRows = nil
+        activeGDPBuf = 0
+        activeWideBank = 0
+        pendingGDPReplay = nil
         pendingHistoryRow = nil
         pendingConvKeep = nil
         pendingConvBranchStart = 1
-        pendingTreeReplay = nil
         pendingMQATreeCopy = nil
-        for ((buf, n), blob) in zip(layout, s.blobs) where n > 0 {
+        let targetLayout = snapshotLayout(rows: s.tokens.count, mtpRows: s.mtpPosition, pendingRows: s.pendingMTPRows)
+        for ((buf, n), blob) in zip(targetLayout, s.blobs) where n > 0 {
             blob.withUnsafeBytes { _ = memcpy(buf.contents(), $0.baseAddress!, n) }
         }
         position = s.tokens.count
         mtpPosition = s.mtpPosition
         liveTokens = s.tokens
+        liveMediaSpans = s.mediaSpans
         liveMTPAligned = s.mtpAligned
     }
 
     /// Position the engine at the longest exactly reusable prefix of `prompt`: the live GPU state in place (zero copy)
     /// or a restored pool snapshot; otherwise reset. The displaced live state is snapshotted into the pool first.
-    private func resumeFromCache(_ prompt: [Int], requireMTP: Bool) throws -> (tokens: Int, source: String) {
-        if !liveTokens.isEmpty, liveTokens.count < prompt.count, !requireMTP || liveMTPAligned, prompt.starts(with: liveTokens) {
+    private func resumeFromCache(_ prompt: [Int], mediaSpans: [MediaSpan] = [],
+                                 requireMTP: Bool) throws -> (tokens: Int, source: String) {
+        if !liveTokens.isEmpty, liveTokens.count < prompt.count, !requireMTP || liveMTPAligned,
+           prompt.starts(with: liveTokens),
+           MediaSpan.prefixMatches(liveMediaSpans, length: liveTokens.count, in: mediaSpans) {
             sessionPool.record(live: true, cached: liveTokens.count)
             return (liveTokens.count, "live")
         }
         if !liveTokens.isEmpty {
-            sessionPool.insert(try captureSnapshot(kind: .session, tokens: liveTokens, mtpAligned: liveMTPAligned))
+            sessionPool.insert(try captureSnapshot(kind: .session, tokens: liveTokens,
+                                                   mediaSpans: liveMediaSpans, mtpAligned: liveMTPAligned))
         }
-        if let s = sessionPool.bestMatch(for: prompt, requireMTP: requireMTP) {
+        if let s = sessionPool.bestMatch(for: prompt, mediaSpans: mediaSpans, requireMTP: requireMTP) {
             try restoreSnapshot(s)
             sessionPool.record(pool: true, cached: s.tokens.count)
             return (s.tokens.count, "pool")
@@ -930,7 +1219,7 @@ public final class MistralEngine: @unchecked Sendable {
     public func saveSession(to path: String) throws {
         generationLock.lock(); defer { generationLock.unlock() }
         guard !liveTokens.isEmpty else { throw SessionFileError.noLiveSession }
-        let s = try captureSnapshot(kind: .session, tokens: liveTokens, mtpAligned: liveMTPAligned)
+        let s = try captureSnapshot(kind: .session, tokens: liveTokens, mediaSpans: liveMediaSpans, mtpAligned: liveMTPAligned)
         try SessionFile.encode(s, checksum: sessionChecksum).write(to: URL(fileURLWithPath: path), options: .atomic)
     }
 
@@ -942,7 +1231,8 @@ public final class MistralEngine: @unchecked Sendable {
         let s = try SessionFile.decode(try Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe),
                                        checksum: sessionChecksum)
         if !liveTokens.isEmpty {
-            sessionPool.insert(try captureSnapshot(kind: .session, tokens: liveTokens, mtpAligned: liveMTPAligned))
+            sessionPool.insert(try captureSnapshot(kind: .session, tokens: liveTokens,
+                                                   mediaSpans: liveMediaSpans, mtpAligned: liveMTPAligned))
         }
         try restoreSnapshot(s)
         sessionPool.setLiveTokens(liveTokens.count)
@@ -1005,15 +1295,49 @@ public final class MistralEngine: @unchecked Sendable {
         }
     }
 
+    func encodeVisionScatter(_ s: GPUSession, target: BufferRef, rowMapBuf: MTLBuffer,
+                             tokenStartPos: Int?, rows T: Int) throws {
+        guard let vBuf = activeVisionEmbeds, let startPos = tokenStartPos, !activeVisionPosMap.isEmpty else { return }
+        let p = rowMapBuf.contents().assumingMemoryBound(to: Int32.self)
+        var any = false
+        for r in 0..<T {
+            if let srcRow = activeVisionPosMap[startPos + r] {
+                p[r] = Int32(srcRow)
+                any = true
+            } else {
+                p[r] = -1
+            }
+        }
+        guard any else { return }
+        try s.ke.scatterVisionEmbeds(h: target, visionEmbeds: BufferRef(vBuf), rowMap: BufferRef(rowMapBuf),
+                                     rows: T, dim: config.hiddenSize)
+    }
+
     /// Main trunk for `T` tokens at `position`; writes `hidden [T, D]`.
     /// When `treeSplit > 0`, rows `0..<treeSplit` form branch A (`x0, a1..`) and rows `treeSplit..<T` form branch B (`b1..`) forked from `x0`.
+    /// When `discardGDPState == true` (single-shot self-speculation Turbo draft), GDP reads the exact committed state
+    /// (with pending prefix replay + conv rollback folded in registers) without mutating committed GDP/conv buffers!
     func encodeForward(_ s: GPUSession, rows T: Int, capture: Bool, treeSplit: Int = 0,
+                       discardGDPState: Bool = false,
+                       tokenStartPos: Int? = nil,
                        hook: ((_ stage: String, _ session: GPUSession) throws -> Void)? = nil) throws {
         let c = config
         let D = c.hiddenSize, S = c.numResidualStreams
         let sc = scratch
-        try encodePendingReplay(s)
+        zeroSyncRanMask = 0
+        try encodePendingMQATreeCopy(s)
+        let prevOverlapsBank1 = pendingGDPReplay.map { activeWideBank == 0 && ($0.startRow + $0.count) > wideHalfRows } ?? false
+        if pendingHistoryRow != nil || (!discardGDPState && capture && pendingGDPReplay != nil
+                                        && ((T <= historyRows && treeSplit == 0) || T > wideHalfRows || prevOverlapsBank1)) {
+            try encodePendingReplay(s)
+        }
+        let roundPrevReplay = pendingGDPReplay
+        let roundConvKeep = pendingConvKeep
+        let roundConvBranch = pendingConvBranchStart
+        let roundOldWideBank = activeWideBank
+        let roundNewWideBank = (!discardGDPState && capture && T <= wideHalfRows) ? (1 - activeWideBank) : 0
         try encodeEmbed(s, tokens: ref(sc.tokens), out: ref(sc.h), rows: T)
+        try encodeVisionScatter(s, target: ref(sc.h), rowMapBuf: sc.visionRowMap, tokenStartPos: tokenStartPos, rows: T)
         try hook?("embed", s)
         try s.ke.broadcastStreams(h: ref(sc.h), streams: ref(sc.streams), rows: T, streamsCount: S, dim: D)
         var sharedSel: Int? = nil
@@ -1021,11 +1345,11 @@ public final class MistralEngine: @unchecked Sendable {
             // 1. Zero-Sync Resident-Only GPU-Direct Fast Path (`expertCacheBias < 0` during warm decode):
             // Routes directly among hot-slab experts on GPU via `slotLUT` (writing slot indices to `moeIds`),
             // executing the entire 87-layer forward in ONE Metal command buffer with ZERO CPU syncs & ZERO preads!
-            if allowZeroSyncResident && expertCacheBias < 0,
+            if allowZeroSyncResident && expertCacheBias < 0 && !refreshLayers.contains(layer.spec.index),
                let m = layer.moe, let sr = m.shortcutRead, let sn = m.shortcutNorm,
                let fwr = layer.ffnWR, let pn = layer.postNorm,
                case .streamed(let st, let signs) = m.experts, st.slab.layout.mode == "oqh2",
-               st.isCacheWarm, let (sgn1, sgn2) = signs {
+               (allowPartialResidentDraft ? (st.warmFraction >= 0.55) : st.isCacheWarm), let (sgn1, sgn2) = signs {
                 let K = c.numExpertsPerTok, L = c.moeLatentSize, I = c.moeIntermediateSize
                 let lim = c.activationTanhClampScale
                 let slab = st.slab, rec = slab.recordBytes, lay = slab.layout
@@ -1037,36 +1361,44 @@ public final class MistralEngine: @unchecked Sendable {
                 let packedRows = lay.packedHiddenDims ?? I
                 try s.ke.wideRead2RMS(streams: ref(sc.streams), readLogit1: layer.attnWR.read, weight1: layer.inputNorm,
                                       readLogit2: sr, weight2: sn, out1: ref(sc.mixIn), out2: ref(sc.shortIn),
-                                      rows: T, streamsCount: S, dim: D, eps: eps)
+                                      rows: T, streamsCount: S, dim: D, eps: eps, precomputed: true)
                 if let g = layer.gdp {
-                    try encodeGDP(s, g, layerIdx: layer.spec.index, rows: T, capture: capture, treeSplit: treeSplit)
+                    try encodeGDP(s, g, layerIdx: layer.spec.index, rows: T, capture: capture, treeSplit: treeSplit,
+                                  roundPrevReplay: roundPrevReplay, roundConvKeep: roundConvKeep,
+                                  roundConvBranch: roundConvBranch, roundOldWideBank: roundOldWideBank,
+                                  roundNewWideBank: roundNewWideBank, discardGDPState: discardGDPState)
                 } else if let a = layer.mqa {
                     try encodeMQA(s, a, x: ref(sc.mixIn), out: ref(sc.mixOut), rows: T, base: position, sharedSel: &sharedSel, treeSplit: treeSplit)
                 }
                 try s.ke.wideWrite(streams: ref(sc.streams), update: ref(sc.mixOut), writeLogit: layer.attnWR.write,
                                    retentionLogit: layer.attnWR.retention, rows: T, streamsCount: S, dim: D,
-                                   maxForget: c.wideResidualMaxForget)
+                                   maxForget: c.wideResidualMaxForget, precomputed: true)
                 try s.ke.wideReadRMS(streams: ref(sc.streams), readLogit: fwr.read, weight: pn, out: ref(sc.ffnIn),
-                                     rows: T, streamsCount: S, dim: D, eps: eps)
+                                     rows: T, streamsCount: S, dim: D, eps: eps, precomputed: true)
                 try m.gate.encode(s.ke, x: ref(sc.shortIn), out: ref(sc.moeLogits), rows: T)
                 // Layer-adaptive MoE budget when `routerMaxK > 0`: protect early pruned layers (2-3x cheaper!) with +1
                 // active expert and the edge boundary MoE layers (first 2 & final 2) with +2 active experts & J>=2,
                 // keeping unique experts compact (~5.5-6.5) across the 18 heavy unpruned middle layers.
                 let isEdge = (layer.spec.index <= 4) || (layer.spec.index >= c.numHiddenLayers - 5)
                 let isEarlyPruned = (rowIdx != nil)
-                let layerMaxK = routerMaxK > 0 ? min(K, routerMaxK + (isEdge ? 2 : (isEarlyPruned ? 1 : 0))) : 0
-                let layerMinK = routerMaxK > 0 ? min(layerMaxK, routerMinK + (isEdge ? 1 : 0)) : routerMinK
+                let layerMaxK = starveExactRefresh ? 0 : (routerMaxK > 0 ? min(K, routerMaxK + (isEdge ? 2 : (isEarlyPruned ? 1 : 0))) : 0)
+                let layerMinK = starveExactRefresh ? K : (routerMaxK > 0 ? min(layerMaxK, routerMinK + (isEdge ? 1 : 0)) : routerMinK)
+                let layerTrueMaxK = (starveExactRefresh || layerMaxK >= 4) ? K : layerMaxK
                 let layerJ = (routerMaxK > 0 && isEdge) ? max(2, expertBlockExactJ) : expertBlockExactJ
                 try s.ke.routerTopK(logits: ref(sc.moeLogits), bias: m.routerBias, outIds: ref(sc.moeIds), outWeights: ref(sc.moeW),
                                     rows: T, numExperts: c.nRoutedExperts, topK: K, scale: c.routedScalingFactor,
                                     sigmoid: c.scoringFunc == "sigmoid", biasOnLogits: c.routerBiasSpace == "logit",
-                                    normTopK: c.normTopkProb, topP: routerTopP, minK: layerMinK,
+                                    normTopK: c.normTopkProb, topP: starveExactRefresh ? 1.0 : routerTopP, minK: layerMinK,
                                     slotLUT: st.slotLUTRef, cacheBias: -1.0, exactTopJ: 0,
-                                    blockBias: expertBlockBias, blockExactJ: layerJ, maxK: layerMaxK, treeSplit: treeSplit)
+                                    blockBias: expertBlockBias, blockExactJ: layerJ, maxK: layerMaxK, treeSplit: treeSplit,
+                                    trueMaxK: layerTrueMaxK,
+                                    routerStats: ref(sc.routerStats, floats: layer.spec.index * 192),
+                                    slotHits: st.slotHitsRef)
+                if layer.spec.index < 64 { zeroSyncRanMask |= (UInt64(1) << UInt64(layer.spec.index)) }
                 try m.down.encode(s.ke, x: ref(sc.shortIn), out: ref(sc.routedIn), rows: T)
                 try s.ke.oqhHadamard256(x: ref(sc.routedIn), signs: sgn1, out: ref(sc.routedRot), rows: T, dim: L)
-                let shW1 = shadowSharedW1[layer.spec.index] ?? m.sharedW1
-                let shW2 = shadowSharedW2[layer.spec.index] ?? m.sharedW2
+                let shW1 = (useDenseShadows ? shadowSharedW1[layer.spec.index] : nil) ?? m.sharedW1
+                let shW2 = (useDenseShadows ? shadowSharedW2[layer.spec.index] : nil) ?? m.sharedW2
                 try shW1.encode(s.ke, x: ref(sc.ffnIn), out: ref(sc.sharedH), rows: T)
                 try s.ke.clampedReLU2(x: ref(sc.sharedH), out: ref(sc.sharedH), count: T * shW1.outDim, clamp: lim)
                 try shW2.encode(s.ke, x: ref(sc.sharedH), out: ref(sc.ffnOut), rows: T, accumulate: false)
@@ -1076,23 +1408,24 @@ public final class MistralEngine: @unchecked Sendable {
                                             nSlots: T * K, nTok: T)
                     table = moeTable
                 }
-                if rowIdx != nil { try s.ke.zeroF32(out: ref(sc.moeH), count: T * K * I) }
+                if rowIdx != nil { try s.ke.zeroF32(out: ref(sc.moeH), count: fastHalfMath ? ((T * K * I + 1) / 2) : (T * K * I)) }
                 try s.ke.oqh2W1Fast(x: ref(sc.routedRot), weight: w1w, rscale: w1rs, rowIdx: rowIdx,
                                     indices: ref(sc.moeIds), scores: ref(sc.moeW), out: ref(sc.moeH),
                                     inDim: L, outDim: I, packedRows: packedRows, topK: K, nTok: T, limit: lim,
                                     wStride: rec / 4, rsStride: rec / 2, idxStride: rowIdx != nil ? rec / 2 : 0,
-                                    table: table, halfMath: fastHalfMath)
-                try s.ke.oqhHadamard256(x: ref(sc.moeH), signs: sgn2, out: ref(sc.moeH), rows: T * K, dim: I, scores: ref(sc.moeW))
+                                    table: table, halfMath: fastHalfMath, halfH: fastHalfMath)
+                try s.ke.oqhHadamard256(x: ref(sc.moeH), signs: sgn2, out: ref(sc.moeH), rows: T * K, dim: I,
+                                        scores: ref(sc.moeW), halfIO: fastHalfMath)
                 try s.ke.oqh2W2Fast(h: ref(sc.moeH), weight: w2w, rscale: w2rs,
                                     indices: ref(sc.moeIds), scores: ref(sc.moeW), part: ref(sc.moePart),
                                     inDim: I, outDim: L, topK: K, nTok: T, wStride: rec / 4, rsStride: rec / 2,
-                                    table: table, halfMath: fastHalfMath)
+                                    table: table, halfMath: fastHalfMath, halfH: fastHalfMath)
                 try s.ke.moeWSumRMSNorm(part: ref(sc.moePart), scores: ref(sc.moeW), weight: m.expertNorm,
                                         raw: ref(sc.routedOut), out: ref(sc.routedNormed), rows: T, dim: L, topK: K, eps: eps)
                 try m.up.encode(s.ke, x: ref(sc.routedNormed), out: ref(sc.ffnOut), rows: T, accumulate: true)
                 try s.ke.wideWrite(streams: ref(sc.streams), update: ref(sc.ffnOut), writeLogit: fwr.write,
                                    retentionLogit: fwr.retention, rows: T, streamsCount: S, dim: D,
-                                   maxForget: c.wideResidualMaxForget)
+                                   maxForget: c.wideResidualMaxForget, precomputed: true)
                 try hook?("layer\(layer.spec.index)", s)
                 continue
             }
@@ -1106,28 +1439,36 @@ public final class MistralEngine: @unchecked Sendable {
                 let lim = c.activationTanhClampScale
                 try s.ke.wideRead2RMS(streams: ref(sc.streams), readLogit1: layer.attnWR.read, weight1: layer.inputNorm,
                                       readLogit2: sr, weight2: sn, out1: ref(sc.mixIn), out2: ref(sc.shortIn),
-                                      rows: T, streamsCount: S, dim: D, eps: eps)
+                                      rows: T, streamsCount: S, dim: D, eps: eps, precomputed: true)
                 try m.gate.encode(s.ke, x: ref(sc.shortIn), out: ref(sc.moeLogits), rows: T)
-                // Soft micro-refresh ONLY on periodic decode refresh rounds (never during prompt prefill!).
-                let isSoftRefresh = (softRefreshActive && expertCacheBias < 0 && !allowZeroSyncResident && st.isCacheWarm)
-                let useCB = (expertCacheBias > 0 && st.isCacheWarm) || isSoftRefresh
+                // Selective exact top-K healing on `T=1` starved-row retries; soft micro-refresh on periodic/forward refresh.
+                let isExactStarve = starveExactRefresh && refreshLayers.contains(layer.spec.index)
+                let isSoftRefresh = !isExactStarve && (softRefreshActive || refreshLayers.contains(layer.spec.index))
+                    && expertCacheBias < 0 && promptExpertFloor == 0 && st.isCacheWarm
+                let useCB = !isExactStarve && ((expertCacheBias > 0 && st.isCacheWarm) || isSoftRefresh)
                 let cbVal: Float = isSoftRefresh ? 3.5 : expertCacheBias
                 let cbTopJ = isSoftRefresh ? 2 : expertCacheExactTopJ
+                let fullTopK = isExactStarve || promptExpertFloor > 0
                 try s.ke.routerTopK(logits: ref(sc.moeLogits), bias: m.routerBias, outIds: ref(sc.moeIds), outWeights: ref(sc.moeW),
                                     rows: T, numExperts: c.nRoutedExperts, topK: K, scale: c.routedScalingFactor,
                                     sigmoid: c.scoringFunc == "sigmoid", biasOnLogits: c.routerBiasSpace == "logit",
-                                    normTopK: c.normTopkProb, topP: routerTopP, minK: routerMinK,
+                                    normTopK: c.normTopkProb, topP: fullTopK ? 1.0 : routerTopP, minK: fullTopK ? K : routerMinK,
                                     slotLUT: useCB ? st.slotLUTRef : nil,
                                     cacheBias: useCB ? cbVal : 0, exactTopJ: cbTopJ,
-                                    blockBias: allowZeroSyncResident || expertCacheBias >= 0 || isSoftRefresh ? expertBlockBias : 0,
-                                    blockExactJ: expertBlockExactJ, maxK: routerMaxK, treeSplit: treeSplit)
+                                    blockBias: fullTopK ? 0 : (allowZeroSyncResident || expertCacheBias >= 0 || isSoftRefresh ? expertBlockBias : 0),
+                                    blockExactJ: expertBlockExactJ, maxK: fullTopK ? 0 : routerMaxK, treeSplit: treeSplit)
                 try s.sync()
 
                 let idsP = sc.moeIds.contents().assumingMemoryBound(to: Int32.self)
                 let scP = sc.moeW.contents().assumingMemoryBound(to: Float.self)
                 let slotsP = sc.moeSlotIds.contents().assumingMemoryBound(to: Int32.self)
                 let allIds = Array(UnsafeBufferPointer(start: idsP, count: T * K))
-                let allScores = Array(UnsafeBufferPointer(start: scP, count: T * K))
+                var allScores = Array(UnsafeBufferPointer(start: scP, count: T * K))
+                if promptExpertFloor > 0 && promptExpertFloor < K {
+                    st.cache.retainAvailableExperts(ids: allIds, scores: &allScores, topK: K,
+                                                    floor: promptExpertFloor, normalize: c.normTopkProb)
+                    scP.update(from: allScores, count: allScores.count)
+                }
 
                 let slab = st.slab, rec = slab.recordBytes, lay = slab.layout
                 guard let w1w = slab.segmentRef("w1.weight"), let w1rs = slab.segmentRef("w1.rscale"),
@@ -1145,63 +1486,178 @@ public final class MistralEngine: @unchecked Sendable {
                 let cw2rs = coldSlab?.segmentRef("w2.rscale", layout: lay)
                 let hotLimit: Int? = coldSlab != nil ? st.hotSlots : nil
 
-                if st.coldMissCount(for: allIds, scores: allScores) <= st.coldSlots {
-                    let (mapped, jobs) = try st.planResolve(expertIds: allIds, scores: allScores, forcePromote: prefillForcePromote)
-                    for i in 0..<mapped.count { slotsP[i] = mapped[i] }
-                    // Start NVMe preads asynchronously right before encoding CB_B!
-                    let ioHandle = st.streamer.loadAsync(layer: st.layerIdx, jobs: jobs, hotSlab: slab, coldSlab: coldSlab)
-
-                    // CB_B: GDP/MQA attention + wideWrite + ffnWR + m.down + Hadamard + shared_experts (overlaps pread!)
+                func encodeOverlapCB_B() throws {
                     if let g = layer.gdp {
-                        try encodeGDP(s, g, layerIdx: layer.spec.index, rows: T, capture: capture, treeSplit: treeSplit)
+                        try encodeGDP(s, g, layerIdx: layer.spec.index, rows: T, capture: capture, treeSplit: treeSplit,
+                                      roundPrevReplay: roundPrevReplay, roundConvKeep: roundConvKeep,
+                                      roundConvBranch: roundConvBranch, roundOldWideBank: roundOldWideBank,
+                                      roundNewWideBank: roundNewWideBank, discardGDPState: discardGDPState)
                     } else if let a = layer.mqa {
                         try encodeMQA(s, a, x: ref(sc.mixIn), out: ref(sc.mixOut), rows: T, base: position, sharedSel: &sharedSel, treeSplit: treeSplit)
                     }
                     try s.ke.wideWrite(streams: ref(sc.streams), update: ref(sc.mixOut), writeLogit: layer.attnWR.write,
                                        retentionLogit: layer.attnWR.retention, rows: T, streamsCount: S, dim: D,
-                                       maxForget: c.wideResidualMaxForget)
+                                       maxForget: c.wideResidualMaxForget, precomputed: true)
                     try s.ke.wideReadRMS(streams: ref(sc.streams), readLogit: fwr.read, weight: pn, out: ref(sc.ffnIn),
-                                         rows: T, streamsCount: S, dim: D, eps: eps)
+                                         rows: T, streamsCount: S, dim: D, eps: eps, precomputed: true)
                     try m.down.encode(s.ke, x: ref(sc.shortIn), out: ref(sc.routedIn), rows: T)
                     try s.ke.oqhHadamard256(x: ref(sc.routedIn), signs: sgn1, out: ref(sc.routedRot), rows: T, dim: L)
-                    let shW1 = shadowSharedW1[layer.spec.index] ?? m.sharedW1
-                    let shW2 = shadowSharedW2[layer.spec.index] ?? m.sharedW2
+                    let shW1 = (useDenseShadows ? shadowSharedW1[layer.spec.index] : nil) ?? m.sharedW1
+                    let shW2 = (useDenseShadows ? shadowSharedW2[layer.spec.index] : nil) ?? m.sharedW2
                     try shW1.encode(s.ke, x: ref(sc.ffnIn), out: ref(sc.sharedH), rows: T)
                     try s.ke.clampedReLU2(x: ref(sc.sharedH), out: ref(sc.sharedH), count: T * shW1.outDim, clamp: lim)
                     try shW2.encode(s.ke, x: ref(sc.sharedH), out: ref(sc.ffnOut), rows: T, accumulate: false)
-                    // Only split the command buffer when there are actual NVMe preads in flight!
-                    if let io = ioHandle {
-                        try s.commitAsync()
-                        try io.wait()
-                    }
+                }
 
-                    // CB_C: routed oQh2 experts + wsum/norm + m.up(accumulate into ffnOut) + ffnWR.wideWrite
+                func encodeOqhWave(passIndicesToHadamard: Bool) throws {
                     var table: MoEGroupTable?
                     if fastMoEKernel && T > 1 {
                         try s.ke.moeExpertGroup(indices: ref(sc.moeSlotIds), scores: ref(sc.moeW), table: moeTable,
                                                 nSlots: T * K, nTok: T)
                         table = moeTable
                     }
-                    if rowIdx != nil { try s.ke.zeroF32(out: ref(sc.moeH), count: T * K * I) }
+                    if rowIdx != nil { try s.ke.zeroF32(out: ref(sc.moeH), count: fastHalfMath ? ((T * K * I + 1) / 2) : (T * K * I)) }
                     try s.ke.oqh2W1Fast(x: ref(sc.routedRot), weight: w1w, rscale: w1rs, rowIdx: rowIdx,
                                         indices: ref(sc.moeSlotIds), scores: ref(sc.moeW), out: ref(sc.moeH),
                                         inDim: L, outDim: I, packedRows: packedRows, topK: K, nTok: T, limit: lim,
                                         wStride: rec / 4, rsStride: rec / 2, idxStride: rowIdx != nil ? rec / 2 : 0,
                                         table: table, hotSlots: hotLimit, coldWeight: cw1w, coldRscale: cw1rs,
                                         coldRowIdx: cw1ri, coldWStride: coldRec / 4, coldRSStride: coldRec / 2,
-                                        coldIdxStride: cw1ri != nil ? coldRec / 2 : 0, halfMath: fastHalfMath)
-                    try s.ke.oqhHadamard256(x: ref(sc.moeH), signs: sgn2, out: ref(sc.moeH), rows: T * K, dim: I, scores: ref(sc.moeW))
+                                        coldIdxStride: cw1ri != nil ? coldRec / 2 : 0, halfMath: fastHalfMath, halfH: fastHalfMath)
+                    try s.ke.oqhHadamard256(x: ref(sc.moeH), signs: sgn2, out: ref(sc.moeH), rows: T * K, dim: I,
+                                            scores: ref(sc.moeW),
+                                            indices: passIndicesToHadamard ? ref(sc.moeSlotIds) : nil,
+                                            halfIO: fastHalfMath)
                     try s.ke.oqh2W2Fast(h: ref(sc.moeH), weight: w2w, rscale: w2rs,
                                         indices: ref(sc.moeSlotIds), scores: ref(sc.moeW), part: ref(sc.moePart),
                                         inDim: I, outDim: L, topK: K, nTok: T, wStride: rec / 4, rsStride: rec / 2,
                                         table: table, hotSlots: hotLimit, coldWeight: cw2w, coldRscale: cw2rs,
-                                        coldWStride: coldRec / 4, coldRSStride: coldRec / 2, halfMath: fastHalfMath)
+                                        coldWStride: coldRec / 4, coldRSStride: coldRec / 2, halfMath: fastHalfMath, halfH: fastHalfMath)
+                }
+
+                if st.maxColdStagingNeeded(for: allIds, scores: allScores) <= st.coldSlots {
+                    let mapped: [Int32]
+                    let jobs: [PreadExpertStreamer.LoadJob]
+                    var claimedInFlight: [Int: Int] = [:]
+                    var deferredPromotes: [(expert: Int, hotSlot: Int, coldSlot: Int)] = []
+                    var usedPF: SelfSpecPrefetcher? = nil
+                    if let pf = activePrefetcher, coldSlab != nil {
+                        pf.releaseLayersBefore(st.layerIdx)
+                        var missed: [Int] = []
+                        var seenM = Set<Int>()
+                        for (idx, raw) in allIds.enumerated() {
+                            if allScores[idx] == 0 { continue }
+                            let e = Int(raw)
+                            if e >= 0 && seenM.insert(e).inserted && st.cache.slot(of: e) < 0 {
+                                missed.append(e)
+                            }
+                        }
+                        let claimed = pf.claim(layer: st.layerIdx, missedExperts: missed)
+                        let unpredicted = missed.count - claimed.ready.count - claimed.inFlight.count
+                        if pf.canStage(unpredictedMisses: unpredicted) {
+                            let r = try st.planResolvePrefetched(
+                                expertIds: allIds, scores: allScores,
+                                forcePromote: prefillForcePromote || isSoftRefresh || isExactStarve,
+                                prefetchedReady: claimed.ready, prefetchedInFlight: claimed.inFlight,
+                                coldCap: pf.fallbackSlots)
+                            mapped = r.slots; jobs = r.jobs; deferredPromotes = r.deferredPromotes
+                            claimedInFlight = claimed.inFlight
+                            usedPF = pf
+                        } else {
+                            pf.stopAndWait()
+                            activePrefetcher = nil
+                            let r = try st.planResolve(expertIds: allIds, scores: allScores,
+                                                       forcePromote: prefillForcePromote || isSoftRefresh || isExactStarve)
+                            mapped = r.slots; jobs = r.jobs
+                        }
+                    } else {
+                        let r = try st.planResolve(expertIds: allIds, scores: allScores,
+                                                   forcePromote: prefillForcePromote || isSoftRefresh || isExactStarve)
+                        mapped = r.slots; jobs = r.jobs
+                    }
+                    for i in 0..<mapped.count { slotsP[i] = mapped[i] }
+                    // Start NVMe preads asynchronously right before encoding CB_B!
+                    // Only pause background prefetcher when >= 4 urgent misses saturate NVMe QD alone.
+                    if jobs.count >= 4 { usedPF?.setUrgentIO(true) }
+                    let ioHandle = st.streamer.loadAsync(layer: st.layerIdx, jobs: jobs, hotSlab: slab, coldSlab: coldSlab)
+
+                    // CB_B: GDP/MQA attention + wideWrite + ffnWR + m.down + Hadamard + shared_experts (overlaps pread!)
+                    try encodeOverlapCB_B()
+                    // Only split the command buffer when there are actual NVMe preads (or in-flight prefetches) to wait for!
+                    if ioHandle != nil || !claimedInFlight.isEmpty {
+                        try s.commitAsync()
+                        if let io = ioHandle {
+                            defer { usedPF?.setUrgentIO(false) }
+                            try io.wait()
+                        }
+                        if let pf = usedPF, !claimedInFlight.isEmpty {
+                            let failed = pf.waitInFlight(layer: st.layerIdx, experts: Array(claimedInFlight.keys))
+                            if !failed.isEmpty {
+                                var fixJobs: [PreadExpertStreamer.LoadJob] = []
+                                for e in failed {
+                                    if let dp = deferredPromotes.first(where: { $0.expert == e }) {
+                                        fixJobs.append(.init(expert: e, slot: dp.hotSlot, isCold: false))
+                                    } else if let pfSlot = claimedInFlight[e] {
+                                        fixJobs.append(.init(expert: e, slot: pfSlot, isCold: true))
+                                    }
+                                }
+                                if !fixJobs.isEmpty {
+                                    try st.streamer.load(layer: st.layerIdx, jobs: fixJobs, hotSlab: slab, coldSlab: coldSlab)
+                                }
+                            }
+                            if let cs = coldSlab {
+                                let failedSet = Set(failed)
+                                for dp in deferredPromotes where !failedSet.contains(dp.expert) {
+                                    memcpy(slab.pointer(slot: dp.hotSlot), cs.pointer(slot: dp.coldSlot), lay.readBytes(expert: dp.expert))
+                                }
+                            }
+                        }
+                    }
+
+                    // CB_C: routed oQh2 experts + wsum/norm + m.up(accumulate into ffnOut) + ffnWR.wideWrite
+                    try encodeOqhWave(passIndicesToHadamard: false)
                     try s.ke.moeWSumRMSNorm(part: ref(sc.moePart), scores: ref(sc.moeW), weight: m.expertNorm,
                                             raw: ref(sc.routedOut), out: ref(sc.routedNormed), rows: T, dim: L, topK: K, eps: eps)
                     try m.up.encode(s.ke, x: ref(sc.routedNormed), out: ref(sc.ffnOut), rows: T, accumulate: true)
                     try s.ke.wideWrite(streams: ref(sc.streams), update: ref(sc.ffnOut), writeLogit: fwr.write,
                                        retentionLogit: fwr.retention, rows: T, streamsCount: S, dim: D,
-                                       maxForget: c.wideResidualMaxForget)
+                                       maxForget: c.wideResidualMaxForget, precomputed: true)
+                    try hook?("layer\(layer.spec.index)", s)
+                    continue
+                } else {
+                    // Wave-Batched Prefill (`T` up to 32 when cold misses exceed `coldSlots`, 100% bit-exact!):
+                    // Wave 0 overlaps hot promotions + first cold batch with CB_B; Waves 1+ saturate NVMe at
+                    // ascending-LBA batch=`coldSlots` while preserving prior waves' `moePart` slots untouched.
+                    if let pf = activePrefetcher {
+                        pf.stopAndWait()
+                        activePrefetcher = nil
+                    }
+                    let waves = st.planResolveWaves(expertIds: allIds, scores: allScores,
+                                                    forcePromote: prefillForcePromote || isSoftRefresh || isExactStarve)
+                    let w0 = waves[0]
+                    for i in 0..<w0.slots.count { slotsP[i] = w0.slots[i] }
+                    let ioHandle = st.streamer.loadAsync(layer: st.layerIdx, jobs: w0.jobs, hotSlab: slab, coldSlab: coldSlab)
+                    try encodeOverlapCB_B()
+                    if let io = ioHandle {
+                        try s.commitAsync()
+                        try io.wait()
+                    }
+                    try encodeOqhWave(passIndicesToHadamard: true)
+                    for wIdx in 1..<waves.count {
+                        try s.sync()
+                        let wave = waves[wIdx]
+                        if !wave.jobs.isEmpty {
+                            try st.streamer.load(layer: st.layerIdx, jobs: wave.jobs, hotSlab: slab, coldSlab: coldSlab)
+                        }
+                        for i in 0..<wave.slots.count { slotsP[i] = wave.slots[i] }
+                        try encodeOqhWave(passIndicesToHadamard: true)
+                    }
+                    try s.ke.moeWSumRMSNorm(part: ref(sc.moePart), scores: ref(sc.moeW), weight: m.expertNorm,
+                                            raw: ref(sc.routedOut), out: ref(sc.routedNormed), rows: T, dim: L, topK: K, eps: eps)
+                    try m.up.encode(s.ke, x: ref(sc.routedNormed), out: ref(sc.ffnOut), rows: T, accumulate: true)
+                    try s.ke.wideWrite(streams: ref(sc.streams), update: ref(sc.ffnOut), writeLogit: fwr.write,
+                                       retentionLogit: fwr.retention, rows: T, streamsCount: S, dim: D,
+                                       maxForget: c.wideResidualMaxForget, precomputed: true)
                     try hook?("layer\(layer.spec.index)", s)
                     continue
                 }
@@ -1209,26 +1665,38 @@ public final class MistralEngine: @unchecked Sendable {
             if let m = layer.moe, let sr = m.shortcutRead, let sn = m.shortcutNorm {
                 try s.ke.wideRead2RMS(streams: ref(sc.streams), readLogit1: layer.attnWR.read, weight1: layer.inputNorm,
                                       readLogit2: sr, weight2: sn, out1: ref(sc.mixIn), out2: ref(sc.shortIn),
-                                      rows: T, streamsCount: S, dim: D, eps: eps)
+                                      rows: T, streamsCount: S, dim: D, eps: eps, precomputed: true)
             } else {
                 try s.ke.wideReadRMS(streams: ref(sc.streams), readLogit: layer.attnWR.read, weight: layer.inputNorm,
-                                     out: ref(sc.mixIn), rows: T, streamsCount: S, dim: D, eps: eps)
+                                     out: ref(sc.mixIn), rows: T, streamsCount: S, dim: D, eps: eps, precomputed: true)
             }
             if let g = layer.gdp {
-                try encodeGDP(s, g, layerIdx: layer.spec.index, rows: T, capture: capture, treeSplit: treeSplit)
+                try encodeGDP(s, g, layerIdx: layer.spec.index, rows: T, capture: capture, treeSplit: treeSplit,
+                              roundPrevReplay: roundPrevReplay, roundConvKeep: roundConvKeep,
+                              roundConvBranch: roundConvBranch, roundOldWideBank: roundOldWideBank,
+                              roundNewWideBank: roundNewWideBank, discardGDPState: discardGDPState)
             } else if let a = layer.mqa {
                 try encodeMQA(s, a, x: ref(sc.mixIn), out: ref(sc.mixOut), rows: T, base: position, sharedSel: &sharedSel, treeSplit: treeSplit)
             }
             try s.ke.wideWrite(streams: ref(sc.streams), update: ref(sc.mixOut), writeLogit: layer.attnWR.write,
                                retentionLogit: layer.attnWR.retention, rows: T, streamsCount: S, dim: D,
-                               maxForget: c.wideResidualMaxForget)
+                               maxForget: c.wideResidualMaxForget, precomputed: true)
             if let fwr = layer.ffnWR, let pn = layer.postNorm {
                 try encodeFFN(s, layer, fwr: fwr, postNorm: pn, rows: T, treeSplit: treeSplit)
             }
             try hook?("layer\(layer.spec.index)", s)
         }
         try s.ke.wideReadRMS(streams: ref(sc.streams), readLogit: readout, weight: finalNorm, out: ref(sc.hidden),
-                             rows: T, streamsCount: S, dim: D, eps: eps)
+                             rows: T, streamsCount: S, dim: D, eps: eps, precomputed: true)
+        if !discardGDPState {
+            pendingGDPReplay = nil
+            pendingConvKeep = nil
+            pendingConvBranchStart = 1
+            if capture && (T > historyRows || treeSplit > 0) {
+                activeWideBank = roundNewWideBank
+                if treeSplit == 0 || roundPrevReplay != nil { activeGDPBuf ^= 1 }
+            }
+        }
     }
 
     func encodeFFN(_ s: GPUSession, _ layer: DecoderLayer, fwr: WideRes, postNorm pn: BufferRef, rows T: Int, treeSplit: Int = 0) throws {
@@ -1236,7 +1704,7 @@ public final class MistralEngine: @unchecked Sendable {
         let D = c.hiddenSize, S = c.numResidualStreams
         let sc = scratch
         try s.ke.wideReadRMS(streams: ref(sc.streams), readLogit: fwr.read, weight: pn, out: ref(sc.ffnIn),
-                             rows: T, streamsCount: S, dim: D, eps: eps)
+                             rows: T, streamsCount: S, dim: D, eps: eps, precomputed: true)
         if let (w1, w2) = layer.dense {
             try w1.encode(s.ke, x: ref(sc.ffnIn), out: ref(sc.denseH), rows: T)
             try s.ke.clampedReLU2(x: ref(sc.denseH), out: ref(sc.denseH), count: T * w1.outDim, clamp: c.activationTanhClampScale)
@@ -1246,68 +1714,82 @@ public final class MistralEngine: @unchecked Sendable {
                           out: ref(sc.ffnOut), rows: T, layerIdx: layer.spec.index, treeSplit: treeSplit)
         }
         try s.ke.wideWrite(streams: ref(sc.streams), update: ref(sc.ffnOut), writeLogit: fwr.write,
-                           retentionLogit: fwr.retention, rows: T, streamsCount: S, dim: D, maxForget: c.wideResidualMaxForget)
+                           retentionLogit: fwr.retention, rows: T, streamsCount: S, dim: D,
+                           maxForget: c.wideResidualMaxForget, precomputed: true)
     }
 
-    func encodeGDP(_ s: GPUSession, _ g: GDPLayer, layerIdx: Int, rows T: Int, capture: Bool, treeSplit: Int = 0) throws {
+    func encodeGDP(_ s: GPUSession, _ g: GDPLayer, layerIdx: Int, rows T: Int, capture: Bool, treeSplit: Int = 0,
+                   roundPrevReplay: (startRow: Int, count: Int)? = nil, roundConvKeep: Int? = nil,
+                   roundConvBranch: Int = 1, roundOldWideBank: Int = 0, roundNewWideBank: Int = 0,
+                   discardGDPState: Bool = false) throws {
         let c = config
         let sc = scratch
-        let C = c.gdpConvDim, OD = c.gdpOutDim, W = C + OD, K = c.linearConvKernelDim
-        // Tree rounds always use post-t0 snapshot (`store = 4`) + replay (`wideConvOut`, `wideDB`).
-        let replay = capture && (T > historyRows || treeSplit > 0)
-        let convOut = replay ? ref(g.wideConvOut) : ref(sc.gdpConvOut)
-        let db = replay ? ref(g.wideDB) : ref(sc.gdpDB)
-        let wqkvg = shadowGDPWqkvg[layerIdx] ?? g.wqkvg
+        let C = c.gdpConvDim, OD = c.gdpOutDim, DB = c.gdpDecayBetaDim, W = C + OD, K = c.linearConvKernelDim
+        // Linear wide blocks and tree rounds use ping-pong snapshot + in-register prefix replay (`wideConvOut`, `wideDB`).
+        let replay = !discardGDPState && capture && (T > historyRows || treeSplit > 0)
+        let convOut = replay ? ref(g.wideConvOut, floats: roundNewWideBank * wideHalfRows * C) : ref(sc.gdpConvOut)
+        let db = replay ? ref(g.wideDB, floats: roundNewWideBank * wideHalfRows * DB) : ref(sc.gdpDB)
+        let prevQKV = roundPrevReplay.map { ref(g.wideConvOut, floats: (roundOldWideBank * wideHalfRows + $0.startRow) * C) }
+        let prevDB = roundPrevReplay.map { ref(g.wideDB, floats: (roundOldWideBank * wideHalfRows + $0.startRow) * DB) }
+        let wqkvg = (useDenseShadows ? shadowGDPWqkvg[layerIdx] : nil) ?? g.wqkvg
         try wqkvg.encode(s.ke, x: ref(sc.mixIn), out: ref(sc.gdpQKVG), rows: T)
         try g.wdb.encode(s.ke, x: ref(sc.mixIn), out: db, rows: T)
-        if capture {
-            if K > 1 {
-                try s.ke.copyRows(src: ref(g.convState), dst: ref(g.convBackup), rows: K - 1, cols: C, srcStride: C, dstStride: C)
-            }
-            try s.ke.copyRows(src: ref(sc.gdpQKVG), dst: ref(g.convInputSave), rows: T, cols: C, srcStride: W, dstStride: C)
-        }
+        let convFlags: UInt32 = (discardGDPState ? 1 : 0)
+            | ((!discardGDPState && capture) ? 2 : 0)
+            | ((roundConvKeep != nil && K > 1) ? 4 : 0)
         try s.ke.gdpConv1dSiLU(convState: ref(g.convState), x: ref(sc.gdpQKVG), weight: g.conv, out: convOut,
-                               channels: C, seqLen: T, kernelSize: K, xStride: W, outStride: C, treeSplit: treeSplit)
-        let storeMode: UInt32 = !capture ? 0 : (treeSplit > 0 ? 4 : (replay ? 2 : 1))
-        let p = gdpParams(seqLen: T, store: storeMode, treeSplit: treeSplit)
+                               channels: C, seqLen: T, kernelSize: K, xStride: W, outStride: C, treeSplit: treeSplit,
+                               flags: convFlags, rbKeep: roundConvKeep ?? 0, rbBranch: roundConvBranch,
+                               convBackup: ref(g.convBackup), convInSave: ref(g.convInputSave))
+        let storeMode: UInt32 = discardGDPState ? 5 : (!capture ? 0 : (treeSplit > 0 ? 4 : (replay ? 2 : 1)))
+        let writePreSnap: UInt32 = (storeMode == 2 && roundPrevReplay != nil) ? 1 : 0
+        let p = gdpParams(seqLen: T, store: storeMode, treeSplit: treeSplit,
+                          prevLen: roundPrevReplay?.count ?? 0, writePreSnap: writePreSnap)
         try s.ke.gdpRecurrence(qkv: convOut, decayBeta: db, aLog: g.aLog, dtBias: g.dtBias,
-                               state: ref(g.state), y: ref(sc.gdpY), history: capture ? ref(replay ? g.snapshot : g.history) : nil,
-                               params: p, dk: c.linearKeyHeadDim)
+                               state: ref(gdpState(g)), y: ref(sc.gdpY),
+                               history: storeMode == 1 ? ref(g.history) : ref(gdpSnap(g)),
+                               params: p, dk: c.linearKeyHeadDim, prevQKV: prevQKV, prevDB: prevDB)
         try s.ke.rmsNormGated64(x: ref(sc.gdpY), gate: ref(sc.gdpQKVG, floats: C), weight: g.oNorm, out: ref(sc.gdpNormed),
                                 rows: T, groups: OD / 64, eps: eps, xStride: OD, gateStride: W, outStride: OD)
         try g.oProj.encode(s.ke, x: ref(sc.gdpNormed), out: ref(sc.mixOut), rows: T)
     }
 
-    func gdpParams(seqLen T: Int, store: UInt32, treeSplit: Int = 0) -> GDPParams {
+    func gdpParams(seqLen T: Int, store: UInt32, treeSplit: Int = 0,
+                   prevLen: Int = 0, writePreSnap: UInt32 = 1) -> GDPParams {
         let c = config
         return GDPParams(seqLen: UInt32(T), nHeads: UInt32(c.linearNumValueHeads), dv: UInt32(c.linearValueHeadDim),
                          hSteps: UInt32(c.linearNumHouseholder), qkvStride: UInt32(c.gdpConvDim), qOff: 0, kOff: UInt32(c.gdpQDim),
                          vOff: UInt32(c.gdpQDim + c.gdpKDim), dbStride: UInt32(c.gdpDecayBetaDim), yStride: UInt32(c.gdpOutDim),
                          storeHistory: store, hasLowerBound: c.linearDecayLowerBound != nil ? 1 : 0,
-                         lowerBound: c.linearDecayLowerBound ?? 0, treeSplit: UInt32(treeSplit))
+                         lowerBound: c.linearDecayLowerBound ?? 0, treeSplit: UInt32(treeSplit),
+                         prevLen: UInt32(prevLen), writePreSnap: writePreSnap)
     }
 
-    /// Restore `g.state` on GPU from `g.history[row]` (lazy exact rollback, avoiding 52MB CPU memcpy) or replay
-    /// the accepted prefix of a wide/tree verify block from snapshots. Encoded lazily into the next trunk CB.
-    func encodePendingReplay(_ s: GPUSession) throws {
-        if let copy = pendingMQATreeCopy {
-            pendingMQATreeCopy = nil
-            let HD = config.headDim, VD = config.vHeadDim
-            for l in layers {
-                guard let a = l.mqa else { continue }
-                try s.ke.copyRows(src: ref(a.kCache, floats: (copy.base + copy.srcOff) * HD),
-                                  dst: ref(a.kCache, floats: (copy.base + 1) * HD),
-                                  rows: copy.count, cols: HD, srcStride: HD, dstStride: HD)
-                try s.ke.copyRows(src: ref(a.vCache, floats: (copy.base + copy.srcOff) * VD),
-                                  dst: ref(a.vCache, floats: (copy.base + 1) * VD),
-                                  rows: copy.count, cols: VD, srcStride: VD, dstStride: VD)
-                if let ix = a.indexer {
-                    try s.ke.copyRows(src: ref(ix.keyCache, floats: (copy.base + copy.srcOff) * ix.dim),
-                                      dst: ref(ix.keyCache, floats: (copy.base + 1) * ix.dim),
-                                      rows: copy.count, cols: ix.dim, srcStride: ix.dim, dstStride: ix.dim)
-                }
+    /// Compact Branch-B accepted MQA KV/indexer rows into contiguous `[base + 1 ...]` before the next forward pass.
+    func encodePendingMQATreeCopy(_ s: GPUSession) throws {
+        guard let copy = pendingMQATreeCopy else { return }
+        pendingMQATreeCopy = nil
+        let HD = config.headDim, VD = config.vHeadDim
+        for l in layers {
+            guard let a = l.mqa else { continue }
+            try s.ke.copyRows(src: ref(a.kCache, floats: (copy.base + copy.srcOff) * HD),
+                              dst: ref(a.kCache, floats: (copy.base + 1) * HD),
+                              rows: copy.count, cols: HD, srcStride: HD, dstStride: HD)
+            try s.ke.copyRows(src: ref(a.vCache, floats: (copy.base + copy.srcOff) * VD),
+                              dst: ref(a.vCache, floats: (copy.base + 1) * VD),
+                              rows: copy.count, cols: VD, srcStride: VD, dstStride: VD)
+            if let ix = a.indexer {
+                try s.ke.copyRows(src: ref(ix.keyCache, floats: (copy.base + copy.srcOff) * ix.dim),
+                                  dst: ref(ix.keyCache, floats: (copy.base + 1) * ix.dim),
+                                  rows: copy.count, cols: ix.dim, srcStride: ix.dim, dstStride: ix.dim)
             }
         }
+    }
+
+    /// Standalone flush of pending MQA tree copy, convState rollback, legacy history restore, or GDP prefix replay
+    /// into `gdpState(g)` (used only by `flushPendingReplay`, multi-round self-spec save, legacy `historyRows`, or wide-PLD bank collision).
+    func encodePendingReplay(_ s: GPUSession) throws {
+        try encodePendingMQATreeCopy(s)
         if let keep = pendingConvKeep {
             pendingConvKeep = nil
             let bs = pendingConvBranchStart
@@ -1338,31 +1820,21 @@ public final class MistralEngine: @unchecked Sendable {
             let stateN = c.linearNumValueHeads * c.linearValueHeadDim * c.linearKeyHeadDim
             for l in layers {
                 guard let g = l.gdp else { continue }
-                try s.ke.copyRows(src: ref(g.history, floats: row * stateN), dst: ref(g.state),
+                try s.ke.copyRows(src: ref(g.history, floats: row * stateN), dst: ref(gdpState(g)),
                                   rows: 1, cols: stateN, srcStride: stateN, dstStride: stateN)
             }
         }
-        if let tr = pendingTreeReplay {
-            pendingTreeReplay = nil
-            let C = config.gdpConvDim, DB = config.gdpDecayBetaDim
-            let p = gdpParams(seqLen: tr.count, store: 3)
-            for l in layers {
-                guard let g = l.gdp else { continue }
-                try s.ke.gdpRecurrence(qkv: ref(g.wideConvOut, floats: tr.startRow * C),
-                                       decayBeta: ref(g.wideDB, floats: tr.startRow * DB),
-                                       aLog: g.aLog, dtBias: g.dtBias, state: ref(g.state), y: ref(scratch.gdpY),
-                                       history: ref(g.snapshot), params: p, dk: config.linearKeyHeadDim)
-            }
-            return
-        }
-        guard let keep = pendingReplayRows else { return }
-        pendingReplayRows = nil
-        let p = gdpParams(seqLen: keep, store: 3)
+        guard let rp = pendingGDPReplay else { return }
+        pendingGDPReplay = nil
+        let C = config.gdpConvDim, DB = config.gdpDecayBetaDim
+        let bankOff = activeWideBank * wideHalfRows
+        let p = gdpParams(seqLen: rp.count, store: 3)
         for l in layers {
             guard let g = l.gdp else { continue }
-            try s.ke.gdpRecurrence(qkv: ref(g.wideConvOut), decayBeta: ref(g.wideDB), aLog: g.aLog, dtBias: g.dtBias,
-                                   state: ref(g.state), y: ref(scratch.gdpY), history: ref(g.snapshot), params: p,
-                                   dk: config.linearKeyHeadDim)
+            try s.ke.gdpRecurrence(qkv: ref(g.wideConvOut, floats: (bankOff + rp.startRow) * C),
+                                   decayBeta: ref(g.wideDB, floats: (bankOff + rp.startRow) * DB),
+                                   aLog: g.aLog, dtBias: g.dtBias, state: ref(gdpState(g)), y: ref(scratch.gdpY),
+                                   history: ref(gdpSnap(g)), params: p, dk: config.linearKeyHeadDim)
         }
     }
 
@@ -1420,9 +1892,13 @@ public final class MistralEngine: @unchecked Sendable {
                     try s.ke.indexerScores(q: ref(sc.idxQ), keys: ref(ix.keyCache), weights: ref(sc.idxW),
                                            out: ref(sc.idxScores), params: idxParams)
                 }
-                try s.sync()
-                selectTopK(scores: sc.idxScores.contents().assumingMemoryBound(to: Float.self), rows: T, kvLen: kvLen,
-                           k: ix.topK, out: sc.sel.contents().assumingMemoryBound(to: Int32.self))
+                if fastMoEKernel {
+                    try s.ke.indexerTopKRadix(scores: ref(sc.idxScores), outSel: ref(sc.sel), rows: T, kvLen: kvLen, topK: ix.topK)
+                } else {
+                    try s.sync()
+                    selectTopK(scores: sc.idxScores.contents().assumingMemoryBound(to: Float.self), rows: T, kvLen: kvLen,
+                               k: ix.topK, out: sc.sel.contents().assumingMemoryBound(to: Int32.self))
+                }
                 nSel = ix.topK
                 sharedSel = nSel
             } else {
@@ -1437,9 +1913,18 @@ public final class MistralEngine: @unchecked Sendable {
         let sdpaParams = SDPAParams(nHeads: UInt32(H), headDim: UInt32(HD), kvLen: UInt32(kvLen), qLen: UInt32(sdpaRows),
                                     nSel: UInt32(nSel), scale: 1 / Float(HD).squareRoot(), qStride: UInt32(QS),
                                     outStride: UInt32(H * VD), kvStride: UInt32(HD), treeSplit: UInt32(onlyLast ? 0 : treeSplit))
+        let activeKeys = nSel > 0 ? nSel : kvLen
         if fastMoEKernel && H % 16 == 0 && HD == 256 && VD == 256 && sdpaRows >= 4 {
             try s.ke.mqaSDPASimdgroup(q: sdpaQ, keys: ref(a.kCache), values: ref(a.vCache),
                                       selected: nSel > 0 ? ref(sc.sel) : nil, out: ref(sc.mqaAttn), params: sdpaParams)
+        } else if fastMoEKernel && H % 16 == 0 && HD == 256 && VD == 256 && sdpaRows < 4 && activeKeys >= 128 {
+            let baseTGs = sdpaRows * (H / 16)
+            let maxSplits = min(16, max(1, (activeKeys + 63) / 64))
+            let nSplits = min(maxSplits, max(1, (40 + baseTGs - 1) / baseTGs))
+            try s.ke.mqaSDPASimdgroupSplitK(q: sdpaQ, keys: ref(a.kCache), values: ref(a.vCache),
+                                            selected: nSel > 0 ? ref(sc.sel) : nil,
+                                            partO: ref(sc.mqaSplitO), partM: ref(sc.mqaSplitM), partL: ref(sc.mqaSplitL),
+                                            out: ref(sc.mqaAttn), params: sdpaParams, nSplits: nSplits)
         } else {
             try s.ke.mqaSDPA(q: sdpaQ, keys: ref(a.kCache), values: ref(a.vCache),
                              selected: nSel > 0 ? ref(sc.sel) : nil, out: ref(sc.mqaAttn), params: sdpaParams)
@@ -1466,26 +1951,59 @@ public final class MistralEngine: @unchecked Sendable {
         try m.gate.encode(s.ke, x: shortIn, out: ref(sc.moeLogits), rows: T)
         var slotLUT: BufferRef? = nil
         var activeBias: Float = 0
+        var activeExactTopJ = expertCacheExactTopJ
         var zeroSyncLayer = false
-        if !isMTP, case .streamed(let st, _) = m.experts, st.isCacheWarm {
-            if allowZeroSyncResident && expertCacheBias < 0 {
+        var isSoftRefresh = false
+        var isExactStarve = false
+        var layerMaxK = isMTP || promptExpertFloor > 0 ? 0 : routerMaxK
+        var layerMinK = isMTP ? K : routerMinK
+        var layerTrueMaxK = 0
+        var layerJ = expertBlockExactJ
+        var statsRef: BufferRef? = nil
+        var hitsRef: BufferRef? = nil
+        if !isMTP, case .streamed(let st, _) = m.experts,
+           (allowPartialResidentDraft ? (st.warmFraction >= 0.55) : st.isCacheWarm) {
+            if allowZeroSyncResident && expertCacheBias < 0 && !refreshLayers.contains(layerIdx) {
                 slotLUT = st.slotLUTRef
                 activeBias = -1.0
+                activeExactTopJ = 0
                 zeroSyncLayer = true
+                let isEdge = layerIdx >= 0 && (layerIdx <= 4 || layerIdx >= c.numHiddenLayers - 5)
+                let isEarlyPruned = (st.slab.segmentRef("w1.row_idx") != nil)
+                layerMaxK = starveExactRefresh ? 0 : (routerMaxK > 0 ? min(K, routerMaxK + (isEdge ? 2 : (isEarlyPruned ? 1 : 0))) : 0)
+                layerMinK = starveExactRefresh ? K : (routerMaxK > 0 ? min(layerMaxK, routerMinK + (isEdge ? 1 : 0)) : routerMinK)
+                layerTrueMaxK = (starveExactRefresh || layerMaxK >= 4) ? K : layerMaxK
+                layerJ = (routerMaxK > 0 && isEdge) ? max(2, expertBlockExactJ) : expertBlockExactJ
+                if layerIdx >= 0 {
+                    statsRef = ref(sc.routerStats, floats: layerIdx * 192)
+                    if layerIdx < 64 { zeroSyncRanMask |= (UInt64(1) << UInt64(layerIdx)) }
+                }
+                hitsRef = st.slotHitsRef
+            } else if starveExactRefresh && refreshLayers.contains(layerIdx) && expertCacheBias < 0 {
+                isExactStarve = true
+                layerMaxK = 0
+                layerMinK = K
+            } else if (softRefreshActive || refreshLayers.contains(layerIdx)) && expertCacheBias < 0 && promptExpertFloor == 0 {
+                slotLUT = st.slotLUTRef
+                activeBias = 3.5
+                activeExactTopJ = 2
+                isSoftRefresh = true
             } else if expertCacheBias > 0 {
                 slotLUT = st.slotLUTRef
                 activeBias = expertCacheBias
             }
         }
+        let fullTopK = isMTP || promptExpertFloor > 0 || isExactStarve
         try s.ke.routerTopK(logits: ref(sc.moeLogits), bias: m.routerBias, outIds: ref(sc.moeIds), outWeights: ref(sc.moeW),
                             rows: T, numExperts: c.nRoutedExperts, topK: K, scale: c.routedScalingFactor,
                             sigmoid: c.scoringFunc == "sigmoid", biasOnLogits: c.routerBiasSpace == "logit",
                             normTopK: c.normTopkProb,
-                            topP: isMTP ? 1.0 : routerTopP,
-                            minK: isMTP ? K : routerMinK,
-                            slotLUT: slotLUT, cacheBias: activeBias, exactTopJ: zeroSyncLayer ? 0 : expertCacheExactTopJ,
-                            blockBias: isMTP ? 0 : expertBlockBias, blockExactJ: expertBlockExactJ,
-                            maxK: isMTP ? 0 : routerMaxK, treeSplit: isMTP ? 0 : treeSplit)
+                            topP: (fullTopK || (zeroSyncLayer && starveExactRefresh)) ? 1.0 : routerTopP,
+                            minK: layerMinK,
+                            slotLUT: slotLUT, cacheBias: activeBias, exactTopJ: activeExactTopJ,
+                            blockBias: fullTopK ? 0 : (zeroSyncLayer || expertCacheBias >= 0 || isSoftRefresh ? expertBlockBias : 0),
+                            blockExactJ: layerJ, maxK: layerMaxK, treeSplit: isMTP ? 0 : treeSplit,
+                            trueMaxK: layerTrueMaxK, routerStats: statsRef, slotHits: hitsRef)
         try m.down.encode(s.ke, x: shortIn, out: ref(sc.routedIn), rows: T)
         let lim = c.activationTanhClampScale
 
@@ -1520,30 +2038,35 @@ public final class MistralEngine: @unchecked Sendable {
                          w1: (BufferRef, BufferRef), w2: (BufferRef, BufferRef), rowIdx: BufferRef?, packedRows: Int,
                          signs1: BufferRef, signs2: BufferRef, s1: (Int, Int), s2: (Int, Int), idxStride: Int,
                          hotSlots: Int? = nil, cw1: (BufferRef, BufferRef)? = nil, cw2: (BufferRef, BufferRef)? = nil,
-                         crowIdx: BufferRef? = nil, coldRec: Int = 0) throws {
-            try s.ke.oqhHadamard256(x: x, signs: signs1, out: xRot, rows: n, dim: L)
+                         crowIdx: BufferRef? = nil, coldRec: Int = 0,
+                         skipInputHadamard: Bool = false, passIndicesToHadamard: Bool = false) throws {
+            if !skipInputHadamard {
+                try s.ke.oqhHadamard256(x: x, signs: signs1, out: xRot, rows: n, dim: L)
+            }
             var table: MoEGroupTable?
             if fastMoEKernel && n > 1 {
                 try s.ke.moeExpertGroup(indices: idx, scores: sco, table: moeTable, nSlots: n * K, nTok: n)
                 table = moeTable
             }
             if rowIdx != nil {
-                try s.ke.zeroF32(out: h, count: n * K * I)
+                try s.ke.zeroF32(out: h, count: fastHalfMath ? ((n * K * I + 1) / 2) : (n * K * I))
             }
             try s.ke.oqh2W1Fast(x: xRot, weight: w1.0, rscale: w1.1, rowIdx: rowIdx, indices: idx, scores: sco, out: h,
                                 inDim: L, outDim: I, packedRows: packedRows, topK: K, nTok: n, limit: lim,
                                 wStride: s1.0, rsStride: s1.1, idxStride: idxStride, table: table,
                                 hotSlots: hotSlots, coldWeight: cw1?.0, coldRscale: cw1?.1, coldRowIdx: crowIdx,
                                 coldWStride: coldRec / 4, coldRSStride: coldRec / 2,
-                                coldIdxStride: crowIdx != nil ? coldRec / 2 : 0, halfMath: fastHalfMath)
-            try s.ke.oqhHadamard256(x: h, signs: signs2, out: h, rows: n * K, dim: I, scores: sco)
+                                coldIdxStride: crowIdx != nil ? coldRec / 2 : 0, halfMath: fastHalfMath, halfH: fastHalfMath)
+            try s.ke.oqhHadamard256(x: h, signs: signs2, out: h, rows: n * K, dim: I, scores: sco,
+                                    indices: passIndicesToHadamard ? idx : nil, halfIO: fastHalfMath)
             try s.ke.oqh2W2Fast(h: h, weight: w2.0, rscale: w2.1, indices: idx, scores: sco, part: part,
                                 inDim: I, outDim: L, topK: K, nTok: n, wStride: s2.0, rsStride: s2.1, table: table,
                                 hotSlots: hotSlots, coldWeight: cw2?.0, coldRscale: cw2?.1,
-                                coldWStride: coldRec / 4, coldRSStride: coldRec / 2, halfMath: fastHalfMath)
+                                coldWStride: coldRec / 4, coldRSStride: coldRec / 2, halfMath: fastHalfMath, halfH: fastHalfMath)
         }
 
-        func experts(rows: Range<Int>, indices: MTLBuffer) throws {
+        func experts(rows: Range<Int>, indices: MTLBuffer,
+                     skipInputHadamard: Bool = false, passIndicesToHadamard: Bool = false) throws {
             let n = rows.count, r0 = rows.lowerBound
             let x = ref(sc.routedIn, floats: r0 * L), idx = ref(indices, floats: r0 * K), sco = ref(sc.moeW, floats: r0 * K)
             let h = ref(sc.moeH, floats: r0 * K * I), o = ref(sc.routedOut, floats: r0 * L)
@@ -1553,7 +2076,8 @@ public final class MistralEngine: @unchecked Sendable {
                 switch m.experts {
                 case .oqh2(let w1, let w2, let sgn1, let sgn2, let s1, let s2):
                     try oqh2Experts(n: n, x: x, xRot: xRot, idx: idx, sco: sco, h: h, part: part, w1: w1, w2: w2,
-                                    rowIdx: nil, packedRows: I, signs1: sgn1, signs2: sgn2, s1: s1, s2: s2, idxStride: 0)
+                                    rowIdx: nil, packedRows: I, signs1: sgn1, signs2: sgn2, s1: s1, s2: s2, idxStride: 0,
+                                    skipInputHadamard: skipInputHadamard, passIndicesToHadamard: passIndicesToHadamard)
                 case .streamed(let st, let signs):
                     let slab = st.slab, rec = slab.recordBytes, lay = slab.layout
                     guard let (sgn1, sgn2) = signs,
@@ -1577,7 +2101,8 @@ public final class MistralEngine: @unchecked Sendable {
                                     signs1: sgn1, signs2: sgn2, s1: (rec / 4, rec / 2), s2: (rec / 4, rec / 2),
                                     idxStride: rowIdx != nil ? rec / 2 : 0,
                                     hotSlots: cs != nil ? st.hotSlots : nil, cw1: cw1, cw2: cw2,
-                                    crowIdx: cs?.segmentRef("w1.row_idx", layout: lay), coldRec: cs?.recordBytes ?? 0)
+                                    crowIdx: cs?.segmentRef("w1.row_idx", layout: lay), coldRec: cs?.recordBytes ?? 0,
+                                    skipInputHadamard: skipInputHadamard, passIndicesToHadamard: passIndicesToHadamard)
                 default: break
                 }
                 return
@@ -1660,17 +2185,33 @@ public final class MistralEngine: @unchecked Sendable {
                 let scP = sc.moeW.contents().assumingMemoryBound(to: Float.self)
                 let slots = sc.moeSlotIds.contents().assumingMemoryBound(to: Int32.self)
                 let all = Array(UnsafeBufferPointer(start: ids, count: T * K))
-                let scores = Array(UnsafeBufferPointer(start: scP, count: T * K))
-                if st.coldMissCount(for: all, scores: scores) <= st.coldSlots {
-                    let mapped = try st.resolve(expertIds: all, scores: scores, forcePromote: prefillForcePromote)
+                var scores = Array(UnsafeBufferPointer(start: scP, count: T * K))
+                if !isMTP && promptExpertFloor > 0 && promptExpertFloor < K {
+                    st.cache.retainAvailableExperts(ids: all, scores: &scores, topK: K,
+                                                    floor: promptExpertFloor, normalize: c.normTopkProb)
+                    scP.update(from: scores, count: scores.count)
+                }
+                let promoteNow = prefillForcePromote || isSoftRefresh || isExactStarve
+                if st.maxColdStagingNeeded(for: all, scores: scores) <= st.coldSlots {
+                    let mapped = try st.resolve(expertIds: all, scores: scores, forcePromote: promoteNow)
                     for i in 0..<mapped.count { slots[i] = mapped[i] }
                     try experts(rows: 0..<T, indices: sc.moeSlotIds)
+                } else if isOqh2 {
+                    let waves = st.planResolveWaves(expertIds: all, scores: scores, forcePromote: promoteNow)
+                    for (wIdx, wave) in waves.enumerated() {
+                        if wIdx > 0 { try s.sync() }
+                        if !wave.jobs.isEmpty {
+                            try st.streamer.load(layer: st.layerIdx, jobs: wave.jobs, hotSlab: st.slab, coldSlab: st.sharedColdSlab)
+                        }
+                        for i in 0..<wave.slots.count { slots[i] = wave.slots[i] }
+                        try experts(rows: 0..<T, indices: sc.moeSlotIds, skipInputHadamard: wIdx > 0, passIndicesToHadamard: true)
+                    }
                 } else {
                     for r in 0..<T {
                         if r > 0 { try s.sync() }
                         let mapped = try st.resolve(expertIds: Array(all[(r * K)..<((r + 1) * K)]),
                                                     scores: Array(scores[(r * K)..<((r + 1) * K)]),
-                                                    forcePromote: prefillForcePromote)
+                                                    forcePromote: promoteNow)
                         for i in 0..<K { slots[r * K + i] = mapped[i] }
                         try experts(rows: r..<(r + 1), indices: sc.moeSlotIds)
                     }
@@ -1686,11 +2227,51 @@ public final class MistralEngine: @unchecked Sendable {
             try s.ke.rmsNorm(x: ref(sc.routedOut), weight: m.expertNorm, out: ref(sc.routedNormed), rows: T, dim: L, eps: eps)
         }
         try m.up.encode(s.ke, x: ref(sc.routedNormed), out: out, rows: T)
-        let shW1 = (!isMTP && layerIdx >= 0) ? (shadowSharedW1[layerIdx] ?? m.sharedW1) : m.sharedW1
-        let shW2 = (!isMTP && layerIdx >= 0) ? (shadowSharedW2[layerIdx] ?? m.sharedW2) : m.sharedW2
+        let shW1 = (useDenseShadows && !isMTP && layerIdx >= 0) ? (shadowSharedW1[layerIdx] ?? m.sharedW1) : m.sharedW1
+        let shW2 = (useDenseShadows && !isMTP && layerIdx >= 0) ? (shadowSharedW2[layerIdx] ?? m.sharedW2) : m.sharedW2
         try shW1.encode(s.ke, x: ffnIn, out: ref(sc.sharedH), rows: T)
         try s.ke.clampedReLU2(x: ref(sc.sharedH), out: ref(sc.sharedH), count: T * shW1.outDim, clamp: lim)
         try shW2.encode(s.ke, x: ref(sc.sharedH), out: out, rows: T, accumulate: true)
+    }
+
+    /// 5-pass zero-CPU-sync mathematically certified exact argmax (100% provably bit-exact greedy).
+    private func encodeCertifiedArgmax(_ s: GPUSession, _ ch: CertifiedVerifyHead, x: BufferRef, rows m: Int,
+                                       outRow: Int, headScales scl: BufferRef, headBiases bia: BufferRef) throws {
+        let D = config.hiddenSize
+        let V = ch.vocab
+        let passes = max(16, options.lmHeadPasses)
+        let xNorm = ref(ch.metaBuf, floats: 0)
+        let muDot = ref(ch.metaBuf, floats: 8)
+        let candCount = ref(ch.metaBuf, floats: 16)
+        let overflow = ref(ch.metaBuf, floats: 24)
+        let threshold = ref(ch.metaBuf, floats: 32)
+        try s.ke.lmHeadCertNorms(x: x, mu: ch.mu.map { BufferRef($0) }, xNorm: xNorm, muDot: muDot,
+                                 candCount: candCount, overflow: overflow, rows: m, inDim: D, muNorm: ch.muNorm)
+        let q4W = ch.weight.map { BufferRef($0) } ?? head.weight
+        let q4S = ch.scales.map { BufferRef($0) } ?? scl
+        let q4B = ch.biases.map { BufferRef($0) } ?? bia
+        let slackScale: Float = ch.hasMean ? (0.001 * ch.muNorm) : 0.0
+        let nTg = try s.ke.lmHeadCertPass1Q4SG(x: x, weight: q4W, scales: q4S, biases: q4B,
+                                               errEff: BufferRef(ch.errEff), xNorm: xNorm, ubOut: BufferRef(ch.ubBuf),
+                                               tgMaxLb: ref(scratch.partMax), tgBestLow: ref(scratch.partSum),
+                                               tgBestIdx: ref(scratch.partIdx), rows: m, inDim: D, vocab: V,
+                                               passes: passes, slackScale: slackScale, slackAbs: 1e-3)
+        try s.ke.lmHeadCertPass1b(bits: ch.srcBits, x: x, weight: head.weight, scales: scl, biases: bia,
+                                  tgMaxLb: ref(scratch.partMax), tgBestLow: ref(scratch.partSum),
+                                  tgBestIdx: ref(scratch.partIdx), muDot: muDot, overflow: overflow,
+                                  thresholdOut: threshold, rows: m, inDim: D, nTg: nTg)
+        try s.ke.lmHeadCertFilter(ubOut: BufferRef(ch.ubBuf), threshold: threshold, cand: BufferRef(ch.candBuf),
+                                  candCount: candCount, overflow: overflow, rows: m, vocab: V, maxCands: ch.maxCands)
+        let rescoreParts = 256
+        try s.ke.lmHeadCertRescore(bits: ch.srcBits, x: x, weight: head.weight, scales: scl, biases: bia,
+                                   cand: BufferRef(ch.candBuf), candCount: candCount, overflow: overflow,
+                                   partMax: ref(scratch.partMax), partIdx: ref(scratch.partIdx),
+                                   partSum: ref(scratch.partSum), rows: m, inDim: D, vocab: V,
+                                   maxCands: ch.maxCands, nParts: rescoreParts)
+        try s.ke.lmHeadStage2(partMax: ref(scratch.partMax), partIdx: ref(scratch.partIdx),
+                              partSum: ref(scratch.partSum), outIdx: ref(scratch.outIdx, floats: outRow),
+                              outProb: ref(scratch.outProb, floats: outRow), rows: m, nParts: rescoreParts,
+                              computeProb: false)
     }
 
     /// Fused 2-stage lm_head argmax (+ top-1 prob) for `rows` hidden rows -> `outIdx/outProb[outRow...]`.
@@ -1703,14 +2284,21 @@ public final class MistralEngine: @unchecked Sendable {
         // fast multi-row kernels: 8-bit uses 4-rows/SG in chunks of <= 4; 4-bit uses 4-rows/SG in chunks of <= 8
         let fastQ8 = fastMoEKernel && bits == 8
         let fastQ4 = fastMoEKernel && bits == 4
-        let maxM = fastQ4 ? 8 : (fastQ8 ? 4 : (bits == 8 ? 8 : 4))
+        let subKFastVerify = useFastVerifyHead && fastQ4 && !computeProb && D % 64 == 0 && lmHeadColEnergy != nil && D / 64 > 32
+        let cert = (useCertifiedVerifyHead && !computeProb && fastMoEKernel && D % 64 == 0 && !subKFastVerify)
+            ? certifiedHead.flatMap { $0.srcBits == bits ? $0 : nil } : nil
+        let maxM = cert != nil ? 8 : (fastQ4 ? 8 : (fastQ8 ? 4 : (bits == 8 ? 8 : 4)))
         var r = 0
         while r < rows {
             let m = min(maxM, rows - r)
             let xr = x.advanced(byBytes: r * D * 4)
+            if let ch = cert, bits == 8 || m >= 2 {
+                try encodeCertifiedArgmax(s, ch, x: xr, rows: m, outRow: outRow + r, headScales: scl, headBiases: bia)
+                r += m
+                continue
+            }
             let parts: Int
-            if useFastVerifyHead && fastQ4 && !computeProb && m >= 2 && D % 64 == 0,
-               let colE = lmHeadColEnergy, D / 64 > 32 {
+            if subKFastVerify && m >= 2, let colE = lmHeadColEnergy {
                 // Zero-extra-RAM Sub-K official 4-bit screening across ALL 262,144 tokens (0 banned tokens, 0 MB extra RAM!)
                 // + exact full-D official 4-bit rescoring of top-2048 shortlisted candidates.
                 let stride = 4096
@@ -1776,16 +2364,17 @@ public final class MistralEngine: @unchecked Sendable {
 
     /// Single-row MTP draft top-2: writes global #1 to `outIdx[outRow]` and distinct #2 to `outIdx[outRow + 1]`.
     func encodeDraftTop2(_ s: GPUSession, x: BufferRef, outRow: Int) throws {
-        guard useFastDraftHead, let f = fastHead, case .affine(let srcBits, let scl, let bia) = head.kind, srcBits == 4 else {
-            throw MetalError.unsupported("encodeDraftTop2 requires 4-bit head + FastDraftHead")
+        guard useFastDraftHead, let f = fastHead, case .affine(let srcBits, let scl, let bia) = head.kind,
+              srcBits == 4 || srcBits == 8 else {
+            throw MetalError.unsupported("encodeDraftTop2 requires 4-bit or 8-bit head + FastDraftHead")
         }
         let D = config.hiddenSize
         let nc = try s.ke.lmHeadShortlist(bits: f.bits, x: x, weight: BufferRef(f.weight), scales: BufferRef(f.scales),
                                           biases: BufferRef(f.biases), cand: BufferRef(f.draftCand), inDim: D,
                                           vocab: f.draftVocabLimit, passes: f.passes, cands: f.cands)
-        let nParts = try s.ke.lmHeadRescoreQ4Top2(x: x, weight: head.weight, scales: scl, biases: bia,
-                                                  cand: BufferRef(f.draftCand), partMax: ref(scratch.partMax),
-                                                  partIdx: ref(scratch.partIdx), inDim: D, nCand: nc + fastHeadExtraCount, perTG: 16)
+        let nParts = try s.ke.lmHeadRescoreTop2(bits: srcBits, x: x, weight: head.weight, scales: scl, biases: bia,
+                                                cand: BufferRef(f.draftCand), partMax: ref(scratch.partMax),
+                                                partIdx: ref(scratch.partIdx), inDim: D, nCand: nc + fastHeadExtraCount, perTG: 16)
         try s.ke.lmHeadStage2Top2(partMax: ref(scratch.partMax), partIdx: ref(scratch.partIdx),
                                   outIdx: ref(scratch.outIdx, floats: outRow), nParts: nParts)
     }
@@ -1796,11 +2385,13 @@ public final class MistralEngine: @unchecked Sendable {
     }
 
     /// MTP draft head over `T` (token, hidden) pairs; output rows in `mtpOut`, last row copied to `mtpPrev`.
-    func encodeMTP(_ s: GPUSession, tokens: BufferRef, hidden: BufferRef, rows T: Int) throws {
+    func encodeMTP(_ s: GPUSession, tokens: BufferRef, hidden: BufferRef, rows T: Int,
+                   tokenStartPos: Int? = nil) throws {
         guard let m = mtp else { return }
         let D = config.hiddenSize
         let sc = scratch
         try encodeEmbed(s, tokens: tokens, out: ref(sc.mtpE), rows: T)
+        try encodeVisionScatter(s, target: ref(sc.mtpE), rowMapBuf: sc.mtpVisionRowMap, tokenStartPos: tokenStartPos, rows: T)
         if let ne = m.normE, let nh = m.normH {
             try s.ke.rmsNorm(x: ref(sc.mtpE), weight: ne, out: ref(sc.mtpCat), rows: T, dim: D, eps: eps, outStride: 2 * D)
             try s.ke.rmsNorm(x: hidden, weight: nh, out: ref(sc.mtpCat, floats: D), rows: T, dim: D, eps: eps, outStride: 2 * D)
@@ -1831,23 +2422,26 @@ public final class MistralEngine: @unchecked Sendable {
     }
 
     /// Rewind the main state after a `capture` forward of `T` rows, keeping the first `keep` rows.
+    /// Note: when `T > historyRows`, ping-pong `storeMode == 2` skipped the final speculative write,
+    /// so we queue `pendingGDPReplay = (0, keep)` even when `keep == T` (replayed in registers next round!).
     func rollback(keep: Int, of T: Int) {
-        guard keep < T else { return }
-        position -= (T - keep)
-        let c = config
-        let K = c.linearConvKernelDim
+        guard T > 1 else { return }
+        let K = config.linearConvKernelDim
         let replay = T > historyRows
         if replay {
-            pendingReplayRows = keep
+            pendingGDPReplay = (startRow: 0, count: keep)
             pendingHistoryRow = nil
-        } else {
-            // Defer the 52 MB recurrent-state & 6 MB conv-state copy to GPU (`copyRows` at the start of the next trunk CB, 0 ms CPU stall!).
+        } else if keep < T {
             pendingHistoryRow = keep - 1
-            pendingReplayRows = nil
+            pendingGDPReplay = nil
         }
-        pendingConvKeep = K > 1 ? keep : nil
+        if keep < T {
+            position -= (T - keep)
+            pendingConvKeep = K > 1 ? keep : nil
+        } else {
+            pendingConvKeep = nil
+        }
         pendingConvBranchStart = 1
-        pendingTreeReplay = nil
         pendingMQATreeCopy = nil
     }
 
@@ -1857,11 +2451,16 @@ public final class MistralEngine: @unchecked Sendable {
         let savedBase = position - T
         position = savedBase + 1 + k
         let K = config.linearConvKernelDim
-        pendingReplayRows = nil
         pendingHistoryRow = nil
         pendingConvKeep = K > 1 ? (1 + k) : nil
         pendingConvBranchStart = bs
-        pendingTreeReplay = (startRow: bs, count: k)
+        if k == 0 {
+            // Post-t0 state is already exact in `gdpSnap(g)`: flip active buffer for ZERO replay!
+            activeGDPBuf ^= 1
+            pendingGDPReplay = nil
+        } else {
+            pendingGDPReplay = (startRow: bs, count: k)
+        }
         pendingMQATreeCopy = (bs == ts && k > 0) ? (base: savedBase, srcOff: ts, count: k) : nil
     }
 
@@ -1950,11 +2549,13 @@ public final class MistralEngine: @unchecked Sendable {
         expertBlockExactJ = o.expertBlockExactJ
         try setDenseShadow(sharedBits: o.denseShadowSharedBits, gdpBits: o.denseShadowGDPBits)
         allowZeroSyncResident = false
+        allowPartialResidentDraft = false
         prefillForcePromote = (o.expertCacheBias < 0)
         reset()
         defer { reset(); allowZeroSyncResident = false; prefillForcePromote = false; expertBlockBias = 0.0; routerMaxK = 0 }
         let D = config.hiddenSize, V = config.vocabSize
-        // Prefill prefix up to evalStart (always exact/LFRU warming, matching generateCore prefill)
+        promptExpertFloor = o.promptExpertFloor
+        defer { promptExpertFloor = 0 }
         var i = 0
         while i < evalStart {
             let end = min(evalStart, i + chunkRows)
@@ -1967,6 +2568,7 @@ public final class MistralEngine: @unchecked Sendable {
         }
         // Evaluate each target position in T=4 verify-sized chunks (exact match to decode block coalescing!)
         prefillForcePromote = false
+        promptExpertFloor = 0
         allowZeroSyncResident = (o.expertCacheBias < 0)
         expertBlockBias = o.expertBlockBias
         var out: [[Float]] = []
@@ -2073,10 +2675,12 @@ public final class MistralEngine: @unchecked Sendable {
         expertBlockExactJ = o.expertBlockExactJ
         allowZeroSyncResident = false
         reset()
-        defer { reset(); allowZeroSyncResident = false; expertBlockBias = 0.0; routerMaxK = 0; useFastVerifyHead = false }
+        defer { reset(); allowZeroSyncResident = false; expertBlockBias = 0.0; routerMaxK = 0; useFastVerifyHead = false; useCertifiedVerifyHead = true }
         if o.fastDraftHead && mtp != nil { _ = try setFastDraftHead(true) }
+        if o.certifiedVerifyHead && o.fastMoEKernel && config.vocabSize >= 4096 { _ = try setCertifiedVerifyHead(true) }
         useFastDraftHead = o.fastDraftHead && fastHead != nil
         useFastVerifyHead = o.fastVerifyHead && lmHeadColEnergy != nil
+        useCertifiedVerifyHead = o.certifiedVerifyHead
 
         // Prefill prompt except last T tokens so state is realistic
         let preLen = max(1, prompt.count - T)
@@ -2117,12 +2721,19 @@ public final class MistralEngine: @unchecked Sendable {
         let wholeCapMs = try runWhole(capture: true)
         let wholeNoCapMs = try runWhole(capture: false)
 
-        // CPU rollback cost (52.4 MB memcpy on 40 GDP layers)
+        // CPU rollback cost (deferred ping-pong bookkeeping)
         position = savedPos + T
         let rb0 = DispatchTime.now().uptimeNanoseconds
         rollback(keep: max(1, T - 1), of: T)
         let rollbackMs = Double(DispatchTime.now().uptimeNanoseconds - rb0) / 1e9 * 1000.0
         position = savedPos
+        activeGDPBuf = 0
+        activeWideBank = 0
+        pendingGDPReplay = nil
+        pendingHistoryRow = nil
+        pendingConvKeep = nil
+        pendingConvBranchStart = 1
+        pendingMQATreeCopy = nil
 
         // 2. Per-component GPU breakdown across all 52 layers (zero-sync resident path)
         var tMap: [String: Double] = [:]
@@ -2149,10 +2760,10 @@ public final class MistralEngine: @unchecked Sendable {
                 if let m = layer.moe, let sr = m.shortcutRead, let sn = m.shortcutNorm {
                     try s.ke.wideRead2RMS(streams: ref(sc.streams), readLogit1: layer.attnWR.read, weight1: layer.inputNorm,
                                           readLogit2: sr, weight2: sn, out1: ref(sc.mixIn), out2: ref(sc.shortIn),
-                                          rows: T, streamsCount: S, dim: D, eps: eps)
+                                          rows: T, streamsCount: S, dim: D, eps: eps, precomputed: true)
                 } else {
                     try s.ke.wideReadRMS(streams: ref(sc.streams), readLogit: layer.attnWR.read, weight: layer.inputNorm,
-                                         out: ref(sc.mixIn), rows: T, streamsCount: S, dim: D, eps: eps)
+                                         out: ref(sc.mixIn), rows: T, streamsCount: S, dim: D, eps: eps, precomputed: true)
                 }
             }
             if let g = layer.gdp {
@@ -2160,11 +2771,10 @@ public final class MistralEngine: @unchecked Sendable {
                 try measure("03.GDP.wqkvg (40L)") { s in try g.wqkvg.encode(s.ke, x: ref(sc.mixIn), out: ref(sc.gdpQKVG), rows: T) }
                 try measure("04.GDP.wdb_bf16 (40L)") { s in try g.wdb.encode(s.ke, x: ref(sc.mixIn), out: ref(sc.gdpDB), rows: T) }
                 try measure("05.GDP.conv+rec+norm") { s in
-                    if KK > 1 { try s.ke.copyRows(src: ref(g.convState), dst: ref(g.convBackup), rows: KK - 1, cols: C, srcStride: C, dstStride: C) }
-                    try s.ke.copyRows(src: ref(sc.gdpQKVG), dst: ref(g.convInputSave), rows: T, cols: C, srcStride: W, dstStride: C)
                     try s.ke.gdpConv1dSiLU(convState: ref(g.convState), x: ref(sc.gdpQKVG), weight: g.conv, out: ref(sc.gdpConvOut),
-                                           channels: C, seqLen: T, kernelSize: KK, xStride: W, outStride: C)
-                    let p = gdpParams(seqLen: T, store: T <= historyRows ? 1 : 2)
+                                           channels: C, seqLen: T, kernelSize: KK, xStride: W, outStride: C,
+                                           flags: 2, convBackup: ref(g.convBackup), convInSave: ref(g.convInputSave))
+                    let p = gdpParams(seqLen: T, store: T <= historyRows ? 1 : 2, writePreSnap: 0)
                     try s.ke.gdpRecurrence(qkv: ref(sc.gdpConvOut), decayBeta: ref(sc.gdpDB), aLog: g.aLog, dtBias: g.dtBias,
                                            state: ref(g.state), y: ref(sc.gdpY), history: ref(T <= historyRows ? g.history : g.snapshot),
                                            params: p, dk: c.linearKeyHeadDim)
@@ -2180,10 +2790,10 @@ public final class MistralEngine: @unchecked Sendable {
             try measure("02.wideRead+Write") { s in
                 try s.ke.wideWrite(streams: ref(sc.streams), update: ref(sc.mixOut), writeLogit: layer.attnWR.write,
                                    retentionLogit: layer.attnWR.retention, rows: T, streamsCount: S, dim: D,
-                                   maxForget: c.wideResidualMaxForget)
+                                   maxForget: c.wideResidualMaxForget, precomputed: true)
                 if let fwr = layer.ffnWR, let pn = layer.postNorm {
                     try s.ke.wideReadRMS(streams: ref(sc.streams), readLogit: fwr.read, weight: pn, out: ref(sc.ffnIn),
-                                         rows: T, streamsCount: S, dim: D, eps: eps)
+                                         rows: T, streamsCount: S, dim: D, eps: eps, precomputed: true)
                 }
             }
             if let (w1, w2) = layer.dense, let fwr = layer.ffnWR {
@@ -2194,7 +2804,8 @@ public final class MistralEngine: @unchecked Sendable {
                 }
                 try measure("02.wideRead+Write") { s in
                     try s.ke.wideWrite(streams: ref(sc.streams), update: ref(sc.ffnOut), writeLogit: fwr.write,
-                                       retentionLogit: fwr.retention, rows: T, streamsCount: S, dim: D, maxForget: c.wideResidualMaxForget)
+                                       retentionLogit: fwr.retention, rows: T, streamsCount: S, dim: D,
+                                       maxForget: c.wideResidualMaxForget, precomputed: true)
                 }
             } else if let m = layer.moe, let fwr = layer.ffnWR,
                       case .streamed(let st, let signs) = m.experts, let (sgn1, sgn2) = signs {
@@ -2232,19 +2843,20 @@ public final class MistralEngine: @unchecked Sendable {
                     try m.sharedW2.encode(s.ke, x: ref(sc.sharedH), out: ref(sc.ffnOut), rows: T, accumulate: false)
                 }
                 try measure("11.MoE.oQh2.W1 (36L)") { s in
-                    if rowIdx != nil { try s.ke.zeroF32(out: ref(sc.moeH), count: T * K * I) }
+                    if rowIdx != nil { try s.ke.zeroF32(out: ref(sc.moeH), count: fastHalfMath ? ((T * K * I + 1) / 2) : (T * K * I)) }
                     try s.ke.oqh2W1Fast(x: ref(sc.routedRot), weight: w1w, rscale: w1rs, rowIdx: rowIdx,
                                         indices: ref(sc.moeIds), scores: ref(sc.moeW), out: ref(sc.moeH),
                                         inDim: L, outDim: I, packedRows: packedRows, topK: K, nTok: T, limit: lim,
                                         wStride: rec / 4, rsStride: rec / 2, idxStride: rowIdx != nil ? rec / 2 : 0,
-                                        table: T > 1 ? moeTable : nil, halfMath: fastHalfMath)
+                                        table: T > 1 ? moeTable : nil, halfMath: fastHalfMath, halfH: fastHalfMath)
                 }
                 try measure("12.MoE.oQh2.Had2+W2") { s in
-                    try s.ke.oqhHadamard256(x: ref(sc.moeH), signs: sgn2, out: ref(sc.moeH), rows: T * K, dim: I, scores: ref(sc.moeW))
+                    try s.ke.oqhHadamard256(x: ref(sc.moeH), signs: sgn2, out: ref(sc.moeH), rows: T * K, dim: I,
+                                            scores: ref(sc.moeW), halfIO: fastHalfMath)
                     try s.ke.oqh2W2Fast(h: ref(sc.moeH), weight: w2w, rscale: w2rs,
                                         indices: ref(sc.moeIds), scores: ref(sc.moeW), part: ref(sc.moePart),
                                         inDim: I, outDim: L, topK: K, nTok: T, wStride: rec / 4, rsStride: rec / 2,
-                                        table: T > 1 ? moeTable : nil, halfMath: fastHalfMath)
+                                        table: T > 1 ? moeTable : nil, halfMath: fastHalfMath, halfH: fastHalfMath)
                 }
                 try measure("13.MoE.wsum+up (36L)") { s in
                     try s.ke.moeWSumRMSNorm(part: ref(sc.moePart), scores: ref(sc.moeW), weight: m.expertNorm,
@@ -2253,13 +2865,14 @@ public final class MistralEngine: @unchecked Sendable {
                 }
                 try measure("02.wideRead+Write") { s in
                     try s.ke.wideWrite(streams: ref(sc.streams), update: ref(sc.ffnOut), writeLogit: fwr.write,
-                                       retentionLogit: fwr.retention, rows: T, streamsCount: S, dim: D, maxForget: c.wideResidualMaxForget)
+                                       retentionLogit: fwr.retention, rows: T, streamsCount: S, dim: D,
+                                       maxForget: c.wideResidualMaxForget, precomputed: true)
                 }
             }
         }
         try measure("14.finalNorm+lmHead") { s in
             try s.ke.wideReadRMS(streams: ref(sc.streams), readLogit: readout, weight: finalNorm, out: ref(sc.hidden),
-                                 rows: T, streamsCount: S, dim: D, eps: eps)
+                                 rows: T, streamsCount: S, dim: D, eps: eps, precomputed: true)
             try encodeArgmax(s, x: ref(sc.hidden), rows: T)
         }
 
@@ -2313,21 +2926,53 @@ public final class MistralEngine: @unchecked Sendable {
     @discardableResult
     public func generateTokens(prompt: [Int], options o: GenerationOptions,
                                onEvent: ((GenerationEvent) -> Void)? = nil) throws -> (tokens: [Int], telemetry: TelemetrySnapshot) {
-        try generateCore(prompt: prompt, options: o, cancel: nil, emit: onEvent ?? { _ in })
+        try generateCore(prompt: prompt, scheduledImages: [], options: o, cancel: nil, emit: onEvent ?? { _ in })
     }
 
-    /// Synchronous generation with cooperative cancellation (`isCancelled` is polled after every emitted token).
+    /// Synchronous generation with cooperative cancellation. `isCancelled` is polled before the request starts (it may
+    /// have waited behind another one), between prompt chunks and after every emitted token. A request cancelled
+    /// before its first token finishes with `.cancelled` and no tokens.
     @discardableResult
     public func generateTokens(prompt: [Int], options o: GenerationOptions, isCancelled: @escaping () -> Bool,
                                onEvent: ((GenerationEvent) -> Void)? = nil) throws -> (tokens: [Int], telemetry: TelemetrySnapshot) {
-        try generateCore(prompt: prompt, options: o, cancel: isCancelled, emit: onEvent ?? { _ in })
+        try generateCore(prompt: prompt, scheduledImages: [], options: o, cancel: isCancelled, emit: onEvent ?? { _ in })
     }
 
-    func generateCore(prompt: [Int], options o: GenerationOptions, cancel: (() -> Bool)?,
-                      emit: (GenerationEvent) -> Void) throws -> (tokens: [Int], telemetry: TelemetrySnapshot) {
+    /// Synchronous multimodal generation (text + scheduled Pixtral images).
+    @discardableResult
+    public func generateTokens(prompt: MultimodalPrompt, options o: GenerationOptions,
+                               isCancelled: (() -> Bool)? = nil,
+                               onEvent: ((GenerationEvent) -> Void)? = nil) throws -> (tokens: [Int], telemetry: TelemetrySnapshot) {
+        try generateCore(prompt: prompt.tokens, scheduledImages: prompt.images, options: o,
+                         cancel: isCancelled, emit: onEvent ?? { _ in })
+    }
+
+    func generateCore(prompt: [Int], scheduledImages: [ScheduledImage] = [], options o: GenerationOptions,
+                      cancel: (() -> Bool)?, emit: (GenerationEvent) -> Void) throws -> (tokens: [Int], telemetry: TelemetrySnapshot) {
         generationLock.lock(); defer { generationLock.unlock() }
         guard !isReleased else { throw MetalError.unsupported("engine unloaded") }
         guard !prompt.isEmpty else { throw MetalError.unsupported("empty prompt") }
+        if !scheduledImages.isEmpty && visionEncoder == nil { throw VisionImageError.visionUnsupported }
+        defer {
+            activeVisionEmbeds = nil
+            activeVisionPosMap.removeAll(keepingCapacity: false)
+        }
+        if cancel?() == true {
+            // Cancelled while queued behind another request: leave the live state and prefix cache alone.
+            var tel = TelemetrySnapshot()
+            tel.promptTokens = prompt.count
+            emit(.finished(reason: .cancelled, telemetry: tel))
+            return ([], tel)
+        }
+        let requestedPrefixStateProfile = PrefixStateProfile(o)
+        if let prior = livePrefixStateProfile, prior != requestedPrefixStateProfile {
+            // These options change model math/routing. A token-identical prefix is not a valid state match across
+            // profiles, so discard both the live GPU state and all snapshots made from it before cache lookup.
+            sessionPool.removeAll()
+            reset()
+        }
+        // A rewind snapshot can be inserted before generation finishes, even if a later step throws.
+        livePrefixStateProfile = requestedPrefixStateProfile
         // Low-latency scheduling: run this decode at user-interactive QoS (restored afterwards).
         let ll = o.lowLatencyScheduling
         let savedQoS = qos_class_self()
@@ -2337,16 +2982,38 @@ public final class MistralEngine: @unchecked Sendable {
         let streamedBytes0 = streamer?.stats.bytes ?? 0
         let streamedSec0 = streamer?.stats.seconds ?? 0
         var tel = TelemetrySnapshot()
+        let expertCacheAtRequestStart = expertCacheMetrics
         tel.promptTokens = prompt.count
         tel.activeGBPerToken = config.estimateActiveBytesPerToken().totalGB
-        let greedy = o.temperature <= 0
-        let useMTP = greedy && o.useMTP && mtp != nil
-        let usePLD = greedy && o.usePLD && maxRows > 1
+        let pureGreedy = o.temperature <= 0 && o.repetitionPenalty <= 1.0
+        let streamedLayers: [StreamedExpertLayer] = layers.compactMap {
+            if case .streamed(let st, _) = $0.moe?.experts { return st }
+            return nil
+        }
+        let useSelfSpec = o.selfSpeculate && o.fastMoEKernel && (!o.selfSpeculateUseMTP || o.useMTP)
+            && o.selfSpeculateDepth > 0 && o.expertCacheBias >= 0
+            && !streamedLayers.isEmpty && streamedLayers.allSatisfy { $0.slab.layout.mode == "oqh2" }
+        if useSelfSpec {
+            if o.selfSpeculatePrefetch && o.asyncExpertOverlap, let strm = streamer, let cs = sharedColdSlab {
+                if selfSpecPrefetcher == nil {
+                    selfSpecPrefetcher = SelfSpecPrefetcher(streamer: strm, coldSlab: cs, numLayers: config.numHiddenLayers)
+                }
+                selfSpecPrefetcher?.resetStats()
+            }
+        }
+        let roundPrefetcher: SelfSpecPrefetcher? = (useSelfSpec && o.selfSpeculatePrefetch && o.asyncExpertOverlap) ? selfSpecPrefetcher : nil
+        activePrefetcher = nil
+        let useSelfSpecMTP = useSelfSpec && o.selfSpeculateUseMTP && mtp != nil
+        let useMTP = (o.useMTP || useSelfSpecMTP) && mtp != nil
+        let usePLD = o.usePLD && maxRows > 1
         let adaptive = o.adaptiveMTP
         // Per-request kernel & routing selection; the draft head is built lazily (from the loaded lm_head) / released here.
+        let exactStreamedPrefill = (o.expertCacheBias < 0 && streamer != nil)
         fastMoEKernel = o.fastMoEKernel
         lowLatency = ll
-        fastHalfMath = o.fastHalfMath
+        // Streamed Turbo prefill is NVMe-bound: run exact FP32 prefill (and opening/refresh rounds) so KV/GDP state
+        // and Token 0 match standard Flash bit-for-bit, switching to fastHalfMath for warm zero-sync decode.
+        fastHalfMath = exactStreamedPrefill ? false : o.fastHalfMath
         asyncExpertOverlap = o.asyncExpertOverlap
         routerTopP = o.routerTopP
         routerMinK = o.routerMinK
@@ -2355,12 +3022,41 @@ public final class MistralEngine: @unchecked Sendable {
         expertCacheExactTopJ = o.expertCacheExactTopJ
         expertBlockBias = 0.0
         expertBlockExactJ = o.expertBlockExactJ
-        try setDenseShadow(sharedBits: o.denseShadowSharedBits, gdpBits: o.denseShadowGDPBits)
+        let reqShadowShared = useSelfSpec ? max(o.denseShadowSharedBits, o.selfSpeculateDraftShadowSharedBits) : o.denseShadowSharedBits
+        let reqShadowGDP = useSelfSpec ? max(o.denseShadowGDPBits, o.selfSpeculateDraftShadowGDPBits) : o.denseShadowGDPBits
+        try setDenseShadow(sharedBits: reqShadowShared, gdpBits: reqShadowGDP)
+        useDenseShadows = !useSelfSpec || o.denseShadowSharedBits > 0 || o.denseShadowGDPBits > 0
         allowZeroSyncResident = false
+        allowPartialResidentDraft = false
         prefillForcePromote = (o.expertCacheBias < 0)
         softRefreshActive = false
-        defer { allowZeroSyncResident = false; prefillForcePromote = false; softRefreshActive = false; expertBlockBias = 0.0; routerMaxK = 0; useFastVerifyHead = false }
-        if !o.fastDraftHead { try setFastDraftHead(false) } else if useMTP { try setFastDraftHead(true) }
+        refreshLayers = []
+        starveExactRefresh = false
+        let debugRouterStats = ProcessInfo.processInfo.environment["MF_DEBUG_ROUTER_STATS"] == "1"
+        if o.expertCacheBias < 0 {
+            for l in layers { if case .streamed(let st, _) = l.moe?.experts { st.clearSlotHits() } }
+        }
+        var zeroSyncRounds = 0
+        defer {
+            if zeroSyncRounds > 0 {
+                for l in layers {
+                    if case .streamed(let st, _) = l.moe?.experts {
+                        let hits = st.consumeSlotHits()
+                        if !hits.isEmpty { st.cache.recordResidentHits(hits, steps: zeroSyncRounds) }
+                    }
+                }
+            }
+            allowZeroSyncResident = false; allowPartialResidentDraft = false
+            prefillForcePromote = false; softRefreshActive = false
+            refreshLayers = []; starveExactRefresh = false; useDenseShadows = true
+            // Stop the round's prefetcher itself: `activePrefetcher` is still nil when a draft pass throws, and a worker
+            // left running would keep writing into staging slots the next request reads.
+            roundPrefetcher?.stopAndWait(); activePrefetcher = nil
+            expertBlockBias = 0.0; routerMaxK = 0; useFastVerifyHead = false; useCertifiedVerifyHead = true; fastHalfMath = false
+        }
+        if !o.fastDraftHead { try setFastDraftHead(false) } else if useMTP || useSelfSpec { try setFastDraftHead(true) }
+        if o.certifiedVerifyHead && o.fastMoEKernel && config.vocabSize >= 4096 { _ = try setCertifiedVerifyHead(true) }
+        useCertifiedVerifyHead = o.certifiedVerifyHead
         fastHeadExtraCount = 0
         fastHeadExtraSet.removeAll(keepingCapacity: true)
         var fastDraftUsable = o.fastDraftHead && fastHead != nil
@@ -2391,6 +3087,7 @@ public final class MistralEngine: @unchecked Sendable {
 
         var decoder = tokenizer.map { TekkenTokenizer.StreamDecoder(tokenizer: $0) }
         var think = MistralOutputParser()
+        if !o.forcedOutputPrefix.isEmpty { _ = think.push(o.forcedOutputPrefix) }
         var generated: [Int] = []
         generated.reserveCapacity(o.maxTokens)
         var finish: FinishReason = .maxTokens
@@ -2438,7 +3135,11 @@ public final class MistralEngine: @unchecked Sendable {
             return true
         }
         func updateStreamingTelemetry() {
-            tel.expertCache = expertCacheMetrics
+            if let current = expertCacheMetrics {
+                tel.expertCache = current - (expertCacheAtRequestStart ?? CacheMetrics())
+            } else {
+                tel.expertCache = nil
+            }
             if let st = streamer?.stats {
                 tel.streamedBytes = st.bytes - streamedBytes0
                 let dt = st.seconds - streamedSec0
@@ -2455,38 +3156,107 @@ public final class MistralEngine: @unchecked Sendable {
         func sampleLast(_ s: GPUSession, row: Int) throws {
             try head.encode(s.ke, x: ref(scratch.hidden, floats: row * D), out: ref(scratch.logits), rows: 1)
         }
+        func applyRecentPenalty(_ logits: UnsafeMutablePointer<Float>, extra: ArraySlice<Int> = [],
+                                penalty: Float, window: Int) {
+            guard penalty > 1.0, window > 0 else { return }
+            let total = prompt.count + generated.count + extra.count
+            let start = max(0, total - window)
+            var seen = Set<Int>()
+            seen.reserveCapacity(min(window, 256))
+            let V = config.vocabSize
+            @inline(__always) func penalize(_ id: Int) {
+                if id >= 0 && id < V && seen.insert(id).inserted {
+                    let v = logits[id]
+                    if v.isFinite { logits[id] = v > 0 ? v / penalty : v * penalty }
+                }
+            }
+            if start < prompt.count {
+                for idx in start..<prompt.count { penalize(prompt[idx]) }
+            }
+            let genStart = max(0, start - prompt.count)
+            if genStart < generated.count {
+                for idx in genStart..<generated.count { penalize(generated[idx]) }
+            }
+            let exStart = max(0, start - prompt.count - generated.count)
+            if exStart < extra.count {
+                for idx in (extra.startIndex + exStart)..<extra.endIndex { penalize(extra[idx]) }
+            }
+        }
+        func firstLoopTriggerIndex(in candidates: [Int]) -> Int? {
+            guard o.loopBreaker, !candidates.isEmpty else { return nil }
+            let keepTail = min(generated.count, LoopDetector.window)
+            var buf = Array(generated.suffix(keepTail))
+            buf.reserveCapacity(keepTail + candidates.count)
+            for (j, tok) in candidates.enumerated() {
+                buf.append(tok)
+                if LoopDetector.detect(buf) != nil { return j }
+            }
+            return nil
+        }
 
         // MTP bookkeeping: after every target pass the committed (hidden_j, next_j) pairs are fed to the MTP
         // layer lazily, as the first work of the *next* command buffer (draft or verify), so feeding never costs
         // its own commit. `mtpTokens` holds the pending tokens; their hidden rows stay in `scratch.hidden`.
         var pendingFeedRows = 0
+        var pendingFeedStartPos: Int? = nil
         func encodePendingFeed(_ s: GPUSession) throws {
             guard pendingFeedRows > 0 else { return }
-            try encodeMTP(s, tokens: ref(scratch.mtpTokens), hidden: ref(scratch.hidden), rows: pendingFeedRows)
+            try encodeMTP(s, tokens: ref(scratch.mtpTokens), hidden: ref(scratch.hidden),
+                          rows: pendingFeedRows, tokenStartPos: pendingFeedStartPos)
             mtpPosition += pendingFeedRows
             pendingFeedRows = 0
+            pendingFeedStartPos = nil
         }
 
         // ---- prefix cache: resume from the live state / a pool snapshot (or reset), then prefill only the suffix
         let t0 = now()
+        let mediaSpans = scheduledImages.map(\.span)
+        tel.imageCount = scheduledImages.count
         var cacheNs: UInt64 = 0
         var resume = 0
         if o.usePrefixCache && prompt.count > 1 {
             let tc = now()
-            (resume, tel.prefixCacheSource) = try resumeFromCache(prompt, requireMTP: useMTP)
+            (resume, tel.prefixCacheSource) = try resumeFromCache(prompt, mediaSpans: mediaSpans, requireMTP: useMTP)
             cacheNs += now() - tc
         } else {
             reset()
         }
         tel.cachedPrefixTokens = resume
         invalidateLive()   // the state now diverges from any recorded token sequence until generation completes
+
+        // Encode only images whose tokens are not already fully covered by the cached KV/GDP prefix.
+        if !scheduledImages.isEmpty, let venc = visionEncoder {
+            let neededStart = useMTP ? min(resume, mtpPosition + 1) : resume
+            var flatEmbeds: [Float] = []
+            var posMap: [Int: Int] = [:]
+            var nextRow = 0
+            for si in scheduledImages where si.span.position + si.span.count > neededStart {
+                if cancel?() == true { throw CancellationError() }
+                let enc = try venc.encode(image: si.image)
+                guard enc.tokenCount == si.tokenPositions.count else {
+                    throw VisionImageError.invalidData("vision token count mismatch (\(enc.tokenCount) vs \(si.tokenPositions.count))")
+                }
+                tel.visionEncodeSeconds += enc.encodeSeconds
+                flatEmbeds.append(contentsOf: enc.embeddings)
+                for p in si.tokenPositions {
+                    posMap[p] = nextRow
+                    nextRow += 1
+                }
+            }
+            if !flatEmbeds.isEmpty {
+                activeVisionEmbeds = try context.makeBuffer(array: flatEmbeds, label: "vision.activeEmbeds")
+                activeVisionPosMap = posMap
+            }
+        }
+
         if useMTP && position > mtpPosition {
             // Feed the resumed state's pending (hidden_j, token_{j+1}) MTP pairs: the next tokens come from this prompt,
             // exactly as a cold prefill feeds them.
             let n = position - mtpPosition
             writeTokens(prompt[(mtpPosition + 1)...position].map { Int32($0) }, to: scratch.mtpTokens)
             let s = try session()
-            try encodeMTP(s, tokens: ref(scratch.mtpTokens), hidden: ref(scratch.hidden), rows: n)
+            try encodeMTP(s, tokens: ref(scratch.mtpTokens), hidden: ref(scratch.hidden),
+                          rows: n, tokenStartPos: mtpPosition + 1)
             try finishSession(s)
             mtpPosition += n
         }
@@ -2496,43 +3266,89 @@ public final class MistralEngine: @unchecked Sendable {
         var first = 0
         var lastFeedRows = 0
         let prefillStep = fastMoEKernel ? chunkRows : min(8, chunkRows)
-        let lastStart = (prompt.count - 1) / 8 * 8
+        // Ensure the rewind boundary never slices through the middle of an image span.
+        var lastStart = (prompt.count - 1) / 8 * 8
+        for sp in mediaSpans where sp.position < lastStart && sp.position + sp.count > lastStart {
+            lastStart = sp.position
+        }
         var i = resume
         let cacheBeforePrefill = expertCacheMetrics
+        promptExpertFloor = o.promptExpertFloor
+        defer { promptExpertFloor = 0 }
         while i < prompt.count {
-            if o.usePrefixCache && i == lastStart && i > 0
-                && (i > resume || sessionPool.rewindTokens.map { !prompt.starts(with: $0) || $0.count != i } ?? true) {
+            let prefixMedia = mediaSpans.filter { $0.position + $0.count <= i }
+            if cancel?() == true {
+                // The state holds exactly `prompt[..<i]`. Keep it live so resending this prompt continues from here.
+                precondition(i == position, "cancelled prefill at \(i) != position \(position)")
+                tel.prefillSeconds = Double(now() - t0) / 1e9
+                tel.prefixCacheSeconds = Double(cacheNs) / 1e9
+                tel.gpuSeconds = gpuSecondsTotal
+                updateStreamingTelemetry()
+                tel.gpuAllocatedBytes = context.device.currentAllocatedSize
+                if mediaSpans.contains(where: { $0.position < i && i < $0.position + $0.count }) {
+                    reset()   // half an image can't be resumed
+                } else {
+                    liveTokens = Array(prompt[..<i])
+                    liveMediaSpans = prefixMedia
+                    liveMTPAligned = useMTP
+                    sessionPool.setLiveTokens(i)
+                }
+                emit(.finished(reason: .cancelled, telemetry: tel))
+                return ([], tel)
+            }
+            let rewindMatches = sessionPool.rewindTokens.map {
+                prompt.starts(with: $0) && $0.count == i && (sessionPool.rewindMediaSpans ?? []) == prefixMedia
+            } ?? false
+            if o.usePrefixCache && i == lastStart && i > 0 && (i > resume || !rewindMatches) {
                 // Rewind point: Retry / Stop + resend of this prompt re-prefills only the final chunk.
                 let tc = now()
-                sessionPool.insert(try captureSnapshot(kind: .rewind, tokens: Array(prompt[..<i]), mtpAligned: useMTP))
+                sessionPool.insert(try captureSnapshot(kind: .rewind, tokens: Array(prompt[..<i]),
+                                                       mediaSpans: prefixMedia, mtpAligned: useMTP))
                 cacheNs += now() - tc
             }
             var end = min(prompt.count, (i / prefillStep + 1) * prefillStep)
-            if i < lastStart && end > lastStart { end = lastStart }
+            if o.usePrefixCache && i < lastStart && end > lastStart { end = lastStart }
             let chunk = prompt[i..<end].map { Int32($0) }
             let isLast = end == prompt.count
             writeTokens(chunk, to: scratch.tokens)
             let s = try session()
-            try encodeForward(s, rows: chunk.count, capture: false)
+            try encodeForward(s, rows: chunk.count, capture: false, tokenStartPos: i)
             if isLast {
-                if greedy { try encodeArgmax(s, x: ref(scratch.hidden, floats: (chunk.count - 1) * D), rows: 1) }
+                if pureGreedy { try encodeArgmax(s, x: ref(scratch.hidden, floats: (chunk.count - 1) * D), rows: 1) }
                 else { try sampleLast(s, row: chunk.count - 1) }
             } else if useMTP {
                 writeTokens(prompt[(i + 1)...end].map { Int32($0) }, to: scratch.mtpTokens)
-                try encodeMTP(s, tokens: ref(scratch.mtpTokens), hidden: ref(scratch.hidden), rows: chunk.count)
+                try encodeMTP(s, tokens: ref(scratch.mtpTokens), hidden: ref(scratch.hidden),
+                              rows: chunk.count, tokenStartPos: i + 1)
             }
             try finishSession(s)
             position += chunk.count
+            if o.expertCacheBias < 0 {
+                turboPrefillChunks += 1
+                if turboPrefillChunks >= 40 {
+                    turboPrefillChunks = 0
+                    for l in layers {
+                        if case .streamed(let st, _) = l.moe?.experts { st.cache.decay() }
+                    }
+                }
+            }
             if !isLast && useMTP { mtpPosition += chunk.count }
             if isLast {
-                first = greedy ? Int(outIdxP[0])
-                    : Sampler.sample(scratch.logits.contents().assumingMemoryBound(to: Float.self), count: config.vocabSize,
-                                     temperature: o.temperature, topP: o.topP, rng: &rng)
+                if pureGreedy {
+                    first = Int(outIdxP[0])
+                } else {
+                    let lp = scratch.logits.contents().assumingMemoryBound(to: Float.self)
+                    if o.repetitionPenalty > 1.0 {
+                        applyRecentPenalty(lp, penalty: o.repetitionPenalty, window: o.repetitionWindow)
+                    }
+                    first = Sampler.sample(lp, count: config.vocabSize, temperature: o.temperature, topP: o.topP, rng: &rng)
+                }
                 if useMTP {
                     var nexts = Array(prompt[(i + 1)..<end]).map { Int32($0) }
                     nexts.append(Int32(first))
                     writeTokens(nexts, to: scratch.mtpTokens)
                     pendingFeedRows = chunk.count
+                    pendingFeedStartPos = i + 1
                     lastFeedRows = chunk.count
                 }
             }
@@ -2545,8 +3361,9 @@ public final class MistralEngine: @unchecked Sendable {
         let prefillHits = (cacheAfterPrefill?.hits ?? 0) - (cacheBeforePrefill?.hits ?? 0)
         let prefillMisses = (cacheAfterPrefill?.misses ?? 0) - (cacheBeforePrefill?.misses ?? 0)
         let prefillTotal = prefillHits + prefillMisses
-        // Only run 1 opening NVMe sync warm-up verify round when cache is cold (< 78% prefill hit rate).
-        let needWarmOpening = (o.expertCacheBias < 0) && tel.cachedPrefixTokens == 0
+        // Run 1 opening NVMe sync warm-up verify round whenever prefill was cold (< 78% hit rate), including
+        // cold suffixes after a prefix cache hit (new topic/turn).
+        let needWarmOpening = (o.expertCacheBias < 0)
             && prefillTotal > 0 && prefillHits * 100 < prefillTotal * 78
 
         // ---- decode
@@ -2557,22 +3374,103 @@ public final class MistralEngine: @unchecked Sendable {
         var pld = PLDController()
         var consecStalls = 0, cooldownRem = 0, cooldownLen = 1
         var lastP1: Float = 1
-        let mtpDepth = max(1, min(o.mtpDepthOverride ?? (mtp?.depth ?? 3), maxRows - 1))
+        // Automatically promote large resident models (e.g. 95B Nano) to 1-CB fused 2-branch Eagle-2 tree MTP
+        // (`2+1`, T=4, 100% bit-exact greedy) when low default adaptive thresholds are active.
+        let autoResidentTree = streamedLayers.isEmpty && config.numHiddenLayers >= 16 && o.autoResidentTreeMTP
+            && !o.treeMTP && o.fastMoEKernel && pureGreedy && !diagnose && useFastDraftHead && fastHead != nil
+            && o.minContinueProb <= 0.25 && o.minFirstProb <= 0.15
+        let effectiveTreeMTP = o.treeMTP || autoResidentTree
+        let defaultDepth = autoResidentTree ? 2 : (mtp?.depth ?? 3)
+        let mtpDepth = max(1, min(o.mtpDepthOverride ?? defaultDepth, maxRows - 1))
+        // On resident models (zero NVMe cost per draft row), checking per-step confidence at low default thresholds
+        // rarely stops early while adding `depth` synchronous GPU-CPU barriers per round. Fuse the full chain/tree +
+        // verify into 1 single command buffer instead (100% mathematically bit-exact; high explicit thresholds stay adaptive).
+        let fuseResidentLowThresh = streamedLayers.isEmpty && o.fastMoEKernel && pureGreedy && !diagnose
+            && mtpDepth <= 7 && o.minContinueProb <= 0.25 && o.minFirstProb <= 0.15
+        let effectiveAdaptive = adaptive && !fuseResidentLowThresh && !effectiveTreeMTP
+        let maxFullLogitsDrafts = max(0, min(maxRows, Self.verifyLogitsMaxRows) - 1)
         var committed: [Int] = []   // decode tokens written into the KV / recurrent state
+        var loopEscapeRemaining = 0
+        var loopConsecutiveBreaks = 0
+        var tokensSinceLastLoop = 0
+        var loopBannedTokens: Set<Int> = []
+        var forceThinkClose = false
+        var nextRefreshLayers: Set<Int> = []
+        var starveRetryPending = false
+        var lastLayerRefresh: [Int: Int] = [:]
+        var lastStarveRetryPos = -1
+
+        let deepLayerStart = config.numHiddenLayers / 3
+        let finalEdgeStart = config.numHiddenLayers - 5
+        func firstStarvedDraftCut(rawK: Int, branchStart: Int, basePos: Int) -> (cut: Int, layers: Set<Int>, retryPos: Int)? {
+            guard allowZeroSyncResident && rawK >= 1 && zeroSyncRanMask != 0 else { return nil }
+            let rp = scratch.routerStats.contents().assumingMemoryBound(to: UInt32.self)
+            for j in 1...rawK {
+                let r = branchStart + j - 1
+                guard r < 8 else { break }
+                let tokenPos = basePos + j
+                if tokenPos == lastStarveRetryPos { continue }
+                var severeCount = 0
+                var minMass: Double = 1.0
+                var cands: [(Int, Double)] = []
+                for l in layers {
+                    let li = l.spec.index
+                    guard li >= deepLayerStart && li < 64, (zeroSyncRanMask & (UInt64(1) << UInt64(li))) != 0 else { continue }
+                    let base = li * 192 + r * 24
+                    let mass = Double(rp[base]) / 65535.0
+                    let rcnt = rp[base + 1]
+                    let ms0 = Double(rp[base + 4]) / 65535.0
+                    let t2m = rp[base + 7]
+                    if mass < minMass { minMass = mass }
+                    let isFinalEdge = li >= finalEdgeStart
+                    let edgeStarved = isFinalEdge && (t2m & 1) != 0 && ms0 >= 0.20 && mass < 0.34
+                    let severe = (mass < 0.28) || (rcnt <= 1) || ((t2m & 1) != 0 && ms0 >= 0.30 && mass < 0.42) || edgeStarved
+                    if severe { severeCount += edgeStarved ? 2 : 1 }
+                    if severe || mass < 0.42 { cands.append((li, mass)) }
+                }
+                if severeCount >= 4 || (severeCount >= 3 && minMass < 0.14) {
+                    cands.sort { $0.1 < $1.1 }
+                    return (j - 1, Set(cands.prefix(12).map(\.0)), tokenPos)
+                }
+            }
+            return nil
+        }
 
         while running {
             let budget = o.maxTokens - generated.count
             let ctxRoom = maxCtx - position - 2
             var drafts: [Int] = []
-            var usedPLD = false, usedMTP = false
+            var usedPLD = false, usedMTP = false, usedSelfSpec = false
+            var needSelfSpecRestore = false
+
+            if o.loopBreaker && loopEscapeRemaining == 0 && !forceThinkClose, let hit = LoopDetector.detect(generated) {
+                tel.loopBreaks += 1
+                loopConsecutiveBreaks += 1
+                tokensSinceLastLoop = 0
+                loopBannedTokens = [hit.nextToken]
+                if think.inThink && loopConsecutiveBreaks >= 3, tokenizer?.thinkEndId != nil {
+                    forceThinkClose = true
+                } else {
+                    loopEscapeRemaining = min(max(hit.period, 8), 24)
+                }
+            }
+            let escaping = loopEscapeRemaining > 0 || forceThinkClose
+            let useFullLogits = !pureGreedy || escaping
 
             // Precompute zero-sync verify flags so non-adaptive MTP can fuse Draft + Verify into 1 single GPU command buffer!
             let refreshDue = o.expertCacheRefreshEvery > 0 && tel.verifyRounds > 0
                 && (tel.verifyRounds % o.expertCacheRefreshEvery == 0)
             let warmOpening = needWarmOpening && tel.verifyRounds < 1
             prefillForcePromote = warmOpening || refreshDue
+            promptExpertFloor = warmOpening ? o.promptExpertFloor : 0
             softRefreshActive = refreshDue
             allowZeroSyncResident = (o.expertCacheBias < 0) && !refreshDue && !warmOpening
+            refreshLayers = allowZeroSyncResident ? nextRefreshLayers : []
+            let isStarveRetry = allowZeroSyncResident && starveRetryPending && !refreshLayers.isEmpty
+            starveExactRefresh = isStarveRetry
+            nextRefreshLayers.removeAll(keepingCapacity: true)
+            starveRetryPending = false
+            fastHalfMath = (exactStreamedPrefill && (warmOpening || refreshDue || isStarveRetry)) ? false : o.fastHalfMath
             expertBlockBias = o.expertBlockBias
 
             var fusedSession: GPUSession? = nil
@@ -2580,24 +3478,390 @@ public final class MistralEngine: @unchecked Sendable {
             var treeSplit = 0
             var treeBranchA = 0
             var treeBranchB = 0
+            let draftCap = pureGreedy ? (maxRows - 1) : maxFullLogitsDrafts
 
-            if greedy && (useMTP || usePLD) {
+            if !escaping && !isStarveRetry && (useMTP || usePLD || useSelfSpec) && draftCap > 0 {
                 // A. zero-cost seam-aware prompt lookup
                 if let provide = testDraftProvider, usePLD {
-                    let limit = min(maxRows - 1, budget, ctxRoom)
+                    let limit = min(draftCap, budget, ctxRoom)
                     if limit > 0 { drafts = Array(provide(generated.count, limit).prefix(limit)); usedPLD = !drafts.isEmpty }
                 } else if let d = drafter {
-                    let limit = min(maxRows - 1, budget, ctxRoom)
+                    let limit = min(draftCap, budget, ctxRoom)
                     if limit > 0, let p = d.propose(anchor: next, count: limit) {
-                        drafts = Array(p.tokens.prefix(pld.cap(for: p, limit: limit, mtpAvailable: useMTP)))
+                        drafts = Array(p.tokens.prefix(pld.cap(for: p, limit: limit, mtpAvailable: useMTP || useSelfSpec)))
                         usedPLD = !drafts.isEmpty
                         if drafts.count > 7 { tel.wideCopyRounds += 1 }
                     }
                 }
+                // A2. Resident-Expert Self-Speculation: draft in RAM with zero-sync resident Turbo (0 MB SSD reads),
+                // then restore exact GDP state (or zero-copy discard in single-shot mode!) and run one batched 100% exact FP32 Flash verify pass!
+                if drafts.isEmpty, useSelfSpec {
+                    let specLimit = min(o.selfSpeculateDepth, draftCap, max(0, budget - 1), ctxRoom)
+                    if specLimit > 0 && streamedLayers.allSatisfy({ $0.warmFraction >= 0.55 }) {
+                        let tDraft0 = now()
+                        let isSingleShotDraft = useSelfSpecMTP ? (o.selfSpeculateMinDrafts == 1 || specLimit == 1) : (specLimit == 1)
+                        let savedPos = position
+                        let savedActiveGDPBuf = activeGDPBuf
+                        let savedActiveWideBank = activeWideBank
+                        var committedMTP = mtpPosition
+                        let savedAllowZeroSync = allowZeroSyncResident
+                        let savedPartialDraft = allowPartialResidentDraft
+                        let savedCacheBias = expertCacheBias
+                        let savedFastHalf = fastHalfMath
+                        let savedRouterTopP = routerTopP
+                        let savedRouterMinK = routerMinK
+                        let savedRouterMaxK = routerMaxK
+                        let savedBlockBias = expertBlockBias
+                        let savedFastVerifyHead = useFastVerifyHead
+                        let savedPromptFloor = promptExpertFloor
+                        let savedPrefillForce = prefillForcePromote
+                        let savedSoftRefresh = softRefreshActive
+                        let savedRefreshLayers = refreshLayers
+                        let savedStarveExact = starveExactRefresh
+                        let savedUseDenseShadows = useDenseShadows
+                        defer {
+                            allowZeroSyncResident = savedAllowZeroSync
+                            allowPartialResidentDraft = savedPartialDraft
+                            expertCacheBias = savedCacheBias
+                            fastHalfMath = savedFastHalf
+                            routerTopP = savedRouterTopP
+                            routerMinK = savedRouterMinK
+                            routerMaxK = savedRouterMaxK
+                            expertBlockBias = savedBlockBias
+                            useFastVerifyHead = savedFastVerifyHead
+                            promptExpertFloor = savedPromptFloor
+                            prefillForcePromote = savedPrefillForce
+                            softRefreshActive = savedSoftRefresh
+                            refreshLayers = savedRefreshLayers
+                            starveExactRefresh = savedStarveExact
+                            useDenseShadows = savedUseDenseShadows
+                            if !isSingleShotDraft {
+                                activeGDPBuf = savedActiveGDPBuf
+                                activeWideBank = savedActiveWideBank
+                                pendingGDPReplay = nil
+                                pendingHistoryRow = nil
+                                pendingConvKeep = nil
+                                pendingConvBranchStart = 1
+                                pendingMQATreeCopy = nil
+                            }
+                            pendingFeedRows = 0
+                            pendingFeedStartPos = nil
+                            lastFeedRows = 0
+                            position = savedPos
+                            mtpPosition = committedMTP
+                            tel.selfSpecDraftSeconds += Double(now() - tDraft0) / 1e9
+                        }
+
+                        allowZeroSyncResident = true
+                        allowPartialResidentDraft = true
+                        expertCacheBias = -1.0
+                        fastHalfMath = true
+                        routerTopP = o.selfSpeculateDraftTopP
+                        routerMinK = 4
+                        routerMaxK = o.selfSpeculateDraftMaxK > 0 ? o.selfSpeculateDraftMaxK : 5
+                        expertBlockBias = useSelfSpecMTP ? o.selfSpeculateDraftBlockBias : 0.0
+                        useFastVerifyHead = o.selfSpeculateDraftFastHead && lmHeadColEnergy != nil
+                        promptExpertFloor = 0
+                        prefillForcePromote = false
+                        softRefreshActive = false
+                        refreshLayers = []
+                        starveExactRefresh = false
+                        useDenseShadows = (shadowSharedBits > 0 || shadowGDPBits > 0)
+                        roundPrefetcher?.beginRound()
+                        try testSelfSpecDraftFault?()
+
+                        let pfMaxRank = max(1, min(config.numExpertsPerTok, o.selfSpeculatePrefetchMaxRank))
+                        func enqueueDraftMisses(rows: [Int], layerRange: ClosedRange<Int>? = nil, highPriority: Bool = false) {
+                            guard let pf = roundPrefetcher, zeroSyncRanMask != 0, !rows.isEmpty else { return }
+                            let rp = scratch.routerStats.contents().assumingMemoryBound(to: UInt32.self)
+                            var buf: [Int] = []
+                            buf.reserveCapacity(16)
+                            for l in layers {
+                                let li = l.spec.index
+                                if let lr = layerRange, !lr.contains(li) { continue }
+                                guard li < 64, (zeroSyncRanMask & (UInt64(1) << UInt64(li))) != 0 else { continue }
+                                buf.removeAll(keepingCapacity: true)
+                                for r in rows where r >= 0 && r < 8 {
+                                    let mBase = li * 192 + r * 24 + 8
+                                    let rankCap = (r <= 1) ? config.numExpertsPerTok : pfMaxRank
+                                    for j in 0..<16 {
+                                        let v = rp[mBase + j]
+                                        if v == 0xFFFF_FFFF { break }
+                                        let rank = Int(v >> 24)
+                                        if rank < rankCap { buf.append(Int(v & 0x00FF_FFFF)) }
+                                    }
+                                }
+                                if !buf.isEmpty { pf.enqueue(layer: li, experts: buf, highPriority: highPriority) }
+                            }
+                        }
+                        // Mid-draft streaming prefetch checkpoints: flush GPU at 4 evenly spaced MoE milestones
+                        // (e.g. L=7, 17, 29, 41 on 52L Flash) so 100%-guaranteed row-0 misses stream continuously
+                        // from ~10 ms across the entire ~90 ms Turbo draft pass with zero wasted reads!
+                        let nL = config.numHiddenLayers
+                        let pfCheckpoints: [(layer: Int, prevEnd: Int)] = {
+                            guard roundPrefetcher != nil && nL >= 24 else { return [] }
+                            let moeIds = streamedLayers.map(\.layerIdx).sorted()
+                            let m = moeIds.count
+                            guard m >= 12 else { return [(nL / 5, 0), (nL / 2, nL / 5 + 1)] }
+                            let rawCuts = [
+                                moeIds[m / 10],
+                                moeIds[(m * 32) / 100],
+                                moeIds[(m * 57) / 100],
+                                moeIds[(m * 81) / 100],
+                            ]
+                            var cps: [(Int, Int)] = []
+                            var prev = 0
+                            for cut in rawCuts where cut >= prev {
+                                cps.append((cut, prev))
+                                prev = cut + 1
+                            }
+                            return cps
+                        }()
+                        func makeMidDraftHook(highPriority: Bool) -> ((String, GPUSession) throws -> Void)? {
+                            guard !pfCheckpoints.isEmpty else { return nil }
+                            return { stage, sess in
+                                guard stage.hasPrefix("layer"), let li = Int(stage.dropFirst(5)) else { return }
+                                for cp in pfCheckpoints where cp.layer == li {
+                                    try sess.sync()
+                                    enqueueDraftMisses(rows: [0], layerRange: cp.prevEnd...li, highPriority: highPriority)
+                                    break
+                                }
+                            }
+                        }
+
+                        let needProb = o.selfSpeculateMinProb > 0
+                        let needMass = o.selfSpeculateMinMass > 0
+                        func isDraftRowStarved(_ r: Int) -> Bool {
+                            guard needMass && r < 8 && zeroSyncRanMask != 0 else { return false }
+                            let rp = scratch.routerStats.contents().assumingMemoryBound(to: UInt32.self)
+                            var sumMass = 0.0, cnt = 0, severe = 0
+                            for l in layers {
+                                let li = l.spec.index
+                                guard li >= deepLayerStart && li < 64, (zeroSyncRanMask & (UInt64(1) << UInt64(li))) != 0 else { continue }
+                                let base = li * 192 + r * 24
+                                let mass = Double(rp[base]) / 65535.0
+                                let rcnt = rp[base + 1]
+                                let ms0 = Double(rp[base + 4]) / 65535.0
+                                let t2m = rp[base + 7]
+                                sumMass += mass; cnt += 1
+                                if mass < 0.28 || rcnt <= 1 || ((t2m & 1) != 0 && ms0 >= 0.30 && mass < 0.42) { severe += 1 }
+                            }
+                            if cnt == 0 { return false }
+                            return (sumMass / Double(cnt)) < Double(o.selfSpeculateMinMass) || severe >= 4
+                        }
+
+                        var cur = next
+                        var didSave = false
+                        if useSelfSpecMTP {
+                            // 3-Tier Hierarchical Drafting: MTP -> Resident-Only 52L Turbo (1-CB fused in RAM!) -> Exact 422B Flash!
+                            let canDraftTreeBase: Bool = {
+                                guard useFastDraftHead && fastHead != nil else { return false }
+                                if case .affine(let b, _, _) = head.kind, b == 4 { return true }
+                                return false
+                            }()
+                            while drafts.count < specLimit {
+                                let isFirstDraftRound = drafts.isEmpty
+                                let remaining = specLimit - drafts.count
+                                let canInnerMTP = remaining >= 2 && (position + 8 < maxCtx)
+                                let sD = try session()
+                                if !didSave {
+                                    if !isSingleShotDraft {
+                                        try ensureSelfSpecBuffers()
+                                        try encodePendingReplay(sD)
+                                        try encodeSelfSpecSave(sD)
+                                        needSelfSpecRestore = true
+                                    }
+                                    if pendingFeedRows > 0 { lastFeedRows = pendingFeedRows }
+                                    try encodePendingFeed(sD)
+                                    committedMTP = mtpPosition
+                                    didSave = true
+                                } else if canInnerMTP {
+                                    if pendingFeedRows > 0 { lastFeedRows = pendingFeedRows }
+                                    try encodePendingFeed(sD)
+                                }
+                                let innerBaseMTP = mtpPosition
+                                var innerT = 1
+                                var innerTreeSplit = 0
+                                var innerBA = 0, innerBB = 0
+                                writeTokens([Int32(cur)], to: scratch.tokens)
+                                if canInnerMTP {
+                                    let feedRow = max(0, lastFeedRows - 1)
+                                    let maxBA = min(remaining - 1, 5, maxCtx - position - 3)
+                                    if canDraftTreeBase && maxBA >= 2 {
+                                        innerBA = maxBA
+                                        innerBB = 1
+                                        try encodeDraftTop2(sD, x: ref(scratch.mtpOut, floats: feedRow * D), outRow: maxRows)
+                                        try sD.ke.copyU32(src: ref(scratch.outIdx, floats: maxRows), dst: ref(scratch.outIdx), count: 1)
+                                        var stp = 1
+                                        while stp < innerBA {
+                                            try encodeMTP(sD, tokens: ref(scratch.outIdx, floats: stp - 1), hidden: ref(scratch.mtpPrev), rows: 1)
+                                            mtpPosition += 1
+                                            try encodeDraftArgmax(sD, x: ref(scratch.mtpOut), outRow: stp, computeProb: false, diagnose: false)
+                                            stp += 1
+                                        }
+                                        mtpPosition = innerBaseMTP
+                                        try sD.ke.copyU32(src: ref(scratch.outIdx, floats: maxRows + 1), dst: ref(scratch.outIdx, floats: innerBA), count: 1)
+                                        innerTreeSplit = 1 + innerBA
+                                        let nD = innerBA + innerBB
+                                        try sD.ke.copyU32(src: ref(scratch.outIdx), dst: ref(scratch.tokens, floats: 1), count: nD)
+                                        innerT = 1 + nD
+                                    } else {
+                                        innerBA = max(1, min(remaining - 1, 5, maxCtx - position - 2))
+                                        try encodeDraftArgmax(sD, x: ref(scratch.mtpOut, floats: feedRow * D), outRow: 0, computeProb: false, diagnose: false)
+                                        var stp = 1
+                                        while stp < innerBA {
+                                            try encodeMTP(sD, tokens: ref(scratch.outIdx, floats: stp - 1), hidden: ref(scratch.mtpPrev), rows: 1)
+                                            mtpPosition += 1
+                                            try encodeDraftArgmax(sD, x: ref(scratch.mtpOut), outRow: stp, computeProb: false, diagnose: false)
+                                            stp += 1
+                                        }
+                                        mtpPosition = innerBaseMTP
+                                        try sD.ke.copyU32(src: ref(scratch.outIdx), dst: ref(scratch.tokens, floats: 1), count: innerBA)
+                                        innerT = 1 + innerBA
+                                    }
+                                }
+                                try encodeForward(sD, rows: innerT, capture: !isSingleShotDraft && innerT > 1,
+                                                  treeSplit: innerTreeSplit, discardGDPState: isSingleShotDraft,
+                                                  hook: makeMidDraftHook(highPriority: isFirstDraftRound))
+                                if innerT == 1 && useFastDraftHead && fastHead != nil {
+                                    try encodeDraftArgmax(sD, x: ref(scratch.hidden), outRow: 0, computeProb: needProb, diagnose: false)
+                                } else {
+                                    try encodeArgmax(sD, x: ref(scratch.hidden), rows: innerT, computeProb: needProb)
+                                }
+                                try finishSession(sD, draft: true)
+                                position += innerT
+
+                                let tokP = scratch.tokens.contents().assumingMemoryBound(to: Int32.self)
+                                var innerAcc: [Int] = []
+                                var innerRows: [Int] = [0]
+                                let innerNext: Int
+                                var innerBranchStart = 1
+                                if innerT == 1 {
+                                    innerNext = Int(outIdxP[0])
+                                } else if innerTreeSplit > 0 {
+                                    let y0 = Int(outIdxP[0])
+                                    if y0 == Int(tokP[1]) {
+                                        var rk = 1
+                                        while rk < innerBA && tokP[1 + rk] == outIdxP[rk] { rk += 1 }
+                                        for j in 0..<rk { innerAcc.append(Int(tokP[1 + j])); innerRows.append(1 + j) }
+                                        innerNext = Int(outIdxP[rk])
+                                        if !isSingleShotDraft { rollbackTree(keepDrafts: rk, branchStart: 1, of: innerT, treeSplit: innerTreeSplit) }
+                                    } else if innerBB > 0 && y0 == Int(tokP[innerTreeSplit]) {
+                                        innerAcc.append(Int(tokP[innerTreeSplit]))
+                                        innerRows.append(innerTreeSplit)
+                                        innerNext = Int(outIdxP[innerTreeSplit])
+                                        if !isSingleShotDraft {
+                                            let hp = scratch.hidden.contents()
+                                            _ = memcpy(hp + D * 4, hp + innerTreeSplit * D * 4, D * 4)
+                                            rollbackTree(keepDrafts: 1, branchStart: innerTreeSplit, of: innerT, treeSplit: innerTreeSplit)
+                                        }
+                                        innerBranchStart = innerTreeSplit
+                                    } else {
+                                        innerNext = y0
+                                        if !isSingleShotDraft { rollbackTree(keepDrafts: 0, branchStart: 1, of: innerT, treeSplit: innerTreeSplit) }
+                                    }
+                                } else {
+                                    var rk = 0
+                                    while rk < innerBA && tokP[1 + rk] == outIdxP[rk] { rk += 1 }
+                                    for j in 0..<rk { innerAcc.append(Int(tokP[1 + j])); innerRows.append(1 + j) }
+                                    innerNext = Int(outIdxP[rk])
+                                    if !isSingleShotDraft { rollback(keep: rk + 1, of: innerT) }
+                                }
+
+                                // Candidate sequence produced by this RAM Turbo round: innerAcc + [innerNext]
+                                // Row `innerRows[j]` predicted token `produced[j]`.
+                                let produced = innerAcc + [innerNext]
+                                var stopEarly = false
+                                var hitEOS = false
+                                var addedHere = 0
+                                for (j, tok) in produced.enumerated() {
+                                    guard drafts.count < specLimit else { break }
+                                    let r = innerRows[j]
+                                    if (needMass && isDraftRowStarved(r)) || (needProb && outProbP[r] < o.selfSpeculateMinProb) {
+                                        tel.selfSpecEarlyStops += 1
+                                        stopEarly = true
+                                        break
+                                    }
+                                    drafts.append(tok)
+                                    addedHere += 1
+                                    if o.stopOnEOS && tok == config.eosTokenId { hitEOS = true; break }
+                                }
+                                // Immediately feed Turbo's predicted missing experts to background NVMe prefetcher
+                                // (guaranteed row-0 misses at high priority ahead of speculative rows 1..k!)
+                                // so NVMe runs concurrently with our next RAM draft round AND with Exact Verify!
+                                let rowsToPF = Array(innerRows.prefix(min(innerRows.count, addedHere + 1)))
+                                if rowsToPF.contains(0) {
+                                    enqueueDraftMisses(rows: [0], highPriority: isFirstDraftRound)
+                                }
+                                let specRows = rowsToPF.filter { $0 != 0 }
+                                if !specRows.isEmpty {
+                                    enqueueDraftMisses(rows: specRows, highPriority: false)
+                                }
+                                let hitMinDrafts = o.selfSpeculateMinDrafts > 0 && drafts.count >= o.selfSpeculateMinDrafts
+                                if isSingleShotDraft || stopEarly || hitEOS || hitMinDrafts || drafts.count >= specLimit { break }
+                                // Queue inner Turbo MTP feed for the next RAM draft round
+                                let keepN = innerAcc.count + 1
+                                var feed = [Int32](repeating: 0, count: keepN)
+                                for j in 0..<innerAcc.count { feed[j] = Int32(innerAcc[j]) }
+                                feed[innerAcc.count] = Int32(innerNext)
+                                writeTokens(feed, to: scratch.mtpTokens)
+                                pendingFeedRows = keepN
+                                pendingFeedStartPos = nil
+                                lastFeedRows = keepN
+                                _ = innerBranchStart
+                                cur = innerNext
+                            }
+                        } else {
+                            // 2-Tier Drafting: single-token T=1 Resident-Only 52L Turbo -> Exact 422B Flash
+                            for _ in 0..<specLimit {
+                                let isFirstDraftRound = drafts.isEmpty
+                                writeTokens([Int32(cur)], to: scratch.tokens)
+                                let sD = try session()
+                                if !didSave {
+                                    if !isSingleShotDraft {
+                                        try ensureSelfSpecBuffers()
+                                        try encodePendingReplay(sD)
+                                        try encodeSelfSpecSave(sD)
+                                        needSelfSpecRestore = true
+                                    }
+                                    if useMTP { try encodePendingFeed(sD) }
+                                    committedMTP = mtpPosition
+                                    didSave = true
+                                }
+                                try encodeForward(sD, rows: 1, capture: false, discardGDPState: isSingleShotDraft,
+                                                  hook: makeMidDraftHook(highPriority: isFirstDraftRound))
+                                if useFastDraftHead && fastHead != nil {
+                                    try encodeDraftArgmax(sD, x: ref(scratch.hidden), outRow: 0, computeProb: needProb, diagnose: false)
+                                } else {
+                                    try encodeArgmax(sD, x: ref(scratch.hidden), rows: 1, outRow: 0, computeProb: needProb)
+                                }
+                                try finishSession(sD, draft: true)
+                                position += 1
+                                enqueueDraftMisses(rows: [0], highPriority: isFirstDraftRound)
+                                let tok = Int(outIdxP[0])
+                                if (needMass && isDraftRowStarved(0)) || (needProb && outProbP[0] < o.selfSpeculateMinProb) {
+                                    tel.selfSpecEarlyStops += 1
+                                    break
+                                }
+                                drafts.append(tok)
+                                cur = tok
+                                if o.stopOnEOS && tok == config.eosTokenId { break }
+                            }
+                        }
+                        usedSelfSpec = !drafts.isEmpty
+                        if let pf = roundPrefetcher {
+                            pf.finishDrafting()
+                            activePrefetcher = pf
+                        }
+                    }
+                }
                 // B. MTP draft chain or 2-branch Eagle-2 tree (fast draft head; confidence-gated early stop or 1-CB fused draft+verify)
-                if drafts.isEmpty, useMTP {
-                    let depth = min(mtpDepth, budget, ctxRoom)
-                    if adaptive && cooldownRem > 0 {
+                if drafts.isEmpty, useMTP && !useSelfSpec {
+                    // The cold opening streams every selected expert for each draft,
+                    // even rejected ones. Check one proposal before resident decoding.
+                    let openingCap = warmOpening && o.promptExpertFloor >= config.numExpertsPerTok ? 1 : mtpDepth
+                    let depth = min(openingCap, draftCap, budget, ctxRoom)
+                    if effectiveAdaptive && cooldownRem > 0 {
                         cooldownRem -= 1
                         tel.cooldownSkips += 1
                     } else if depth > 0 {
@@ -2605,11 +3869,12 @@ public final class MistralEngine: @unchecked Sendable {
                         let committedMTP: Int
                         let bBMax = max(1, min(2, o.treeMTPBranchB))
                         let canTree: Bool = {
-                            guard o.treeMTP && !adaptive && !diagnose && useFastDraftHead && fastHead != nil else { return false }
-                            if case .affine(let b, _, _) = head.kind, b == 4 { return min(depth, 7 - bBMax) >= 2 && min(bBMax, budget, ctxRoom) >= 1 }
+                            guard pureGreedy && effectiveTreeMTP && !effectiveAdaptive && !diagnose && useFastDraftHead && fastHead != nil else { return false }
+                            if case .affine(let b, _, _) = head.kind, b == 4 || b == 8 { return min(depth, 7 - bBMax) >= 2 && min(bBMax, budget, ctxRoom) >= 1 }
                             return false
                         }()
-                        let fuseDV = !adaptive && !diagnose && allowZeroSyncResident
+                        let canFuseForward = streamedLayers.isEmpty || (allowZeroSyncResident && refreshLayers.isEmpty)
+                        let fuseDV = pureGreedy && !effectiveAdaptive && !diagnose && canFuseForward
                         if fuseDV { writeTokens([Int32(next)], to: scratch.tokens) }
                         var s = try session()
                         try encodePendingFeed(s)
@@ -2653,9 +3918,9 @@ public final class MistralEngine: @unchecked Sendable {
                                 for j in 0..<totalDrafts { drafts.append(Int(outIdxP[j])) }
                             }
                         } else {
-                        try encodeDraftArgmax(s, x: ref(scratch.mtpOut, floats: (lastFeedRows - 1) * D), outRow: 0, computeProb: adaptive, diagnose: diagnose)
+                        try encodeDraftArgmax(s, x: ref(scratch.mtpOut, floats: (lastFeedRows - 1) * D), outRow: 0, computeProb: effectiveAdaptive, diagnose: diagnose)
                         var steps = 1
-                        if !adaptive {
+                        if !effectiveAdaptive {
                             // one command buffer: feed + d1 + chained d2..d_depth (argmax output feeds the next embedding)
                             while steps < depth {
                                 try encodeMTP(s, tokens: ref(scratch.outIdx, floats: steps - 1), hidden: ref(scratch.mtpPrev), rows: 1)
@@ -2737,9 +4002,14 @@ public final class MistralEngine: @unchecked Sendable {
                 T = block.count
                 writeTokens(block, to: scratch.tokens)
                 s = try session()
+                if needSelfSpecRestore {
+                    try encodeSelfSpecRestore(s)
+                    needSelfSpecRestore = false
+                }
                 try encodePendingFeed(s)
             }
-            if greedy {
+            var verifyBuf = scratch.logits
+            if !useFullLogits {
                 try encodeForward(s, rows: T, capture: T > 1, treeSplit: treeSplit)
                 try encodeArgmax(s, x: ref(scratch.hidden), rows: T)
                 let nDrafts = fusedSession != nil ? fusedSteps : drafts.count
@@ -2750,11 +4020,22 @@ public final class MistralEngine: @unchecked Sendable {
                                                  tokenIds: ref(scratch.tokens, floats: 1), outLogits: ref(scratch.draftLogits),
                                                  rows: nDrafts, inDim: D)
                 }
-            } else {
+            } else if forceThinkClose {
+                try encodeForward(s, rows: 1, capture: false)
+            } else if T == 1 {
                 try encodeForward(s, rows: 1, capture: false)
                 try sampleLast(s, row: 0)
+            } else {
+                verifyBuf = try ensureVerifyLogits(rows: T)
+                try encodeForward(s, rows: T, capture: true)
+                try head.encode(s.ke, x: ref(scratch.hidden), out: ref(verifyBuf), rows: T)
             }
             try finishSession(s, draft: false)
+            if let pf = activePrefetcher {
+                pf.stopAndWait()
+                activePrefetcher = nil
+            }
+            if allowZeroSyncResident { zeroSyncRounds += 1 }
             if fusedSession != nil {
                 let tokP = scratch.tokens.contents().assumingMemoryBound(to: Int32.self)
                 for j in 0..<fusedSteps { drafts.append(Int(tokP[1 + j])) }
@@ -2764,30 +4045,68 @@ public final class MistralEngine: @unchecked Sendable {
             rowsHist[min(T, 32)] += 1
             rowsGPU[min(T, 32)] += s.gpuSeconds
             var k = 0
+            var committedBranchStart = 1
+            var starveRetryLayers: Set<Int> = []
+            let roundBasePos = position - T
             let newNext: Int
             var acceptedDrafts: [Int] = []
-            if greedy {
+            if !useFullLogits {
                 if treeSplit > 0 {
                     // 2-branch Eagle-2 tree verification (100% strict greedy):
                     // Branch A: drafts[0..<treeBranchA] at block rows 1..<treeSplit
                     // Branch B: drafts[treeBranchA..<treeBranchA+treeBranchB] at block rows treeSplit..<T
                     let y0 = Int(outIdxP[0])
                     if y0 == drafts[0] {
-                        k = 1
-                        while k < treeBranchA && Int32(drafts[k]) == outIdxP[k] { k += 1 }
-                        acceptedDrafts = Array(drafts[0..<k])
-                        newNext = Int(outIdxP[k])
+                        var rawK = 1
+                        while rawK < treeBranchA && Int32(drafts[rawK]) == outIdxP[rawK] { rawK += 1 }
+                        let rawAccepted = Array(drafts[0..<rawK])
+                        let loopCut = firstLoopTriggerIndex(in: rawAccepted)
+                        let starveCut = firstStarvedDraftCut(rawK: rawK, branchStart: 1, basePos: roundBasePos)
+                        if let sc = starveCut, loopCut == nil || sc.cut < loopCut! {
+                            k = sc.cut
+                            acceptedDrafts = Array(rawAccepted.prefix(sc.cut))
+                            newNext = rawAccepted[sc.cut]
+                            starveRetryLayers = sc.layers
+                            lastStarveRetryPos = sc.retryPos
+                        } else if let cut = loopCut {
+                            k = cut
+                            acceptedDrafts = Array(rawAccepted.prefix(cut))
+                            newNext = rawAccepted[cut]
+                        } else {
+                            k = rawK
+                            acceptedDrafts = rawAccepted
+                            newNext = Int(outIdxP[rawK])
+                        }
                         rollbackTree(keepDrafts: k, branchStart: 1, of: T, treeSplit: treeSplit)
                     } else if treeBranchB > 0 && y0 == drafts[treeBranchA] {
                         // Branch B rescue!
-                        k = 1
-                        while k < treeBranchB && Int32(drafts[treeBranchA + k]) == outIdxP[treeSplit + k - 1] { k += 1 }
-                        acceptedDrafts = Array(drafts[treeBranchA..<(treeBranchA + k)])
-                        newNext = Int(outIdxP[treeSplit + k - 1])
+                        var rawK = 1
+                        while rawK < treeBranchB && Int32(drafts[treeBranchA + rawK]) == outIdxP[treeSplit + rawK - 1] { rawK += 1 }
+                        let rawAccepted = Array(drafts[treeBranchA..<(treeBranchA + rawK)])
+                        let loopCut = firstLoopTriggerIndex(in: rawAccepted)
+                        let starveCut = firstStarvedDraftCut(rawK: rawK, branchStart: treeSplit, basePos: roundBasePos)
+                        if let sc = starveCut, loopCut == nil || sc.cut < loopCut! {
+                            k = sc.cut
+                            acceptedDrafts = Array(rawAccepted.prefix(sc.cut))
+                            newNext = rawAccepted[sc.cut]
+                            starveRetryLayers = sc.layers
+                            lastStarveRetryPos = sc.retryPos
+                        } else if let cut = loopCut {
+                            k = cut
+                            acceptedDrafts = Array(rawAccepted.prefix(cut))
+                            newNext = rawAccepted[cut]
+                        } else {
+                            k = rawK
+                            acceptedDrafts = rawAccepted
+                            newNext = Int(outIdxP[treeSplit + rawK - 1])
+                        }
                         // Compact Branch B hidden rows into contiguous scratch.hidden[1..k] for next round's encodePendingFeed!
-                        let hp = scratch.hidden.contents()
-                        _ = memcpy(hp + D * 4, hp + treeSplit * D * 4, k * D * 4)
+                        if k > 0 {
+                            let hp = scratch.hidden.contents()
+                            _ = memcpy(hp + D * 4, hp + treeSplit * D * 4, k * D * 4)
+                        }
                         rollbackTree(keepDrafts: k, branchStart: treeSplit, of: T, treeSplit: treeSplit)
+                        committedBranchStart = treeSplit
                     } else {
                         k = 0
                         newNext = y0
@@ -2796,32 +4115,174 @@ public final class MistralEngine: @unchecked Sendable {
                 } else {
                     let dLogP = scratch.draftLogits.contents().assumingMemoryBound(to: Float.self)
                     let allowMargin = !usedPLD && o.acceptMargin > 0
-                    while k < drafts.count && (Int32(drafts[k]) == outIdxP[k]
-                        || (allowMargin && k < 2 && dLogP[k] >= outProbP[k] - o.acceptMargin)) {
-                        k += 1
+                    var rawK = 0
+                    while rawK < drafts.count && (Int32(drafts[rawK]) == outIdxP[rawK]
+                        || (allowMargin && rawK < 2 && dLogP[rawK] >= outProbP[rawK] - o.acceptMargin)) {
+                        rawK += 1
                     }
-                    acceptedDrafts = Array(drafts.prefix(k))
+                    let rawAccepted = Array(drafts.prefix(rawK))
+                    let loopCut = firstLoopTriggerIndex(in: rawAccepted)
+                    let starveCut = firstStarvedDraftCut(rawK: rawK, branchStart: 1, basePos: roundBasePos)
+                    if let sc = starveCut, loopCut == nil || sc.cut < loopCut! {
+                        k = sc.cut
+                        acceptedDrafts = Array(rawAccepted.prefix(sc.cut))
+                        newNext = rawAccepted[sc.cut]
+                        starveRetryLayers = sc.layers
+                        lastStarveRetryPos = sc.retryPos
+                    } else if let cut = loopCut {
+                        k = cut
+                        acceptedDrafts = Array(rawAccepted.prefix(cut))
+                        newNext = rawAccepted[cut]
+                    } else {
+                        k = rawK
+                        acceptedDrafts = rawAccepted
+                        newNext = Int(outIdxP[rawK])
+                    }
                     rollback(keep: k + 1, of: T)
-                    newNext = Int(outIdxP[k])
                 }
+            } else if forceThinkClose, let closeID = tokenizer?.thinkEndId {
+                newNext = closeID
+                forceThinkClose = false
+                loopEscapeRemaining = 0
+                loopConsecutiveBreaks = 0
+                loopBannedTokens.removeAll()
+            } else if escaping {
+                let lp = scratch.logits.contents().assumingMemoryBound(to: Float.self)
+                applyRecentPenalty(lp, penalty: max(o.repetitionPenalty, 1.35), window: max(o.repetitionWindow, 256))
+                for b in loopBannedTokens where b >= 0 && b < config.vocabSize { lp[b] = -Float.infinity }
+                let escTemp: Float = loopConsecutiveBreaks >= 2 ? max(o.temperature, 0.7) : o.temperature
+                let escTopP: Float = loopConsecutiveBreaks >= 2 ? min(o.topP, 0.9) : o.topP
+                newNext = Sampler.sample(lp, count: config.vocabSize, temperature: escTemp, topP: escTopP, rng: &rng)
+                loopBannedTokens.removeAll()
+                loopEscapeRemaining = max(0, loopEscapeRemaining - 1)
             } else {
-                newNext = Sampler.sample(scratch.logits.contents().assumingMemoryBound(to: Float.self), count: config.vocabSize,
-                                         temperature: o.temperature, topP: o.topP, rng: &rng)
+                // Exact speculative (or serial) verification with temperature / topP / repetitionPenalty.
+                let V = config.vocabSize
+                let baseLP = verifyBuf.contents().assumingMemoryBound(to: Float.self)
+                let keepTail = o.loopBreaker && !drafts.isEmpty ? min(generated.count, LoopDetector.window) : 0
+                var loopBuf = keepTail > 0 ? Array(generated.suffix(keepTail)) : []
+                if keepTail > 0 { loopBuf.reserveCapacity(keepTail + drafts.count) }
+                var resolved: Int? = nil
+                for j in 0..<drafts.count {
+                    let rowLP = baseLP + j * V
+                    if o.repetitionPenalty > 1.0 {
+                        applyRecentPenalty(rowLP, extra: drafts[0..<j], penalty: o.repetitionPenalty, window: o.repetitionWindow)
+                    }
+                    switch Sampler.verifyDraft(rowLP, count: V, draft: drafts[j],
+                                               temperature: o.temperature, topP: o.topP, rng: &rng) {
+                    case .accept:
+                        if o.loopBreaker {
+                            loopBuf.append(drafts[j])
+                            if LoopDetector.detect(loopBuf) != nil {
+                                k = j
+                                resolved = drafts[j]
+                                break
+                            }
+                        }
+                        k = j + 1
+                    case .reject(let replacement):
+                        k = j
+                        resolved = replacement
+                    }
+                    if resolved != nil { break }
+                }
+                if let r = resolved {
+                    newNext = r
+                } else {
+                    let bonusLP = baseLP + k * V
+                    if o.repetitionPenalty > 1.0 {
+                        applyRecentPenalty(bonusLP, extra: drafts[0..<k], penalty: o.repetitionPenalty, window: o.repetitionWindow)
+                    }
+                    newNext = Sampler.sample(bonusLP, count: V, temperature: o.temperature, topP: o.topP, rng: &rng)
+                }
+                acceptedDrafts = Array(drafts.prefix(k))
+                if T > 1 { rollback(keep: k + 1, of: T) }
             }
             if usedPLD {
                 tel.pldRounds += 1; tel.pldDrafted += drafts.count; tel.pldAccepted += k
                 pld.update(drafted: drafts.count, accepted: k)
+            } else if usedSelfSpec {
+                tel.selfSpecRounds += 1; tel.selfSpecDrafted += drafts.count; tel.selfSpecAccepted += k
+                pld.streak = 0
             } else if usedMTP {
                 tel.mtpRounds += 1
                 tel.mtpDrafted += (treeSplit > 0 ? treeBranchA : drafts.count)
                 tel.mtpAccepted += k
                 pld.streak = 0
                 // high-entropy stall: rejected *and* low-confidence first draft, three rounds in a row
-                if k == 0 && lastP1 < 0.5 {
+                if effectiveAdaptive && k == 0 && lastP1 < 0.5 {
                     consecStalls += 1
                     if consecStalls >= 3 { cooldownRem = cooldownLen; cooldownLen = min(cooldownLen * 2, 4); consecStalls = 0 }
                 } else if k > 0 {
                     consecStalls = 0; cooldownLen = 1
+                }
+            }
+            if allowZeroSyncResident {
+                // Zero-extra-sync selective starvation check over this round's committed rows (<= 8 rows).
+                // If a speculative row suffered severe phase-transition starvation, it was already rolled back above
+                // and `starveRetryLayers` schedules immediate selective async soft-refresh on that exact token.
+                // Otherwise, only wake NVMe if >= 4 layers (or a catastrophic < 15% layer) starved simultaneously,
+                // keeping warm steady-state decode 1-CB fused with ~0 SSD reads!
+                for li in refreshLayers { lastLayerRefresh[li] = tel.verifyRounds }
+                var committedRows = [0]
+                if k > 0 {
+                    for j in 0..<k {
+                        let r = committedBranchStart + j
+                        if r < 8 { committedRows.append(r) }
+                    }
+                }
+                let rp = scratch.routerStats.contents().assumingMemoryBound(to: UInt32.self)
+                var sumMass: Double = 0, globalMinMass: Double = 1.0
+                var layerCnt = 0, starvedCnt = 0
+                var eligibleSevere: [(Int, Double)] = []
+                var worst: [(Int, Double, UInt32, Int32, Double)] = []
+                for l in layers {
+                    let li = l.spec.index
+                    guard li >= deepLayerStart && li < 64, (zeroSyncRanMask & (UInt64(1) << UInt64(li))) != 0 else { continue }
+                    var minMass: Double = 1.0
+                    var minCnt: UInt32 = UInt32(config.numExpertsPerTok)
+                    var top1MissMaxS0: Double = 0.0
+                    var wMe0: Int32 = -1
+                    var wMs0: Double = 0.0
+                    for r in committedRows {
+                        let base = li * 192 + r * 24
+                        let mass = Double(rp[base]) / 65535.0
+                        let rcnt = rp[base + 1]
+                        let me0 = Int32(bitPattern: rp[base + 3])
+                        let ms0 = Double(rp[base + 4]) / 65535.0
+                        let t2m = rp[base + 7]
+                        if mass < minMass { minMass = mass; wMe0 = me0; wMs0 = ms0 }
+                        if rcnt < minCnt { minCnt = rcnt }
+                        if (t2m & 1) != 0 && ms0 > top1MissMaxS0 { top1MissMaxS0 = ms0 }
+                    }
+                    sumMass += minMass
+                    if minMass < globalMinMass { globalMinMass = minMass }
+                    layerCnt += 1
+                    let severe = (minMass < 0.28) || (minCnt <= 1) || (top1MissMaxS0 >= 0.30 && minMass < 0.42)
+                    if severe {
+                        starvedCnt += 1
+                        if tel.verifyRounds - (lastLayerRefresh[li] ?? -100) >= 6 {
+                            eligibleSevere.append((li, minMass))
+                        }
+                    }
+                    if debugRouterStats { worst.append((li, minMass, minCnt, wMe0, wMs0)) }
+                }
+                if !starveRetryLayers.isEmpty {
+                    nextRefreshLayers = starveRetryLayers
+                    starveRetryPending = true
+                } else if eligibleSevere.count >= 4 {
+                    eligibleSevere.sort { $0.1 < $1.1 }
+                    nextRefreshLayers = Set(eligibleSevere.prefix(8).map(\.0))
+                }
+                if debugRouterStats {
+                    worst.sort { $0.1 < $1.1 }
+                    let wStr = worst.prefix(5).map { String(format: "L%d:%.2f(c=%u,m=%d/%.2f)", $0.0, $0.1, $0.2, $0.3, $0.4) }.joined(separator: " ")
+                    let tokStr = tokenizer?.decode([next] + acceptedDrafts + [newNext]) ?? ""
+                    fputs(String(format: "[RSTATS] r=%d T=%d k=%d ref=%d->%d%@ tok=%@ meanMin=%.2f min=%.2f starved=%d/%d | %@\n",
+                                 tel.verifyRounds, T, k, refreshLayers.count, nextRefreshLayers.count,
+                                 starveRetryLayers.isEmpty ? "" : "(RETRY)",
+                                 tokStr.replacingOccurrences(of: "\n", with: "\\n"),
+                                 layerCnt > 0 ? sumMass / Double(layerCnt) : 0, globalMinMass, starvedCnt, layerCnt, wStr), stderr)
                 }
             }
             committed.append(next)
@@ -2834,10 +4295,16 @@ public final class MistralEngine: @unchecked Sendable {
                 feed[k] = Int32(newNext)
                 writeTokens(feed, to: scratch.mtpTokens)
                 pendingFeedRows = k + 1
+                pendingFeedStartPos = nil
                 lastFeedRows = k + 1
             }
             for j in 0..<k where running { running = emitToken(acceptedDrafts[j]) }
             if running { running = emitToken(newNext) }
+            if o.loopBreaker && !escaping {
+                tokensSinceLastLoop += 1 + k
+                // A returning loop is only seen again after up to `window` tokens, so forget the last one later than that.
+                if tokensSinceLastLoop >= LoopDetector.window + 256 { loopConsecutiveBreaks = 0 }
+            }
             next = newNext
             tel.generatedTokens = generated.count
             tel.decodeSeconds = Double(now() - t1) / 1e9
@@ -2852,26 +4319,51 @@ public final class MistralEngine: @unchecked Sendable {
         tel.verifyGPUSeconds = verifyGPU
         tel.verifyRowsHistogram = rowsHist
         tel.verifyGPUSecondsByRows = rowsGPU
+        if let pf = roundPrefetcher {
+            let pd = pf.diagnostics
+            tel.selfSpecPrefetchHits = pd.hits
+            tel.selfSpecPrefetchMisses = pd.misses
+            tel.selfSpecPrefetchedTotal = pd.prefetchedTotal
+            tel.selfSpecPrefetchSkippedLate = pd.skippedLate
+            tel.selfSpecPrefetchCompletedLate = pd.completedLate
+            tel.selfSpecPrefetchUnpredicted = pd.unpredictedMisses
+            tel.selfSpecPrefetchHighEnqueued = pd.highPriorityEnqueued
+            tel.selfSpecPrefetchNormalEnqueued = pd.normalPriorityEnqueued
+        }
         updateStreamingTelemetry()
         tel.gpuAllocatedBytes = context.device.currentAllocatedSize
         // The live state now holds exactly prompt + committed (the final emitted token is the next anchor, not yet in
         // the state); MTP stays aligned only if this request fed it.
-        liveTokens = prompt + committed
-        precondition(liveTokens.count == position, "live tokens \(liveTokens.count) != position \(position)")
-        liveMTPAligned = useMTP
-        sessionPool.setLiveTokens(liveTokens.count)
+        precondition(prompt.count + committed.count == position,
+                     "live tokens \(prompt.count + committed.count) != position \(position)")
+        if o.decodeRoutingDiffersFromPrompt && !committed.isEmpty {
+            // Reusing these reply rows would make the next answer depend on whether the cache survived. Leave the live
+            // state unrecorded: the next turn resumes from the prompt snapshot and prefills the reply in full.
+            invalidateLive()
+        } else {
+            liveTokens = prompt + committed
+            liveMediaSpans = mediaSpans
+            liveMTPAligned = useMTP
+            sessionPool.setLiveTokens(liveTokens.count)
+        }
         emit(.finished(reason: finish, telemetry: tel))
         return (generated, tel)
     }
 
     /// Streaming generation from raw prompt tokens.
     public func generate(promptTokens: [Int], options: GenerationOptions = GenerationOptions()) -> AsyncThrowingStream<GenerationEvent, Error> {
+        generate(prompt: MultimodalPrompt(tokens: promptTokens), options: options)
+    }
+
+    /// Streaming generation from an already-encoded multimodal prompt.
+    public func generate(prompt: MultimodalPrompt, options: GenerationOptions = GenerationOptions()) -> AsyncThrowingStream<GenerationEvent, Error> {
         AsyncThrowingStream { continuation in
             let cancel = CancelFlag()
             continuation.onTermination = { _ in cancel.set() }
             let thread = Thread { [self] in
                 do {
-                    _ = try self.generateCore(prompt: promptTokens, options: options, cancel: { cancel.isSet }) {
+                    _ = try self.generateCore(prompt: prompt.tokens, scheduledImages: prompt.images, options: options,
+                                              cancel: { cancel.isSet }) {
                         continuation.yield($0)
                     }
                     continuation.finish()
@@ -2885,11 +4377,16 @@ public final class MistralEngine: @unchecked Sendable {
         }
     }
 
-    /// Streaming chat generation (Mistral 5 template with `reasoning_effort`).
+    /// Streaming chat generation (Mistral 5 template with `reasoning_effort` and optional Pixtral images).
     public func generate(messages: [ChatMessage], options: GenerationOptions = GenerationOptions()) -> AsyncThrowingStream<GenerationEvent, Error> {
         guard let tk = tokenizer else {
             return AsyncThrowingStream { $0.finish(throwing: TokenizerError.load("engine has no tokenizer")) }
         }
-        return generate(promptTokens: tk.encodeChat(messages, reasoningEffort: options.reasoningEffort), options: options)
+        do {
+            let prompt = try tk.encodeMultimodalChat(messages, config: config, reasoningEffort: options.reasoningEffort)
+            return generate(prompt: prompt, options: options)
+        } catch {
+            return AsyncThrowingStream { $0.finish(throwing: error) }
+        }
     }
 }

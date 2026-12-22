@@ -11,6 +11,14 @@ func fail(_ msg: String) -> Never {
 
 func gb(_ b: Double) -> String { String(format: "%.3f GB", b / 1e9) }
 func pad(_ s: String, _ n: Int) -> String { s.count >= n ? s : s + String(repeating: " ", count: n - s.count) }
+func flagValues(_ args: [String], _ flag: String) -> [String] {
+    var out: [String] = []
+    var i = 0
+    while i + 1 < args.count {
+        if args[i] == flag { out.append(args[i + 1]); i += 2 } else { i += 1 }
+    }
+    return out
+}
 
 // MARK: - inspect
 
@@ -68,7 +76,8 @@ func inspect(_ dir: String) throws {
     print("  text tensors: \(nText)  \(gb(Double(text)))   (routed experts \(gb(Double(experts))), dense \(gb(Double(dense))), "
           + "embed \(gb(Double(emb))), lm_head \(gb(Double(head))))")
     print("  MTP tensors:  \(nMTP)  \(gb(Double(mtpB)))   (experts \(gb(Double(mtpExperts))))")
-    print("  skipped vision tensors: \(reader.skippedTensorCount)  \(gb(Double(reader.skippedBytes)))")
+    let visionStatus = cfg.vision != nil && reader.hasVisionTensors ? " (Pixtral ready, streams on demand)" : ""
+    print("  skipped vision tensors: \(reader.skippedTensorCount)  \(gb(Double(reader.skippedBytes)))\(visionStatus)")
     print("  dtypes: " + dtypeBytes.sorted { $0.value > $1.value }.map { "\($0.key)=\(gb(Double($0.value)))" }.joined(separator: " "))
     if let q = cfg.defaultQuant {
         let bitsHist = Dictionary(grouping: cfg.quantOverrides.values, by: \.bits).mapValues(\.count)
@@ -947,20 +956,25 @@ func modeOptions(_ mode: String, _ args: [String], maxTokens: Int, effort: Reaso
     case "mtp": o.setOptimizations(false)
     default:
         o.useMTP = !args.contains("--no-mtp")
+        if args.contains("--no-mtp") { o.selfSpeculate = false }
         o.fastDraftHead = !args.contains("--no-fast-draft-head")
+        o.certifiedVerifyHead = !args.contains("--no-certified-head")
         o.fastMoEKernel = !args.contains("--no-fast-moe")
         o.usePLD = !args.contains("--no-pld")
         o.adaptiveMTP = !args.contains("--no-adaptive-mtp")
         o.lowLatencyScheduling = !args.contains("--no-low-latency")
         o.usePrefixCache = !args.contains("--no-prefix-cache")
         o.asyncExpertOverlap = !args.contains("--no-overlap")
-        o.fastHalfMath = args.contains("--half-math")
+        // Apply preset before explicit per-flag overrides so e.g. `--flash-turbo --mtp-depth 4` works cleanly!
+        if args.contains("--flash-turbo") { o.applyFlashTurbo() }
+        if args.contains("--half-math") { o.fastHalfMath = true }
         if let v = flagValue(args, "--min-continue-prob").flatMap(Float.init) { o.minContinueProb = v }
         if let v = flagValue(args, "--min-first-prob").flatMap(Float.init) { o.minFirstProb = v }
         if let v = flagValue(args, "--mtp-depth").flatMap(Int.init) { o.mtpDepthOverride = v }
         if let v = flagValue(args, "--router-top-p").flatMap(Float.init) { o.routerTopP = v }
         if let v = flagValue(args, "--router-min-k").flatMap(Int.init) { o.routerMinK = v }
         if let v = flagValue(args, "--router-max-k").flatMap(Int.init) { o.routerMaxK = v }
+        if let v = flagValue(args, "--prompt-expert-floor").flatMap(Int.init) { o.promptExpertFloor = v }
         if let v = flagValue(args, "--cache-bias").flatMap(Float.init) { o.expertCacheBias = v }
         if args.contains("--zero-sync") { o.expertCacheBias = -1.0 }
         if let v = flagValue(args, "--cache-exact-j").flatMap(Int.init) { o.expertCacheExactTopJ = v }
@@ -970,12 +984,24 @@ func modeOptions(_ mode: String, _ args: [String], maxTokens: Int, effort: Reaso
         if let v = flagValue(args, "--block-bias").flatMap(Float.init) { o.expertBlockBias = v }
         if let v = flagValue(args, "--block-exact-j").flatMap(Int.init) { o.expertBlockExactJ = v }
         if args.contains("--tree-mtp") { o.treeMTP = true; o.adaptiveMTP = false }
+        if args.contains("--no-tree-mtp") { o.treeMTP = false; o.autoResidentTreeMTP = false }
         if let v = flagValue(args, "--tree-branch-b").flatMap(Int.init) { o.treeMTPBranchB = v }
-        if args.contains("--flash-turbo") {
-            o.fastHalfMath = true; o.expertCacheBias = -1.0; o.routerTopP = 0.75; o.routerMinK = 4; o.routerMaxK = 5
-            o.expertBlockBias = 2.0; o.expertBlockExactJ = 2; o.mtpDepthOverride = 6; o.adaptiveMTP = false
-            o.treeMTP = true; o.treeMTPBranchB = 1
-        }
+        if args.contains("--self-spec") { o.selfSpeculate = true }
+        if args.contains("--no-self-spec") { o.selfSpeculate = false }
+        if let v = flagValue(args, "--self-spec-depth").flatMap(Int.init) { o.selfSpeculate = true; o.selfSpeculateDepth = v }
+        if let v = flagValue(args, "--self-spec-min-prob").flatMap(Float.init) { o.selfSpeculateMinProb = v }
+        if let v = flagValue(args, "--self-spec-min-mass").flatMap(Float.init) { o.selfSpeculateMinMass = v }
+        if args.contains("--no-self-spec-mtp") { o.selfSpeculateUseMTP = false }
+        if args.contains("--no-self-spec-prefetch") { o.selfSpeculatePrefetch = false }
+        if let v = flagValue(args, "--self-spec-draft-k").flatMap(Int.init) { o.selfSpeculateDraftMaxK = v }
+        if let v = flagValue(args, "--self-spec-draft-top-p").flatMap(Float.init) { o.selfSpeculateDraftTopP = v }
+        if let v = flagValue(args, "--self-spec-min-drafts").flatMap(Int.init) { o.selfSpeculateMinDrafts = v }
+        if let v = flagValue(args, "--self-spec-pf-rank").flatMap(Int.init) { o.selfSpeculatePrefetchMaxRank = v }
+        if let v = flagValue(args, "--self-spec-draft-block").flatMap(Float.init) { o.selfSpeculateDraftBlockBias = v }
+        if args.contains("--self-spec-draft-fast-head") { o.selfSpeculateDraftFastHead = true }
+        if args.contains("--no-self-spec-draft-fast-head") { o.selfSpeculateDraftFastHead = false }
+        if let v = flagValue(args, "--self-spec-draft-shadow-shared").flatMap(Int.init) { o.selfSpeculateDraftShadowSharedBits = v }
+        if let v = flagValue(args, "--self-spec-draft-shadow-gdp").flatMap(Int.init) { o.selfSpeculateDraftShadowGDPBits = v }
     }
     // ablations: "opt-pld", "opt-draft+moe", ... = opt with the listed optimizations turned off
     if mode.hasPrefix("opt-") {
@@ -986,22 +1012,30 @@ func modeOptions(_ mode: String, _ args: [String], maxTokens: Int, effort: Reaso
             case "pld": o.usePLD = false
             case "adaptive": o.adaptiveMTP = false
             case "ll": o.lowLatencyScheduling = false
-            case "mtp": o.useMTP = false
+            case "mtp": o.useMTP = false; o.selfSpeculate = false
             case "cache": o.usePrefixCache = false
-            default: fail("unknown ablation '\(x)' (draft|moe|pld|adaptive|ll|mtp|cache)")
+            case "selfspec": o.selfSpeculate = false
+            default: fail("unknown ablation '\(x)' (draft|moe|pld|adaptive|ll|mtp|cache|selfspec)")
             }
         }
     }
     o.diagnoseDraftHead = args.contains("--diag-draft-head")
+    if let v = flagValue(args, "--temperature").flatMap(Float.init) { o.temperature = max(0, v) }
+    if let v = flagValue(args, "--top-p").flatMap(Float.init) { o.topP = min(max(v, 0.05), 1.0) }
+    if let v = flagValue(args, "--repetition-penalty").flatMap(Float.init) { o.repetitionPenalty = max(1.0, v) }
+    if let v = flagValue(args, "--seed").flatMap(UInt64.init) { o.seed = v }
+    if args.contains("--no-loop-breaker") { o.loopBreaker = false }
     return o
 }
 
-func describe(_ o: GenerationOptions) -> String {
+func describe(_ o: GenerationOptions, streamed: Bool = true) -> String {
     func f(_ b: Bool) -> String { b ? "on" : "off" }
     var extra = ""
     if !o.asyncExpertOverlap { extra += " | overlap off" }
     if o.fastHalfMath { extra += " | half-math on" }
     if let d = o.mtpDepthOverride { extra += " | mtp-depth \(d)" }
+    if o.promptExpertFloor > 0 { extra += " | prompt-expert-floor \(o.promptExpertFloor)" }
+    if o.routerMaxK > 0 { extra += " | max-k \(o.routerMaxK)" }
     if o.routerTopP < 0.9999 { extra += String(format: " | top-p %.2f(minK=%d)", o.routerTopP, o.routerMinK) }
     if o.expertCacheBias < 0 {
         extra += o.expertCacheRefreshEvery > 0 ? " | zero-sync(ref=\(o.expertCacheRefreshEvery))" : " | zero-sync"
@@ -1012,6 +1046,21 @@ func describe(_ o: GenerationOptions) -> String {
     if o.denseShadowGDPBits > 0 { extra += " | gdp-q\(o.denseShadowGDPBits)" }
     if o.expertBlockBias > 0 { extra += String(format: " | block-bias %.1f(J=%d)", o.expertBlockBias, o.expertBlockExactJ) }
     if o.treeMTP { extra += " | tree-mtp(bB=\(o.treeMTPBranchB))" }
+    if streamed && o.selfSpeculate && o.expertCacheBias >= 0 {
+        extra += " | self-spec(d=\(o.selfSpeculateDepth)"
+        if o.selfSpeculateMinDrafts > 0 { extra += ",min=\(o.selfSpeculateMinDrafts)" }
+        extra += ",mtp=\(o.selfSpeculateUseMTP ? "on" : "off"),k=\(o.selfSpeculateDraftMaxK),tp=\(String(format: "%.2f", o.selfSpeculateDraftTopP)),pf=\(o.selfSpeculatePrefetch ? "r\(o.selfSpeculatePrefetchMaxRank)" : "off")"
+        if o.selfSpeculateMinProb > 0 { extra += String(format: ",p>=%.2f", o.selfSpeculateMinProb) }
+        if o.selfSpeculateMinMass > 0 { extra += String(format: ",m>=%.2f", o.selfSpeculateMinMass) }
+        if o.selfSpeculateDraftBlockBias > 0 { extra += String(format: ",blk=%.1f", o.selfSpeculateDraftBlockBias) }
+        if o.selfSpeculateDraftFastHead { extra += ",fhead" }
+        if o.selfSpeculateDraftShadowSharedBits > 0 { extra += ",dsh=q\(o.selfSpeculateDraftShadowSharedBits)" }
+        if o.selfSpeculateDraftShadowGDPBits > 0 { extra += ",dgdp=q\(o.selfSpeculateDraftShadowGDPBits)" }
+        extra += ")"
+    }
+    if o.temperature > 0 { extra += String(format: " | T=%.2f topP=%.2f", o.temperature, o.topP) }
+    if o.repetitionPenalty > 1.0 { extra += String(format: " | rep=%.2f", o.repetitionPenalty) }
+    if !o.loopBreaker { extra += " | loop-breaker off" }
     return "MTP \(f(o.useMTP)) | fast-draft-head \(f(o.fastDraftHead)) | fast-moe \(f(o.fastMoEKernel)) | PLD \(f(o.usePLD)) | "
         + "adaptive-MTP \(f(o.adaptiveMTP)) | low-latency \(f(o.lowLatencyScheduling)) | prefix-cache \(f(o.usePrefixCache))\(extra)"
 }
@@ -1052,11 +1101,17 @@ func generate(_ dir: String, _ args: [String]) throws {
     let streamNote = engine.streamedLayerCount > 0
         ? ", \(engine.streamedLayerCount) NVMe-streamed (\(engine.plannedHotSlots) hot / \(engine.plannedColdSlots) cold slots)"
         : ""
-    print(String(format: "loaded in %.1f s (MTP %@%@, %.2f GB aligned copies, %.2f GB GPU alloc)",
-                 Date().timeIntervalSince(t0), engine.hasMTP ? "yes" : "no", streamNote, copied,
+    print(String(format: "loaded in %.1f s (MTP %@, vision %@%@, %.2f GB aligned copies, %.2f GB GPU alloc)",
+                 Date().timeIntervalSince(t0), engine.hasMTP ? "yes" : "no", engine.supportsVision ? "yes" : "no",
+                 streamNote, copied,
                  Double(engine.context.device.currentAllocatedSize) / 1e9))
     guard let tok = engine.tokenizer else { fail("checkpoint has no tokenizer.json") }
-    var prompt = flagValue(args, "--prompt") ?? "hi"
+    let imagePaths = flagValues(args, "--image")
+    let images = try imagePaths.map { try ImageInput(filePath: $0) }
+    if !images.isEmpty && !engine.supportsVision {
+        fail("checkpoint does not support image inputs (missing Pixtral vision weights)")
+    }
+    var prompt = flagValue(args, "--prompt") ?? (images.isEmpty ? "hi" : "Describe this image.")
     if let f = flagValue(args, "--prompt-file") { prompt = try String(contentsOfFile: f, encoding: .utf8) }
     let effort = flagValue(args, "--effort").flatMap(ReasoningEffort.init(rawValue:)) ?? .medium
     let maxTokens = flagValue(args, "--max-tokens").flatMap(Int.init) ?? 256
@@ -1069,38 +1124,64 @@ func generate(_ dir: String, _ args: [String]) throws {
         try twoTurn(engine, tok, prompt, t2, args, maxTokens: maxTokens, effort: effort)
         return
     }
-    var ids = tok.encodeChat([.user(prompt)], reasoningEffort: effort)
+    var mmPrompt = try tok.encodeMultimodalChat([.user(prompt, images: images)], config: engine.config, reasoningEffort: effort)
     if args.contains("--direct"), let ts = tok.thinkStartId, let te = tok.thinkEndId {
-        ids += [ts, te]
+        mmPrompt.tokens += [ts, te]
     }
-    print("prompt ids (\(ids.count)): \(ids.prefix(48))\(ids.count > 48 ? "..." : "")")
+    if !mmPrompt.images.isEmpty {
+        let desc = mmPrompt.images.map { "\($0.mergedRows)x\($0.mergedCols) (\($0.span.count) tok)" }.joined(separator: ", ")
+        print("images (\(mmPrompt.images.count)): \(desc)")
+    }
+    print("prompt ids (\(mmPrompt.tokens.count)): \(mmPrompt.tokens.prefix(48))\(mmPrompt.tokens.count > 48 ? "..." : "")")
     if args.contains("--warmup") {
-        _ = try engine.generateTokens(prompt: ids, options: modeOptions("opt", args, maxTokens: 16, effort: effort))
+        _ = try engine.generateTokens(prompt: mmPrompt, options: modeOptions("opt", args, maxTokens: 16, effort: effort))
     }
     var results: [(String, [Int])] = []
     for mode in modes {
         let o = modeOptions(mode, args, maxTokens: maxTokens, effort: effort)
-        var best: (tokens: [Int], telemetry: TelemetrySnapshot)?
-        for _ in 0..<repeats {
-            let r = try engine.generateTokens(prompt: ids, options: o)
-            if best == nil || r.telemetry.decodeTokensPerSecond > best!.telemetry.decodeTokensPerSecond { best = r }
+        var runs: [(tokens: [Int], telemetry: TelemetrySnapshot)] = []
+        for run in 0..<max(1, repeats) {
+            let r = try engine.generateTokens(prompt: mmPrompt, options: o)
+            runs.append(r)
+            print(String(format: "  run %d/%d: %.1f tok/s", run + 1, max(1, repeats), r.telemetry.decodeTokensPerSecond))
         }
-        let (out, t) = best!
+        let rates = runs.map { $0.telemetry.decodeTokensPerSecond }.sorted()
+        let median = rates.count % 2 == 1 ? rates[rates.count / 2] : (rates[rates.count / 2 - 1] + rates[rates.count / 2]) / 2
+        let (out, t) = runs[runs.count - 1]
         results.append((mode, out))
-        print("---- \(mode): \(describe(o))")
+        print("---- \(mode): \(describe(o, streamed: engine.streamedLayerCount > 0))")
         print("ids: \(out.prefix(48))\(out.count > 48 ? "..." : "")")
         print("text: \(tok.decode(out).debugDescription)")
         print(String(format: "prefill %d tok %.0f ms | decode %d tok %.1f tok/s (%.1f ms/tok, GPU %.0f%%) | %d rounds %.2f tok/round",
                      t.promptTokens, t.prefillSeconds * 1000, t.generatedTokens, t.decodeTokensPerSecond,
-                     t.decodeSeconds * 1000 / Double(max(1, t.generatedTokens)),
+                     t.decodeSeconds * 1000 / Double(max(1, t.decodeTokenCount)),
                      t.decodeSeconds > 0 ? 100 * t.gpuSeconds / (t.decodeSeconds + t.prefillSeconds) : 0,
                      t.verifyRounds, t.tokensPerRound))
+        print(String(format: "  decode median: %.1f tok/s", median))
+        if t.imageCount > 0 {
+            print(String(format: "  vision: %d image(s), encode %.0f ms", t.imageCount, t.visionEncodeSeconds * 1000))
+        }
         let hist = t.verifyRowsHistogram.enumerated().filter { $0.element > 0 }.map {
             String(format: "T%d:%dx%.1fms", $0.offset, $0.element, t.verifyGPUSecondsByRows[$0.offset] * 1000 / Double($0.element))
         }
+        let draftRounds = t.selfSpecRounds > 0 ? t.selfSpecRounds : t.mtpRounds
         print(String(format: "  GPU: draft %.1f ms (%.2f ms/round) | verify %.1f ms (%.2f ms/round) | rows ", t.draftGPUSeconds * 1000,
-                     t.mtpRounds > 0 ? t.draftGPUSeconds * 1000 / Double(t.mtpRounds) : 0, t.verifyGPUSeconds * 1000,
+                     draftRounds > 0 ? t.draftGPUSeconds * 1000 / Double(draftRounds) : 0, t.verifyGPUSeconds * 1000,
                      t.verifyGPUSeconds * 1000 / Double(max(1, t.verifyRounds))) + hist.joined(separator: " "))
+        if t.selfSpecRounds > 0 {
+            let pfTot = t.selfSpecPrefetchHits + t.selfSpecPrefetchMisses
+            let pfStr = pfTot > 0
+                ? String(format: ", prefetch %.1f%% (%d/%d | pf=%d skip=%d late=%d unpred=%d)",
+                         100.0 * Double(t.selfSpecPrefetchHits) / Double(pfTot),
+                         t.selfSpecPrefetchHits, pfTot,
+                         t.selfSpecPrefetchedTotal, t.selfSpecPrefetchSkippedLate,
+                         t.selfSpecPrefetchCompletedLate, t.selfSpecPrefetchUnpredicted)
+                : ""
+            print(String(format: "  SelfSpec: %d rounds, accept %.1f%% (%d/%d), early stops %d, draft wall %.1f ms (%.1f ms/round)%@",
+                         t.selfSpecRounds, t.selfSpecAcceptanceRate * 100, t.selfSpecAccepted, t.selfSpecDrafted,
+                         t.selfSpecEarlyStops, t.selfSpecDraftSeconds * 1000,
+                         t.selfSpecDraftSeconds * 1000 / Double(max(1, t.selfSpecRounds)), pfStr))
+        }
         if t.mtpRounds > 0 {
             print(String(format: "  MTP: %d rounds, accept %.1f%% (%d/%d), early stops %d, zero-draft %d, cooldown skips %d, fast draft head %@",
                          t.mtpRounds, t.acceptanceRate * 100, t.mtpAccepted, t.mtpDrafted, t.mtpEarlyStops, t.mtpZeroDraftRounds,
@@ -1109,6 +1190,9 @@ func generate(_ dir: String, _ args: [String]) throws {
         if t.pldRounds > 0 {
             print(String(format: "  PLD: %d rounds (%d wide), accept %.1f%% (%d/%d)", t.pldRounds, t.wideCopyRounds,
                          t.pldAcceptanceRate * 100, t.pldAccepted, t.pldDrafted))
+        }
+        if t.loopBreaks > 0 {
+            print("  loop breaker: \(t.loopBreaks) intervention(s)")
         }
         if t.draftHeadChecks > 0 {
             print(String(format: "  draft head: %d/%d fast drafts identical to the full 8-bit head (%.2f%%), built in %.0f ms, %.0f MB",
@@ -1161,7 +1245,7 @@ func twoTurn(_ engine: MistralEngine, _ tok: TekkenTokenizer, _ p1: String, _ p2
                      t.promptTokens - t.cachedPrefixTokens, t.prefillTokensPerSecond, t.prefixCacheSeconds * 1000,
                      t.generatedTokens, t.decodeTokensPerSecond))
     }
-    print("options: \(describe(o))")
+    print("options: \(describe(o, streamed: engine.streamedLayerCount > 0))")
     let ids1 = tok.encodeChat([.user(p1)], reasoningEffort: effort)
     let t1 = try run(ids1, cache: true)
     line("turn 1", t1)
@@ -1245,6 +1329,7 @@ func evalFlash(_ dir: String, _ args: [String]) throws {
     if let b = flagValue(args, "--draft-passes").flatMap(Int.init) { eo.fastDraftHeadPasses = b }
     if let b = flagValue(args, "--draft-cands").flatMap(Int.init) { eo.fastDraftHeadCandidates = b }
     if let b = flagValue(args, "--draft-vocab").flatMap(Int.init) { eo.fastDraftHeadVocabLimit = b }
+    if let mc = flagValue(args, "--max-context").flatMap(Int.init) { eo.maxContext = mc }
     if let cs = flagValue(args, "--cold-slots").flatMap(Int.init) { eo.coldSlots = cs }
     if args.contains("--allow-os-cache") { eo.noCacheStreaming = false }
     if args.contains("--no-shared-cold") { eo.sharedColdSlab = false }
@@ -1264,6 +1349,7 @@ func evalFlash(_ dir: String, _ args: [String]) throws {
     let effort = flagValue(args, "--effort").flatMap(ReasoningEffort.init(rawValue:)) ?? .low
     let maxTokens = flagValue(args, "--max-tokens").flatMap(Int.init) ?? 128
     let evalN = flagValue(args, "--eval-tokens").flatMap(Int.init) ?? 24
+    guard evalN > 0 else { fail("--eval-tokens must be positive") }
     var ids = tok.encodeChat([.user(prompt)], reasoningEffort: effort)
     if args.contains("--direct"), let ts = tok.thinkStartId, let te = tok.thinkEndId {
         ids += [ts, te]
@@ -1307,14 +1393,14 @@ func evalFlash(_ dir: String, _ args: [String]) throws {
         _ = try engine.generateTokens(prompt: ids, options: wu)
     }
     let (refToks, refTel) = try engine.generateTokens(prompt: ids, options: exactOpt)
-    let evalSeq = ids + Array(refToks.prefix(evalN))
+    let evalSeq = ids + Array(refToks.prefix(evalN).dropLast())
     let refLogits = try engine.evalLogits(tokens: evalSeq, evalStart: ids.count - 1, options: exactOpt)
     let targetToks = Array(refToks.prefix(evalN))
 
     func printRow(_ label: String, _ tel: TelemetrySnapshot, _ q: (kl: Double, top1: Double, top5: Double, pplRatio: Double),
-                  _ gen: [Int], _ hits0: Int, _ acc0: Int) {
-        let dh = (tel.expertCache?.hits ?? 0) - hits0
-        let da = (tel.expertCache?.accesses ?? 0) - acc0
+                  _ gen: [Int]) {
+        let dh = tel.expertCache?.hits ?? 0
+        let da = tel.expertCache?.accesses ?? 0
         let hr = da > 0 ? 100.0 * Double(dh) / Double(da) : 0
         let mbTok = tel.generatedTokens > 0 ? Double(tel.streamedBytes) / 1e6 / Double(tel.generatedTokens) : 0
         let gpuPct = tel.decodeSeconds > 0 ? 100.0 * (tel.verifyGPUSeconds + tel.draftGPUSeconds) / tel.decodeSeconds : 0
@@ -1323,12 +1409,12 @@ func evalFlash(_ dir: String, _ args: [String]) throws {
         let snip = tok.decode(Array(gen.prefix(20))).replacingOccurrences(of: "\n", with: " ")
         print(String(format: "%@ | %5.1f tok/s (%5.1fms) | GPU %2.0f%% d%4.1f+v%5.1f | %.2f tok/r (MTP %.0f%%) | hit %4.1f%% %5.1fMB/t@%.1f | KL %.4f T1 %5.1f%% T5 %5.1f%% PPLx%.3f | %@",
                      pad(label, 22), tel.decodeTokensPerSecond,
-                     tel.decodeSeconds * 1000 / Double(max(1, tel.generatedTokens)), gpuPct, dMs, vMs,
+                     tel.decodeSeconds * 1000 / Double(max(1, tel.decodeTokenCount)), gpuPct, dMs, vMs,
                      tel.tokensPerRound, tel.acceptanceRate * 100, hr, mbTok, tel.streamedGBps,
                      q.kl, q.top1 * 100, q.top5 * 100, q.pplRatio, snip))
     }
-    print(pad("config", 22) + " |   decode speed      | GPU   draft+verify | speculation        | NVMe streaming            | quality vs exact FP32")
-    printRow("exact-zero-loss", refTel, (0, 1, 1, 1), refToks, 0, 0)
+    print(pad("config", 22) + " |   decode speed      | GPU   draft+verify | speculation        | NVMe streaming            | quality vs reference")
+    printRow("standard-oQh2", refTel, (0, 1, 1, 1), refToks)
 
     // Build sweep configurations (customizable via --sweep or sensible default Pareto ladder)
     var configs: [(String, GenerationOptions)] = []
@@ -1336,7 +1422,16 @@ func evalFlash(_ dir: String, _ args: [String]) throws {
         var o = exactOpt; mut(&o); configs.append((name, o))
     }
     let sweep = flagValue(args, "--sweep") ?? "default"
-    if sweep == "tree35" {
+    if let custom = flagValue(args, "--configs") {
+        // "name: --flag v --flag; name2: --flag ..." with the same generation flags as `generate` and `quality`.
+        for entry in custom.split(separator: ";") {
+            let parts = entry.split(separator: ":", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+            guard parts.count == 2, !parts[0].isEmpty else { fail("--configs expects 'name: flags; name: flags'") }
+            var o = modeOptions("opt", parts[1].split(separator: " ").map(String.init), maxTokens: maxTokens, effort: effort)
+            o.usePrefixCache = false
+            configs.append((parts[0], o))
+        }
+    } else if sweep == "tree35" {
         mk("tree6-4x1-s2.0-k5") { $0.fastHalfMath = true; $0.expertCacheBias = -1.0; $0.routerTopP = 0.75; $0.routerMinK = 4; $0.routerMaxK = 5; $0.expertBlockBias = 2.0; $0.expertBlockExactJ = 2; $0.mtpDepthOverride = 4; $0.adaptiveMTP = false; $0.treeMTP = true; $0.treeMTPBranchB = 1 }
         mk("tree7-5x1-s2.0-k5") { $0.fastHalfMath = true; $0.expertCacheBias = -1.0; $0.routerTopP = 0.75; $0.routerMinK = 4; $0.routerMaxK = 5; $0.expertBlockBias = 2.0; $0.expertBlockExactJ = 2; $0.mtpDepthOverride = 5; $0.adaptiveMTP = false; $0.treeMTP = true; $0.treeMTPBranchB = 1 }
         mk("tree8-6x1-s2.0-k5") { $0.fastHalfMath = true; $0.expertCacheBias = -1.0; $0.routerTopP = 0.75; $0.routerMinK = 4; $0.routerMaxK = 5; $0.expertBlockBias = 2.0; $0.expertBlockExactJ = 2; $0.mtpDepthOverride = 6; $0.adaptiveMTP = false; $0.treeMTP = true; $0.treeMTPBranchB = 1 }
@@ -1446,15 +1541,16 @@ func evalFlash(_ dir: String, _ args: [String]) throws {
     }
     let printFull = args.contains("--print-full")
     if printFull {
-        print("\n=== FULL OUTPUT: exact-zero-loss ===\n\(tok.decode(refToks))\n=== END ===")
+        print("\n=== FULL OUTPUT: standard-oQh2 ===\n\(tok.decode(refToks))\n=== END ===")
     }
     for (name, o) in configs {
-        let h0 = engine.expertCacheMetrics?.hits ?? 0
-        let a0 = engine.expertCacheMetrics?.accesses ?? 0
         let (gen, tel) = try engine.generateTokens(prompt: ids, options: o)
         let testLogits = try engine.evalLogits(tokens: evalSeq, evalStart: ids.count - 1, options: o)
         let q = logitQualityMetrics(ref: refLogits, test: testLogits, targetTokens: targetToks)
-        printRow(name, tel, q, gen, h0, a0)
+        printRow(name, tel, q, gen)
+        let same = zip(refToks, gen).prefix { $0 == $1 }.count
+        print("  free-running: " + (gen == refToks ? "identical to standard (\(gen.count) tokens)"
+                                                  : "first differs from standard at token \(same) of \(refToks.count)"))
         if printFull {
             print("\n=== FULL OUTPUT: \(name) ===\n\(tok.decode(gen))\n=== END ===")
         }
@@ -1474,17 +1570,22 @@ usage: chatporteur-swift <command>
   bench-kernels [--iters N] [--baseline | --no-fast-moe | --no-fast-draft-head]
   test-tokenize <model_dir> <prompt>
   synthetic-generate [tokens]
+  quality <model_dir> [--flash-turbo]  Read benchmark cases as JSON lines on stdin (benchmarks/quality.py).
   trace <model_dir> [--prompt TEXT | --ids 1,2,3] [--dump DIR]
-  generate <model_dir> (--prompt TEXT | --prompt-file F) [--max-tokens N] [--effort low|medium|high]
+  generate <model_dir> (--prompt TEXT | --prompt-file F) [--image PATH ...] [--max-tokens N] [--max-context 32768] [--effort low|medium|high]
            [--modes baseline,mtp,opt | --baseline | --mtp-only] [--repeat N] [--warmup] [--diag-draft-head]
            [--no-mtp] [--no-fast-draft-head] [--no-fast-moe] [--no-pld] [--no-adaptive-mtp] [--no-low-latency]
            [--min-continue-prob P] [--draft-bits 2|4] [--draft-passes N] [--draft-cands C] [--history-rows N]
+           [--flash-turbo | --prompt-expert-floor N]
            [--no-prefix-cache] [--turn2 TEXT [--turn2-keep-reasoning]]
+      --flash-turbo: approximate Flash routing. Reply tokens use fewer experts, chosen by router rank and not by cache.
+      --prompt-expert-floor: experiment with retaining additional available experts during prompt processing.
       modes: baseline = serial greedy, everything off; mtp = MTP only (old Swift path); opt = MTP + all 6 zero-loss
       optimizations (minus --no-* flags). Prints token parity of every mode vs the first.
       --turn2: two-turn chat benchmark (turn-2 TTFT with the HotSession prefix cache vs cold, + token parity).
-  serve <model_dir> [--host 127.0.0.1] [--port 8766] [--packed-experts DIR] [--no-mtp] [--no-prefix-cache]
-        [--max-context 32768] [--effort low|medium|high] [--greedy] [--default-max-tokens N] [--session-slots 3]
+  serve <model_dir> [--host 127.0.0.1] [--port 8766] [--packed-experts DIR] [--ram-budget GB] [--early-boost F]
+        [--flash-turbo] [--no-mtp] [--no-prefix-cache] [--max-context 32768] [--effort low|medium|high]
+        [--greedy] [--default-max-tokens N] [--session-slots 3]
       OpenAI POST /v1/chat/completions, Anthropic POST /v1/messages (+ /count_tokens), GET /health, GET /v1/models.
 """
 guard let cmd = args.first else { print(usage); exit(0) }
@@ -1512,6 +1613,9 @@ do {
     case "generate":
         guard args.count >= 2 else { fail("generate <model_dir> --prompt TEXT") }
         try generate(args[1], Array(args[2...]))
+    case "quality":
+        guard args.count >= 2 else { fail("quality <model_dir> [--flash-turbo]") }
+        try quality(args[1], Array(args.dropFirst(2)))
     case "eval-flash":
         guard args.count >= 2 else { fail("eval-flash <model_dir>") }
         try evalFlash(args[1], Array(args[2...]))

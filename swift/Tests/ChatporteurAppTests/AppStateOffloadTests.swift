@@ -1,4 +1,5 @@
 import Foundation
+import ChatporteurCore
 import XCTest
 @testable import ChatporteurAppCore
 
@@ -178,19 +179,27 @@ final class AppStateOffloadTests: XCTestCase {
                        ZeroLossOptimizations(fastDraftHead: false, fastMoEKernel: true, usePLD: true, adaptiveMTP: false,
                                              lowLatencyScheduling: false, usePrefixCache: false))
 
-        // Eagle-2 Tree MTP & Flash Turbo opt-in toggles default off, persist, and never unload
+        // The Eagle-2 Tree MTP toggle defaults off, persists, and never unloads
         XCTAssertFalse(s.treeMTP)
-        XCTAssertFalse(s.flashTurbo)
         s.treeMTP = true
-        s.flashTurbo = true
         XCTAssertTrue(s.loadState.isReady)
         XCTAssertFalse(s.needsReload)
         XCTAssertEqual(b.unloads, 0)
         let restoredOpt = makeState(suite: suite)
         XCTAssertTrue(restoredOpt.treeMTP)
-        XCTAssertTrue(restoredOpt.flashTurbo)
         s.treeMTP = false
-        s.flashTurbo = false
+
+        // An earlier version may have saved Flash Turbo as on. Upgrading returns that user to standard Flash.
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.set(true, forKey: "opt.flashTurbo")
+        let upgraded = makeState(suite: suite)
+        XCTAssertNil(defaults.object(forKey: "opt.flashTurbo"))
+        upgraded.selectModel(.flash)
+        var routed = GenerationOptions()
+        upgraded.optimizations.apply(to: &routed)
+        XCTAssertEqual(routed.routerTopP, 1)
+        XCTAssertEqual(routed.expertCacheBias, 0)
+        XCTAssertFalse(routed.fastHalfMath)
 
         // toggled back on: still loaded, and the next request carries the live toggles
         s.optimizations = .allOn
@@ -229,5 +238,68 @@ final class AppStateOffloadTests: XCTestCase {
         XCTAssertEqual(b.requests.last?.optimizations.usePrefixCache, false)
         XCTAssertTrue(s.loadState.isReady)
         XCTAssertEqual(b.unloads, 0)
+    }
+
+    func testMaxContextPersistsPerModelMarksNeedsReloadAndClampsMaxTokens() async throws {
+        let suite = "AppStateOffloadTests.ctx.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let s = makeState(suite: suite)
+        XCTAssertEqual(s.maxContext, 32_768)
+        XCTAssertEqual(s.backendConfiguration.maxContext, 32_768)
+        try await loadAndWait(s)
+        let b = try XCTUnwrap(created.last)
+
+        s.maxContext = 65_536
+        XCTAssertTrue(s.loadState.isReady, "changing context marks stale without unloading")
+        XCTAssertTrue(s.needsReload)
+        XCTAssertEqual(b.unloads, 0)
+        XCTAssertEqual(s.backendConfiguration.maxContext, 65_536)
+
+        s.maxTokens = 49_152
+        s.maxContext = 16_384
+        XCTAssertEqual(s.maxTokens, 16_384, "lowering maxContext clamps maxTokens")
+
+        await s.unload().value
+        s.selectModel(.flash)
+        XCTAssertEqual(s.maxContext, 32_768, "Flash keeps its own default maxContext")
+        s.maxContext = 65_536
+
+        let reopened = makeState(suite: suite)
+        XCTAssertEqual(reopened.selectedModel, .flash)
+        XCTAssertEqual(reopened.maxContext, 65_536)
+        reopened.selectModel(.nano)
+        XCTAssertEqual(reopened.maxContext, 16_384)
+    }
+
+    func testSamplingControlsPersistNeverUnloadAndReachRequest() async throws {
+        let suite = "AppStateOffloadTests.sampling.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let s = makeState(suite: suite)
+        XCTAssertEqual(s.topP, 0.95, accuracy: 1e-9)
+        XCTAssertEqual(s.repetitionPenalty, 1.0, accuracy: 1e-9)
+        XCTAssertTrue(s.loopBreaker)
+        try await loadAndWait(s)
+        let b = try XCTUnwrap(created.last)
+
+        s.temperature = 0.45
+        s.topP = 0.85
+        s.repetitionPenalty = 1.12
+        s.loopBreaker = false
+        XCTAssertTrue(s.loadState.isReady)
+        XCTAssertFalse(s.needsReload)
+        XCTAssertEqual(b.unloads, 0)
+
+        s.send("hi")
+        for _ in 0..<200 where s.isGenerating || b.requests.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        let req = try XCTUnwrap(b.requests.last)
+        XCTAssertEqual(req.temperature, 0.45, accuracy: 1e-9)
+        XCTAssertEqual(req.topP, 0.85, accuracy: 1e-9)
+        XCTAssertEqual(req.repetitionPenalty, 1.12, accuracy: 1e-9)
+        XCTAssertFalse(req.loopBreaker)
+
+        let reopened = makeState(suite: suite)
+        XCTAssertEqual(reopened.topP, 0.85, accuracy: 1e-9)
+        XCTAssertEqual(reopened.repetitionPenalty, 1.12, accuracy: 1e-9)
+        XCTAssertFalse(reopened.loopBreaker)
     }
 }

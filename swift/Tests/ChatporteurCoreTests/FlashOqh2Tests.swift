@@ -230,6 +230,37 @@ final class FlashOqh2Tests: XCTestCase {
         let gotPH = TS.read(outPH, T * L)
         TS.assertClose(gotUH, outCPU, rtol: 5e-3, atol: 5e-3, "oqh2 AMX halfMath unpruned vs CPU")
         TS.assertClose(gotPH, gotUH, rtol: 1e-5, atol: 1e-5, "oqh2 AMX halfMath pruned vs unpruned")
+
+        // Also test Wave 3C FP16 moeH (`halfH: true` + `oqh_hadamard_256_h`, both unpruned & pruned)!
+        let outUH16 = TS.zeros(T * L), outPH16 = TS.zeros(T * L)
+        try ctx.run { e in
+            try e.oqhHadamard256(x: xBuf, signs: s1Buf, out: xRot, rows: T, dim: L)
+            try e.moeExpertGroup(indices: idxBuf, scores: scBuf, table: tbl, nSlots: T * K, nTok: T)
+            try e.oqh2W1Fast(x: xRot, weight: w1Buf, rscale: rs1Buf, rowIdx: nil, indices: idxBuf, scores: scBuf,
+                             out: hBuf, inDim: L, outDim: I, packedRows: I, topK: K, nTok: T, limit: 16,
+                             wStride: I * (L / 16), rsStride: I, idxStride: 0, table: tbl, halfMath: true, halfH: true)
+            try e.oqhHadamard256(x: hBuf, signs: s2Buf, out: hBuf, rows: T * K, dim: I, halfIO: true)
+            try e.oqh2W2Fast(h: hBuf, weight: w2Buf, rscale: rs2Buf, indices: idxBuf, scores: scBuf, part: part,
+                             inDim: I, outDim: L, topK: K, nTok: T, wStride: L * (I / 16), rsStride: L, table: tbl,
+                             halfMath: true, halfH: true)
+            try e.moeWSumRMSNorm(part: part, scores: scBuf, weight: nwBuf, raw: raw, out: outUH16,
+                                 rows: T, dim: L, topK: K, eps: 1e-5)
+
+            try e.zeroF32(out: hBuf, count: (T * K * I + 1) / 2)
+            try e.oqh2W1Fast(x: xRot, weight: w1PBuf, rscale: rs1PBuf, rowIdx: idxPBuf, indices: idxBuf, scores: scBuf,
+                             out: hBuf, inDim: L, outDim: I, packedRows: packedRows, topK: K, nTok: T, limit: 16,
+                             wStride: packedRows * (L / 16), rsStride: packedRows, idxStride: packedRows, table: tbl,
+                             halfMath: true, halfH: true)
+            try e.oqhHadamard256(x: hBuf, signs: s2Buf, out: hBuf, rows: T * K, dim: I, halfIO: true)
+            try e.oqh2W2Fast(h: hBuf, weight: w2Buf, rscale: rs2Buf, indices: idxBuf, scores: scBuf, part: part,
+                             inDim: I, outDim: L, topK: K, nTok: T, wStride: L * (I / 16), rsStride: L, table: tbl,
+                             halfMath: true, halfH: true)
+            try e.moeWSumRMSNorm(part: part, scores: scBuf, weight: nwBuf, raw: raw, out: outPH16,
+                                 rows: T, dim: L, topK: K, eps: 1e-5)
+        }
+        let gotUH16 = TS.read(outUH16, T * L), gotPH16 = TS.read(outPH16, T * L)
+        TS.assertClose(gotUH16, outCPU, rtol: 8e-3, atol: 8e-3, "oqh2 FP16 moeH unpruned vs CPU")
+        TS.assertClose(gotPH16, gotUH16, rtol: 1e-5, atol: 1e-5, "oqh2 FP16 moeH pruned vs unpruned")
     }
 
     func testAMXHalfQ4AndLMHeadParity() throws {
@@ -245,15 +276,19 @@ final class FlashOqh2Tests: XCTestCase {
             let wB = TS.bufU32(w), sB = TS.bufU16(s), bB = TS.bufU16(bi), xB = TS.buf(x)
             for m in [4, 6, 8] {
                 for acc in [false, true] {
-                    let oRef = TS.buf(base), oSG = TS.buf(base)
+                    let oRef = TS.buf(base), oSG = TS.buf(base), oF32 = TS.buf(base)
                     try ctx.run { e in
                         try e.affineQMV(bits: 4, x: xB, weight: wB, scales: sB, biases: bB, out: oRef,
                                         rows: m, inDim: D, outDim: outDim, accumulate: acc, fast: true)
                         try e.affineQMMQ4M8(x: xB, weight: wB, scales: sB, biases: bB, out: oSG,
                                             rows: m, inDim: D, outDim: outDim, accumulate: acc)
+                        try e.affineQMMQ4M8(x: xB, weight: wB, scales: sB, biases: bB, out: oF32,
+                                            rows: m, inDim: D, outDim: outDim, accumulate: acc, fp32: true)
                     }
                     TS.assertClose(TS.read(oSG, m * outDim), TS.read(oRef, m * outDim), rtol: 3e-3, atol: 3e-3,
                                    "affine_qmm_q4_m8_sg O=\(outDim) M=\(m) acc=\(acc)")
+                    TS.assertClose(TS.read(oF32, m * outDim), TS.read(oRef, m * outDim), rtol: 1e-5, atol: 1e-5,
+                                   "affine_qmm_q4_m8_f32_sg O=\(outDim) M=\(m) acc=\(acc)")
                 }
             }
         }
@@ -630,6 +665,57 @@ final class FlashOqh2Tests: XCTestCase {
         XCTAssertEqual(stGen, refGen, "pruned + unpruned NVMe streamed oQh2 MTP generation must match resident!")
         XCTAssertGreaterThan(stTel.streamedBytes, 0)
 
+        // Exercise both the overlapping and synchronous paths with a limited hot tier.
+        // Each run starts empty so the available expert set is identical.
+        var turbo = genOpts
+        turbo.applyResidentTurbo()
+        turbo.promptExpertFloor = 2 // four experts per token in this fixture
+        turbo.usePrefixCache = false
+        turbo.maxTokens = 8
+        let overlap = try MistralEngine.load(modelDirectory: tmp.path, options: stOpts, context: ctx)
+        let overlapResult = try overlap.generateTokens(prompt: prompt, options: turbo)
+        turbo.asyncExpertOverlap = false
+        let synchronous = try MistralEngine.load(modelDirectory: tmp.path, options: stOpts, context: ctx)
+        let syncResult = try synchronous.generateTokens(prompt: prompt, options: turbo)
+        XCTAssertEqual(syncResult.tokens, overlapResult.tokens)
+        XCTAssertEqual(syncResult.telemetry.streamedBytes, overlapResult.telemetry.streamedBytes)
+
+        // Isolate prompt routing. One output token needs prefill only. Force a
+        // decode cap below the fixture's four experts and hold math constant.
+        var standard = genOpts
+        standard.maxTokens = 1
+        standard.usePrefixCache = false
+        let reference = try MistralEngine.load(modelDirectory: tmp.path, options: stOpts, context: ctx)
+        let singleChunk = Array(prompt.prefix(2)) // at most eight unique experts, no staging overflow
+        let expected = try reference.generateTokens(prompt: singleChunk, options: standard)
+        XCTAssertGreaterThan(expected.telemetry.streamedBytes, 0)
+        var fullPrompt = standard
+        fullPrompt.applyResidentTurbo()
+        fullPrompt.fastHalfMath = standard.fastHalfMath
+        fullPrompt.routerMinK = 1
+        fullPrompt.routerMaxK = 1
+        for overlapEnabled in [true, false] {
+            fullPrompt.asyncExpertOverlap = overlapEnabled
+            let fresh = try MistralEngine.load(modelDirectory: tmp.path, options: stOpts, context: ctx)
+            let actual = try fresh.generateTokens(prompt: singleChunk, options: fullPrompt)
+            XCTAssertEqual(actual.tokens, expected.tokens)
+            XCTAssertEqual(actual.telemetry.streamedBytes, expected.telemetry.streamedBytes)
+        }
+
+        // Only the first full-routing round should limit MTP to one proposal.
+        var opening = genOpts
+        opening.applyResidentTurbo()
+        opening.telemetryInterval = 1
+        opening.usePrefixCache = false
+        opening.stopOnEOS = false
+        let cold = try MistralEngine.load(modelDirectory: tmp.path, options: stOpts, context: ctx)
+        var firstDraftCount: Int?
+        let run = try cold.generateTokens(prompt: singleChunk, options: opening) { event in
+            if case .telemetry(let t) = event, t.mtpRounds == 1 { firstDraftCount = t.mtpDrafted }
+        }
+        XCTAssertEqual(firstDraftCount, 1)
+        XCTAssertGreaterThan(run.telemetry.mtpDrafted, run.telemetry.mtpRounds)
+
         // 3. Verify true 1-CB fused Draft+Verify (`allowZeroSyncResident` + `!adaptive` + `!diagnose`) is bit-exact identical to 2-CB!
         // Use a fresh engine with all 16 experts resident so LFRU eviction order is completely fixed across both runs.
         var fullOpts = stOpts; fullOpts.hotSlots = E
@@ -697,5 +783,137 @@ final class FlashOqh2Tests: XCTestCase {
         resEngine.rollbackTree(keepDrafts: 2, branchStart: 5, of: 7, treeSplit: 5)
         let afterB = try resEngine.forwardArgmax([seqRef[2], seqRef[3]])
         XCTAssertEqual(afterB, [seqRef[3], seqRef[4]], "State after Branch-B win + rollbackTree must be 100% bit-exact!")
+
+        // 6. Resident-Expert Self-Speculation (Turbo drafts in RAM -> Exact FP32 Flash verifies):
+        // Must be 100% BIT-EXACT identical to exact baseline on BOTH:
+        //  (a) 2-tier (T=1 RAM Turbo -> Exact verify),
+        //  (b) 3-tier (MTP -> RAM Turbo -> Exact verify),
+        //  (c) partial hot cache (only 8 of 16 experts resident so drafts intentionally disagree on some tokens,
+        //      exercising exact GDP/conv state save+restore, MQA KV overwrite, and exact rollback!),
+        //  (d) early-stop thresholds (selfSpeculateMinProb / selfSpeculateMinMass) and multi-turn prefix cache reuse!
+        let refLong = try resEngine.generateTokens(prompt: prompt, options: GenerationOptions.baseline(maxTokens: 16)).tokens
+        XCTAssertEqual(refLong.count, 16)
+
+        // (a) & (b) on partial hot cache (8/16 experts resident -> genuine misses + rejections + rollbacks!)
+        // Exercise both small coldSlab (prefetch off) and >=48-slot coldSlab (SelfSpecPrefetcher ON!).
+        for (coldN, expectPF) in [(8, false), (64, true)] {
+            var pfOpts = stOpts
+            pfOpts.coldSlots = coldN
+            for useDraftMTP in [false, true] {
+                var ssOpts = GenerationOptions(maxTokens: 16, useMTP: useDraftMTP)
+                ssOpts.usePrefixCache = false
+                ssOpts.usePLD = false
+                ssOpts.selfSpeculate = true
+                ssOpts.selfSpeculateDepth = 5
+                ssOpts.selfSpeculateUseMTP = useDraftMTP
+                ssOpts.selfSpeculateDraftMaxK = 3
+                let freshSt = try MistralEngine.load(modelDirectory: tmp.path, options: pfOpts, context: ctx)
+                let (ssGen, ssTel) = try freshSt.generateTokens(prompt: prompt, options: ssOpts)
+                XCTAssertEqual(ssGen, refLong, "Self-speculation (cold=\(coldN), useDraftMTP=\(useDraftMTP)) must be 100% bit-exact with serial baseline!")
+                XCTAssertGreaterThan(ssTel.selfSpecRounds, 0, "Expected self-speculation rounds to run once cache is warm")
+                XCTAssertGreaterThan(ssTel.selfSpecDrafted, 0)
+                if expectPF {
+                    XCTAssertGreaterThan(ssTel.selfSpecPrefetchHits, 0, "Expected Turbo-guided speculative NVMe prefetch hits with coldSlots=\(coldN)")
+                }
+            }
+        }
+
+        // (c) Early-stop gating (minProb + minMass) + prefix cache reuse across 2 turns must also stay 100% bit-exact!
+        var gatedOpts = GenerationOptions(maxTokens: 16, useMTP: true)
+        gatedOpts.usePrefixCache = true
+        gatedOpts.usePLD = false
+        gatedOpts.selfSpeculate = true
+        gatedOpts.selfSpeculateDepth = 6
+        gatedOpts.selfSpeculateUseMTP = true
+        gatedOpts.selfSpeculateMinProb = 0.99  // forces frequent early stops (including 0-draft rounds -> exercises GDP restore on T=1!)
+        gatedOpts.selfSpeculateMinMass = 0.60
+        let gatedEngine = try MistralEngine.load(modelDirectory: tmp.path, options: stOpts, context: ctx)
+        let (gatedGen, gatedTel) = try gatedEngine.generateTokens(prompt: prompt, options: gatedOpts)
+        XCTAssertEqual(gatedGen, refLong, "Self-speculation with aggressive early-stop gating must be 100% bit-exact!")
+        XCTAssertGreaterThan(gatedTel.selfSpecEarlyStops, 0, "Expected early stops with high minProb/minMass thresholds")
+
+        // Verify live state left behind after self-speculation is 100% exact for prefix-cached continuation!
+        let contPrompt = prompt + Array(refLong.prefix(4))
+        let contRef = try resEngine.generateTokens(prompt: contPrompt, options: GenerationOptions.baseline(maxTokens: 12)).tokens
+        gatedOpts.maxTokens = 12
+        gatedOpts.selfSpeculateMinProb = 0.0
+        gatedOpts.selfSpeculateMinMass = 0.0
+        let (contGen, contTel) = try gatedEngine.generateTokens(prompt: contPrompt, options: gatedOpts)
+        XCTAssertEqual(contGen, contRef, "Prefix-cached turn after self-speculation must be 100% bit-exact!")
+        XCTAssertGreaterThan(contTel.cachedPrefixTokens, 0, "Expected HotSession prefix reuse after self-speculation")
+
+        // 7. Wave-batched T=32 cold prefill parity: tiny coldSlots=6 + 24-token prompt forces multi-wave prefill
+        //    on both pruned (L2) and unpruned (L3) oQh2 layers in both overlap & sync modes, matching resident exact!
+        let longPrompt = (0..<24).map { ($0 * 19 + 5) % cfg.vocabSize }
+        let longRef = try resEngine.generateTokens(prompt: longPrompt, options: GenerationOptions.baseline(maxTokens: 4)).tokens
+        var waveOpts = stOpts
+        waveOpts.hotSlots = 6
+        waveOpts.coldSlots = 6
+        var waveGenOpts = GenerationOptions(maxTokens: 4, temperature: 0, useMTP: false)
+        waveGenOpts.usePrefixCache = false
+        for overlapOn in [true, false] {
+            waveGenOpts.asyncExpertOverlap = overlapOn
+            let waveEngine = try MistralEngine.load(modelDirectory: tmp.path, options: waveOpts, context: ctx)
+            let (wg, _) = try waveEngine.generateTokens(prompt: longPrompt, options: waveGenOpts)
+            XCTAssertEqual(wg, longRef, "Wave-batched T=32 prefill (overlap=\(overlapOn)) must be 100% bit-exact with resident!")
+        }
+
+        // 8. A draft pass that throws must stop the prefetcher: its worker writes into staging slots the next request uses.
+        struct DraftFault: Error {}
+        var faultOpts = stOpts
+        faultOpts.coldSlots = 64
+        var faultGen = GenerationOptions(maxTokens: 16, useMTP: true)
+        faultGen.usePrefixCache = false
+        faultGen.usePLD = false
+        let faultEngine = try MistralEngine.load(modelDirectory: tmp.path, options: faultOpts, context: ctx)
+        var runningAtFault = false
+        faultEngine.testSelfSpecDraftFault = { [unowned faultEngine] in
+            runningAtFault = faultEngine.isSelfSpecPrefetcherRunning
+            throw DraftFault()
+        }
+        XCTAssertThrowsError(try faultEngine.generateTokens(prompt: prompt, options: faultGen)) { XCTAssertTrue($0 is DraftFault) }
+        XCTAssertTrue(runningAtFault, "the fault must hit while the prefetcher is live")
+        XCTAssertFalse(faultEngine.isSelfSpecPrefetcherRunning, "a failed draft pass must not leave the prefetcher running")
+        faultEngine.testSelfSpecDraftFault = nil
+        XCTAssertEqual(try faultEngine.generateTokens(prompt: prompt, options: faultGen).tokens, refLong)
+
+        // 9. The app budgets with `sharedColdSlots`, so the engine must allocate exactly that many by default.
+        var defaultCold = stOpts
+        defaultCold.coldSlots = nil
+        let coldEngine = try MistralEngine.load(modelDirectory: tmp.path, options: defaultCold, context: ctx)
+        XCTAssertEqual(coldEngine.plannedColdSlots, PackedExperts.sharedColdSlots(config: cfg))
+
+        // 10. Turbo's answer must not depend on which experts earlier prompts left in RAM. The reference holds every
+        //     expert and decodes serially with the same cutoff, so there is no cache and no draft to influence it.
+        var cutoff = GenerationOptions(maxTokens: 24, useMTP: true)
+        cutoff.applyFlashTurbo()
+        cutoff.routerTopP = 0.6; cutoff.routerMinK = 1   // this fixture routes to four experts, below the preset's six
+        cutoff.usePrefixCache = false; cutoff.usePLD = false; cutoff.stopOnEOS = false
+        var serial = GenerationOptions.baseline(maxTokens: 24)
+        serial.promptExpertFloor = cutoff.promptExpertFloor
+        serial.routerTopP = cutoff.routerTopP; serial.routerMinK = cutoff.routerMinK
+        serial.stopOnEOS = false
+        let turboRef = try resEngine.generateTokens(prompt: prompt, options: serial).tokens
+        var exactSerial = GenerationOptions.baseline(maxTokens: 24)
+        exactSerial.stopOnEOS = false
+        XCTAssertNotEqual(turboRef, try resEngine.generateTokens(prompt: prompt, options: exactSerial).tokens,
+                          "the cutoff must change this fixture's output or the comparison proves nothing")
+        let histories: [[[Int]]] = [
+            [],
+            [(0..<24).map { ($0 * 19 + 5) % cfg.vocabSize }],
+            [(0..<16).map { ($0 * 101 + 300) % cfg.vocabSize }, (0..<16).map { ($0 * 7 + 450) % cfg.vocabSize }],
+        ]
+        for hot in [8, 16] {
+            for (h, history) in histories.enumerated() {
+                var o = stOpts
+                o.hotSlots = hot
+                o.coldSlots = 64
+                let e = try MistralEngine.load(modelDirectory: tmp.path, options: o, context: ctx)
+                for p in history { _ = try e.generateTokens(prompt: p, options: cutoff) }
+                let (tokens, tel) = try e.generateTokens(prompt: prompt, options: cutoff)
+                XCTAssertEqual(tokens, turboRef, "Turbo changed its answer with \(hot) hot slots after history \(h)")
+                XCTAssertGreaterThan(tel.selfSpecDrafted, 0, "cached experts should still draft")
+            }
+        }
     }
 }

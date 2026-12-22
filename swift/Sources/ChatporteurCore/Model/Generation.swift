@@ -2,13 +2,24 @@ import Foundation
 
 public struct GenerationOptions: Sendable {
     public var maxTokens: Int = 512
-    /// 0 -> greedy (enables exact MTP / PLD speculative decoding).
+    /// 0 -> greedy; > 0 -> temperature sampling (both support exact MTP / PLD speculative decoding).
     public var temperature: Float = 0
     public var topP: Float = 1
+    /// Multiplicative repetition penalty over the last `repetitionWindow` tokens (`1.0` = off; typical `1.05..1.20`).
+    public var repetitionPenalty: Float = 1.0
+    /// Number of most recent tokens (prompt tail + generated) checked by `repetitionPenalty`.
+    public var repetitionWindow: Int = 256
+    /// Automatic verbatim-cycle loop breaker: detects runaway tail cycles and runs a penalized escape step
+    /// (or closes `[/THINK]` if trapped inside reasoning). Changes the output once it fires, so `LoopDetector` only
+    /// flags long runs: ordinary repetition (tables, zero matrices, identical records) must pass untouched.
+    public var loopBreaker: Bool = true
     public var seed: UInt64 = 0
     public var reasoningEffort: ReasoningEffort = .high
     public var useMTP: Bool = true
     public var stopOnEOS: Bool = true
+    /// Start of the reply when the prompt already ends with it (`[TOOL_CALLS]` for a required tool call). This only
+    /// primes the output parser. The caller appends the matching tokens to the prompt.
+    public var forcedOutputPrefix: String = ""
     /// Emit a `.telemetry` event every N generated tokens (0 = only at the end).
     public var telemetryInterval: Int = 16
 
@@ -18,6 +29,9 @@ public struct GenerationOptions: Sendable {
     /// shortlist. Only drafts change (and are verified by the untouched target head). Built in < 0.1 s from the
     /// loaded head on first use; released (and unpinned) when a request turns it off.
     public var fastDraftHead: Bool = true
+    /// Mathematically certified 100% bit-exact greedy verify `lm_head` (4-bit mean-centered screen + exact 8-bit
+    /// rescore on Nano; 0-extra-weight-RAM certified AMX + exact FP32 Q4 rescore on Flash; automatic overflow fallback).
+    public var certifiedVerifyHead: Bool = true
     /// Multi-row / expert-grouped 2-bit MoE kernels (FP32, < 1e-6 relative vs the original kernels).
     public var fastMoEKernel: Bool = true
     /// Seam-aware prompt-lookup (n-gram) drafting with wide (up to 32-row) copy verification.
@@ -40,6 +54,9 @@ public struct GenerationOptions: Sendable {
     /// 2-branch Eagle-2 MTP tree speculation (`[x0, a1..a_m, b1..b_k]`): verifies MTP's #2 candidate branch alongside
     /// the main chain in the same M=8 AMX tile (100% zero-loss strict greedy!).
     public var treeMTP: Bool = false
+    /// Automatically promote large resident models (e.g. 95B Nano) to 1-CB fused 2-branch Eagle-2 tree MTP
+    /// (`2+1`, T=4, 100% bit-exact greedy) when `fastMoEKernel` & low adaptive thresholds are active.
+    public var autoResidentTreeMTP: Bool = true
     /// Branch-B depth when `treeMTP == true` (`1` = free `b1` rescue with zero extra MTP calls; `2` = `[b1, b2]`).
     public var treeMTPBranchB: Int = 1
 
@@ -53,6 +70,9 @@ public struct GenerationOptions: Sendable {
     public var routerMinK: Int = 10
     /// Optional hard cap on active experts kept per token (`0` = unlimited / full `topK`; e.g. `5..6` with block routing eliminates tail overflow).
     public var routerMaxK: Int = 0
+    /// During prompt processing and the optional opening round, fetch this many
+    /// leading experts and retain available lower ranks. Zero uses the ordinary router.
+    public var promptExpertFloor: Int = 0
     /// Soft cache-aware routing preference for LFRU-resident experts (`0.0` = exact off; `> 0` adds soft logit bonus
     /// on ranks `>= expertCacheExactTopJ`; `< 0` enables **Zero-Sync Resident-Only GPU-Direct** routing among warmed
     /// hot experts with ZERO CPU syncs and ZERO NVMe reads per decode step!).
@@ -76,19 +96,91 @@ public struct GenerationOptions: Sendable {
     /// Opt-in near-tie speculative acceptance margin in nats (`0.0` = strict exact greedy; e.g. `0.25..0.50` accepts draft if `logit(draft) >= max_logit - margin`).
     public var acceptMargin: Float = 0.0
 
+    // MARK: Zero-loss Resident-Expert Self-Speculation (NVMe-streamed MoE)
+
+    /// Resident-Expert Self-Speculation (100% bit-exact zero-loss acceleration for NVMe-streamed oQh2 MoE):
+    /// Drafts tokens in RAM via zero-sync resident-only Turbo (0 MB SSD reads, optional early stop on low
+    /// logit confidence or deep-layer router starvation), then verifies the full draft block in one batched
+    /// 100% exact FP32 Flash pass (amortizing the 11.6 GiB trunk + coalescing NVMe expert reads).
+    /// Enabled by default for exact NVMe-streamed `oqh2` models (no-op on resident models like Nano 95B).
+    public var selfSpeculate: Bool = true
+    /// Maximum Turbo draft tokens proposed before one batched exact verification pass (`T = 1 + drafts`).
+    /// Default `4` (`T <= 5`) pairs with single-shot 3-tier Tree-MTP drafting (`selfSpeculateMinDrafts = 1`).
+    public var selfSpeculateDepth: Int = 4
+    /// Early-stop RAM Turbo drafting when top-1 softmax probability drops below this threshold (`0` = off).
+    public var selfSpeculateMinProb: Float = 0.0
+    /// Early-stop RAM Turbo drafting when deep-layer resident router mass drops below this threshold (`0` = off).
+    public var selfSpeculateMinMass: Float = 0.0
+    /// Use 3-tier MTP -> Resident Turbo drafting in RAM (vs single-token `T=1` Resident Turbo drafting).
+    public var selfSpeculateUseMTP: Bool = true
+    /// Draft-only Turbo `routerMaxK` (`0` = default 5; never affects exact verify).
+    public var selfSpeculateDraftMaxK: Int = 5
+    /// Draft-only Turbo `routerTopP` (`0.75` matches Flash Turbo sweet spot; never affects exact verify).
+    public var selfSpeculateDraftTopP: Float = 0.75
+    /// Stop 3-tier drafting immediately after an inner Turbo round once at least this many drafts are ready
+    /// (`1` = single-shot 1-round Tree-MTP Turbo draft: acts as a zero-overhead adaptive horizon controller!).
+    public var selfSpeculateMinDrafts: Int = 1
+    /// Enable cross-phase & cross-layer Turbo-guided speculative NVMe prefetching into `SharedColdSlab` (100% bit-exact!).
+    public var selfSpeculatePrefetch: Bool = true
+    /// Maximum true top-K rank (`1..10`) to prefetch for drafted rows `>= 1` (row 0 always prefetches all K ranks).
+    public var selfSpeculatePrefetchMaxRank: Int = 8
+    /// Draft-only Turbo `expertBlockBias` when using MTP inside RAM drafting (`0` = off; never affects exact verify).
+    public var selfSpeculateDraftBlockBias: Float = 0.0
+    /// Draft-only Sub-K 4-bit `lm_head` during RAM drafting (target verify always uses full exact `lm_head`).
+    public var selfSpeculateDraftFastHead: Bool = true
+    /// Optional draft-only low-bit shadow for `shared_experts` (`0` = official 4-bit, `2` or `3`; target verify always uses official 4-bit).
+    public var selfSpeculateDraftShadowSharedBits: Int = 0
+    /// Optional draft-only low-bit shadow for `GDP.wqkv_gate` (`0` = official 4-bit, `2` or `3`; target verify always uses official 4-bit).
+    public var selfSpeculateDraftShadowGDPBits: Int = 0
+
     /// Diagnostics: also run the full 8-bit head on every fast draft and count top-1 mismatches.
     public var diagnoseDraftHead: Bool = false
 
     public init(maxTokens: Int = 512, temperature: Float = 0, topP: Float = 1, seed: UInt64 = 0,
-                reasoningEffort: ReasoningEffort = .high, useMTP: Bool = true, stopOnEOS: Bool = true) {
+                reasoningEffort: ReasoningEffort = .high, useMTP: Bool = true, stopOnEOS: Bool = true,
+                repetitionPenalty: Float = 1.0, repetitionWindow: Int = 256, loopBreaker: Bool = true) {
         self.maxTokens = maxTokens; self.temperature = temperature; self.topP = topP; self.seed = seed
         self.reasoningEffort = reasoningEffort; self.useMTP = useMTP; self.stopOnEOS = stopOnEOS
+        self.repetitionPenalty = repetitionPenalty; self.repetitionWindow = repetitionWindow
+        self.loopBreaker = loopBreaker
+        self.selfSpeculate = useMTP
     }
 
-    /// Set all five zero-loss optimizations at once.
+    /// Approximate Flash preset behind the CLI's `--flash-turbo`. The app doesn't offer it: it is barely faster than
+    /// standard Flash.
+    ///
+    /// The prompt uses all ten experts per token. Each reply token then uses its highest-ranked experts, up to 92% of
+    /// the router weight and never fewer than six, and reads the missing ones from SSD. Cached experts only draft
+    /// tokens. The verify pass decides every token, so what is in RAM changes the speed and not the routing.
+    /// Verification stays in FP32: FP16 rounding depends on how many draft rows share an expert.
+    public mutating func applyFlashTurbo() {
+        fastHalfMath = false
+        expertCacheBias = 0
+        expertCacheRefreshEvery = 0
+        expertBlockBias = 0
+        acceptMargin = 0
+        fastVerifyHead = false
+        promptExpertFloor = 10
+        routerTopP = 0.92
+        routerMinK = 6
+        routerMaxK = 0
+        treeMTP = false
+        selfSpeculate = useMTP && fastMoEKernel
+    }
+
+    /// Reply tokens may use fewer experts than prompt tokens. State written while generating then differs from a
+    /// prefill of the same tokens, and a later turn must not resume from it.
+    var decodeRoutingDiffersFromPrompt: Bool {
+        promptExpertFloor > 0
+            && (expertCacheBias != 0 || expertBlockBias > 0 || routerTopP < 0.9999 || routerMaxK > 0)
+    }
+
+    /// Set all zero-loss optimizations at once.
     public mutating func setOptimizations(_ on: Bool) {
-        fastDraftHead = on; fastMoEKernel = on; usePLD = on; adaptiveMTP = on; lowLatencyScheduling = on
-        usePrefixCache = on
+        fastDraftHead = on; certifiedVerifyHead = on; fastMoEKernel = on; usePLD = on
+        adaptiveMTP = on; lowLatencyScheduling = on; usePrefixCache = on
+        autoResidentTreeMTP = on
+        selfSpeculate = on && useMTP
     }
 
     /// Plain serial greedy decode: every optimization and MTP off (clean A/B reference).
@@ -123,6 +215,20 @@ public struct TelemetrySnapshot: Sendable, Equatable {
     public var pldAccepted = 0
     /// PLD rounds verified with > 8 rows.
     public var wideCopyRounds = 0
+    /// Resident-Expert Self-Speculation counters (100% exact target verify of RAM-only Turbo drafts).
+    public var selfSpecRounds = 0
+    public var selfSpecDrafted = 0
+    public var selfSpecAccepted = 0
+    public var selfSpecEarlyStops = 0
+    public var selfSpecDraftSeconds = 0.0
+    public var selfSpecPrefetchHits = 0
+    public var selfSpecPrefetchMisses = 0
+    public var selfSpecPrefetchedTotal = 0
+    public var selfSpecPrefetchSkippedLate = 0
+    public var selfSpecPrefetchCompletedLate = 0
+    public var selfSpecPrefetchUnpredicted = 0
+    public var selfSpecPrefetchHighEnqueued = 0
+    public var selfSpecPrefetchNormalEnqueued = 0
     /// Every target verify / decode step (serial steps included).
     public var verifyRounds = 0
     /// GPU seconds spent in MTP draft command buffers / target verify command buffers (decode only).
@@ -137,11 +243,16 @@ public struct TelemetrySnapshot: Sendable, Equatable {
     public var fastMoEActive = false
     public var draftHeadChecks = 0
     public var draftHeadMismatches = 0
+    /// Number of times the automatic verbatim-cycle loop breaker intervened during decode.
+    public var loopBreaks = 0
     public var expertCache: CacheMetrics? = nil
     public var streamedBytes = 0
     public var streamedGBps = 0.0
     public var gpuAllocatedBytes = 0
     public var activeGBPerToken = 0.0
+    /// Number of images in the prompt and wall-clock seconds spent encoding uncached images on the vision tower.
+    public var imageCount = 0
+    public var visionEncodeSeconds = 0.0
 
     public init() {}
 
@@ -149,18 +260,21 @@ public struct TelemetrySnapshot: Sendable, Equatable {
     public var prefillTokensPerSecond: Double {
         prefillSeconds > 0 ? Double(promptTokens - cachedPrefixTokens) / prefillSeconds : 0
     }
-    public var decodeTokensPerSecond: Double { decodeSeconds > 0 ? Double(generatedTokens) / decodeSeconds : 0 }
+    /// Decode work excludes the first generated token, whose logits were produced by prompt prefill.
+    public var decodeTokenCount: Int { max(0, generatedTokens - 1) }
+    public var decodeTokensPerSecond: Double { decodeSeconds > 0 ? Double(decodeTokenCount) / decodeSeconds : 0 }
     /// MTP draft acceptance.
     public var acceptanceRate: Double { mtpDrafted > 0 ? Double(mtpAccepted) / Double(mtpDrafted) : 0 }
     public var pldAcceptanceRate: Double { pldDrafted > 0 ? Double(pldAccepted) / Double(pldDrafted) : 0 }
-    /// Acceptance over all speculative drafts (MTP + PLD).
+    public var selfSpecAcceptanceRate: Double { selfSpecDrafted > 0 ? Double(selfSpecAccepted) / Double(selfSpecDrafted) : 0 }
+    /// Acceptance over all speculative drafts (MTP + PLD + self-speculation).
     public var speculativeAcceptanceRate: Double {
-        let d = mtpDrafted + pldDrafted
-        return d > 0 ? Double(mtpAccepted + pldAccepted) / Double(d) : 0
+        let d = mtpDrafted + pldDrafted + selfSpecDrafted
+        return d > 0 ? Double(mtpAccepted + pldAccepted + selfSpecAccepted) / Double(d) : 0
     }
     public var tokensPerRound: Double {
         let r = verifyRounds > 0 ? verifyRounds : mtpRounds
-        return r > 0 ? Double(generatedTokens) / Double(r) : 0
+        return r > 0 ? Double(decodeTokenCount) / Double(r) : 0
     }
 }
 
@@ -192,20 +306,106 @@ final class CancelFlag: @unchecked Sendable {
     var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
 }
 
+/// Exact verbatim repeating cycle detected at the tail of a generated token sequence.
+public struct LoopDetection: Sendable, Equatable {
+    /// Length in tokens of the repeating cycle.
+    public let period: Int
+    /// Number of consecutive complete copies of the cycle at the tail.
+    public let repeats: Int
+    /// Token ID the cycle would repeat next if left unbroken (`tokens[count - period]`).
+    public let nextToken: Int
+}
+
+public enum LoopDetector {
+    /// Legitimate answers repeat themselves too, so a runaway loop needs both many copies and a long repeated stretch.
+    public static let minRepeats = 8
+    public static let minRepeatedTokens = 256
+    public static let maxPeriod = 128
+    /// Longest tail `detect` ever needs: `minRepeats` copies of the longest cycle.
+    public static let window = maxPeriod * minRepeats
+
+    /// Minimum consecutive copies required to flag a verbatim cycle of `period` tokens.
+    public static func threshold(forPeriod period: Int) -> Int {
+        guard period > 0 else { return Int.max }
+        return max(minRepeats, (minRepeatedTokens + period - 1) / period)
+    }
+
+    /// Scan the tail of `tokens` for a verbatim repeating cycle (`period` in `1...maxPeriod`).
+    /// Fast O(1) rejection per period unless the newest token matches `period` steps back.
+    public static func detect(_ tokens: [Int], maxPeriod: Int = LoopDetector.maxPeriod) -> LoopDetection? {
+        let n = tokens.count
+        guard n >= minRepeatedTokens else { return nil }
+        let hi = min(maxPeriod, n / minRepeats)
+        guard hi >= 1 else { return nil }
+        let last = tokens[n - 1]
+        for p in 1...hi {
+            if tokens[n - 1 - p] != last { continue }
+            let req = threshold(forPeriod: p)
+            let need = p * req
+            guard n >= need else { continue }
+            var matched = 1
+            let maxCheck = n - p
+            while matched < maxCheck && tokens[n - 1 - matched] == tokens[n - 1 - matched - p] {
+                matched += 1
+            }
+            let repeats = (matched + p) / p
+            if repeats >= req {
+                return LoopDetection(period: p, repeats: repeats, nextToken: tokens[n - p])
+            }
+        }
+        return nil
+    }
+}
+
 enum Sampler {
-    /// Temperature + nucleus sampling on CPU logits.
-    static func sample(_ logits: UnsafePointer<Float>, count: Int, temperature: Float, topP: Float,
-                       rng: inout SplitMix64) -> Int {
+    enum DraftVerdict: Equatable {
+        case accept
+        case reject(replacement: Int)
+    }
+
+    /// Standard multiplicative repetition penalty (HuggingFace / llama.cpp convention) over unique token IDs in `recent`.
+    static func applyRepetitionPenalty(_ logits: UnsafeMutablePointer<Float>, count: Int,
+                                       recent: some Sequence<Int>, penalty: Float) {
+        guard penalty > 1.0 else { return }
+        var seen = Set<Int>()
+        for id in recent where id >= 0 && id < count {
+            if seen.insert(id).inserted {
+                let v = logits[id]
+                if v.isFinite { logits[id] = v > 0 ? v / penalty : v * penalty }
+            }
+        }
+    }
+
+    /// Argmax on CPU logits (returns lowest index on ties).
+    static func argmax(_ logits: UnsafePointer<Float>, count: Int) -> Int {
+        guard count > 0 else { return 0 }
+        var bestIdx = 0
+        var bestVal = logits[0]
+        for i in 1..<count {
+            let v = logits[i]
+            if v > bestVal { bestVal = v; bestIdx = i }
+        }
+        return bestIdx
+    }
+
+    private static func distribution(_ logits: UnsafePointer<Float>, count: Int, temperature: Float,
+                                     topP: Float) -> (entries: [(Int, Float)], total: Float) {
         var maxV = -Float.infinity
         for i in 0..<count where logits[i] > maxV { maxV = logits[i] }
-        let invT = 1 / max(temperature, 1e-5)
-        var probs = [(Int, Float)]()
-        probs.reserveCapacity(count)
+        guard maxV.isFinite else { return ([(0, 1)], 1) }
+        let t = max(temperature, 1e-5)
+        let invT = 1 / t
+        let cutoff = maxV - 20.723266 * t   // exp(-20.723266) ~= 1e-9
+        var probs: [(Int, Float)] = []
+        probs.reserveCapacity(min(count, 256))
         var sum: Float = 0
         for i in 0..<count {
-            let p = expf((logits[i] - maxV) * invT)
+            let v = logits[i]
+            if v < cutoff { continue }
+            let p = expf((v - maxV) * invT)
             if p > 1e-9 { probs.append((i, p)); sum += p }
         }
+        if probs.isEmpty { return ([(argmax(logits, count: count), 1)], 1) }
         probs.sort { $0.1 > $1.1 }
         var cut = probs.count
         if topP < 1 {
@@ -215,13 +415,50 @@ enum Sampler {
                 if acc >= topP { cut = j + 1; break }
             }
         }
-        let kept = probs.prefix(cut)
-        let total = kept.reduce(0) { $0 + $1.1 }
+        if cut < probs.count { probs.removeSubrange(cut...) }
+        let total = probs.reduce(Float(0)) { $0 + $1.1 }
+        return (probs, total)
+    }
+
+    /// Temperature + nucleus sampling on CPU logits (`temperature <= 0` returns exact argmax).
+    static func sample(_ logits: UnsafePointer<Float>, count: Int, temperature: Float, topP: Float,
+                       rng: inout SplitMix64) -> Int {
+        if temperature <= 0 { return argmax(logits, count: count) }
+        let (kept, total) = distribution(logits, count: count, temperature: temperature, topP: topP)
         var r = rng.uniform() * total
         for (i, p) in kept {
             r -= p
             if r <= 0 { return i }
         }
         return kept.last?.0 ?? 0
+    }
+
+    /// Exact Leviathan/Chen rejection sampling for a deterministic draft (`q(draft) = 1`):
+    /// accepts with probability `p(draft)`, otherwise samples from `p(x) / (1 - p(draft))` over `x != draft`.
+    /// When `temperature <= 0`, accepts iff `argmax(logits) == draft`.
+    static func verifyDraft(_ logits: UnsafePointer<Float>, count: Int, draft: Int,
+                            temperature: Float, topP: Float, rng: inout SplitMix64) -> DraftVerdict {
+        if temperature <= 0 {
+            let best = argmax(logits, count: count)
+            return best == draft ? .accept : .reject(replacement: best)
+        }
+        let (kept, total) = distribution(logits, count: count, temperature: temperature, topP: topP)
+        guard total > 0 else { return .reject(replacement: kept.first?.0 ?? 0) }
+        var draftW: Float = 0
+        for (id, w) in kept where id == draft { draftW = w; break }
+        let pDraft = draftW / total
+        if pDraft > 0 && rng.uniform() < pDraft {
+            return .accept
+        }
+        let rem = total - draftW
+        guard rem > 0 else { return .accept }
+        var r = rng.uniform() * rem
+        var last = kept.first?.0 ?? 0
+        for (id, w) in kept where id != draft {
+            last = id
+            r -= w
+            if r <= 0 { return .reject(replacement: id) }
+        }
+        return .reject(replacement: last)
     }
 }

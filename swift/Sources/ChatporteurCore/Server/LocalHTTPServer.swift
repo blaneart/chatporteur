@@ -18,13 +18,16 @@ public struct LocalServerConfig: Sendable, Equatable {
     public var forceGreedy: Bool
     /// Write request & turn logs to stderr (CLI mode).
     public var logToStderr: Bool
+    /// Seconds without output before a streaming response sends a ping, so clients don't time out during a long prompt.
+    public var pingInterval: Double
 
     public init(host: String = "127.0.0.1", port: Int = 8766, autoPickPort: Bool = false, useMTP: Bool = true,
                 usePrefixCache: Bool = true, defaultEffort: ReasoningEffort = .medium, defaultMaxTokens: Int = 4096,
-                forceGreedy: Bool = false, logToStderr: Bool = false) {
+                forceGreedy: Bool = false, logToStderr: Bool = false, pingInterval: Double = 10) {
         self.host = host; self.port = port; self.autoPickPort = autoPickPort; self.useMTP = useMTP
         self.usePrefixCache = usePrefixCache; self.defaultEffort = defaultEffort
         self.defaultMaxTokens = defaultMaxTokens; self.forceGreedy = forceGreedy; self.logToStderr = logToStderr
+        self.pingInterval = pingInterval
     }
 }
 
@@ -69,6 +72,11 @@ private final class HTTPConnection: @unchecked Sendable {
     private let lock = NSLock()
     private var _closed = false
     private var _fdClosed = false
+    private var _corsOrigin: String?
+    /// Held for each whole write, so a ping can't land inside another event or on a closed descriptor.
+    private let writeLock = NSLock()
+    private var lastWrite = DispatchTime.now()
+    private var pings: DispatchSourceTimer?
 
     var isClosed: Bool { lock.lock(); defer { lock.unlock() }; return _closed }
 
@@ -88,7 +96,34 @@ private final class HTTPConnection: @unchecked Sendable {
         if open { _ = Darwin.shutdown(fd, SHUT_RDWR) }
     }
 
+    /// True once the client has hung up. This checks the socket, so a request that isn't writing anything yet (its
+    /// reply isn't streamed, or the prompt is still being read) can stop too. Call from the connection's own thread.
+    func clientGone() -> Bool {
+        if isClosed { return true }
+        var byte: UInt8 = 0
+        let n = Darwin.recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT)
+        if n > 0 || (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) { return false }
+        lock.lock(); _closed = true; lock.unlock()
+        return true
+    }
+
+    /// Send `ping` whenever the stream has been quiet for about `interval` seconds, until the connection closes.
+    func startPings(_ ping: String, every interval: Double) {
+        guard interval > 0 else { return }
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "chatporteur.http.ping"))
+        timer.schedule(deadline: .now() + interval, repeating: interval)
+        timer.setEventHandler { [weak self] in
+            guard let self, self.writeLock.try() else { return }   // busy writing: not quiet
+            defer { self.writeLock.unlock() }
+            if .now() >= self.lastWrite + interval / 2 { self.writeLocked(Data(ping.utf8)) }
+        }
+        pings = timer
+        timer.resume()
+    }
+
     func close() {
+        pings?.cancel()
+        writeLock.lock(); defer { writeLock.unlock() }
         lock.lock()
         _closed = true
         let shouldClose = !_fdClosed
@@ -138,7 +173,14 @@ private final class HTTPConnection: @unchecked Sendable {
 
     @discardableResult
     func write(_ data: Data) -> Bool {
+        writeLock.lock(); defer { writeLock.unlock() }
+        return writeLocked(data)
+    }
+
+    @discardableResult
+    private func writeLocked(_ data: Data) -> Bool {
         if isClosed { return false }
+        defer { lastWrite = .now() }
         let ok = data.withUnsafeBytes { raw -> Bool in
             guard let base = raw.baseAddress else { return true }
             var off = 0
@@ -160,6 +202,7 @@ private final class HTTPConnection: @unchecked Sendable {
         case 200: return "OK"
         case 204: return "No Content"
         case 400: return "Bad Request"
+        case 403: return "Forbidden"
         case 404: return "Not Found"
         case 405: return "Method Not Allowed"
         case 413: return "Payload Too Large"
@@ -169,22 +212,39 @@ private final class HTTPConnection: @unchecked Sendable {
         }
     }
 
-    static let cors = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+    static let allowHeaders = "Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta"
+    static let allowMethods = "GET, POST, OPTIONS"
+
+    func setCORSOrigin(_ origin: String?) {
+        lock.lock()
+        _corsOrigin = origin
+        lock.unlock()
+    }
+
+    private func corsHeaders() -> String {
+        lock.lock()
+        let origin = _corsOrigin
+        lock.unlock()
+        guard let origin else { return "" }
+        return "Access-Control-Allow-Origin: \(origin)\r\nVary: Origin\r\n"
+            + "Access-Control-Allow-Headers: \(Self.allowHeaders)\r\n"
+            + "Access-Control-Allow-Methods: \(Self.allowMethods)\r\n"
+    }
 
     func respond(_ status: Int, json: Any) {
         let body = Data(JSONText.encode(json).utf8)
         write("HTTP/1.1 \(status) \(Self.reason(status))\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\n"
-              + Self.cors + "Connection: close\r\n\r\n")
+              + corsHeaders() + "Connection: close\r\n\r\n")
         write(body)
     }
 
     func respondEmpty(_ status: Int) {
-        write("HTTP/1.1 \(status) \(Self.reason(status))\r\nContent-Length: 0\r\n" + Self.cors + "Connection: close\r\n\r\n")
+        write("HTTP/1.1 \(status) \(Self.reason(status))\r\nContent-Length: 0\r\n" + corsHeaders() + "Connection: close\r\n\r\n")
     }
 
     func startEventStream() {
         write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\n"
-              + Self.cors + "Connection: close\r\n\r\n")
+              + corsHeaders() + "Connection: close\r\n\r\n")
     }
 }
 
@@ -220,6 +280,65 @@ public final class LocalHTTPServer: @unchecked Sendable {
 
     private let acceptQueue = DispatchQueue(label: "chatporteur.http.accept", qos: .userInitiated)
     private let workerQueue = DispatchQueue(label: "chatporteur.http.worker", attributes: .concurrent)
+
+    private static let loopbackHosts: Set<String> = ["127.0.0.1", "localhost", "::1"]
+
+    /// True only for strict `http`/`https` origins whose host is exactly `localhost`, `127.0.0.1`, or `::1`
+    /// with no userinfo, path, query, or fragment.
+    public static func isLoopbackOrigin(_ origin: String) -> Bool {
+        guard !origin.isEmpty,
+              origin == origin.trimmingCharacters(in: .whitespacesAndNewlines),
+              !origin.hasSuffix(":"),
+              let parts = URLComponents(string: origin),
+              let scheme = parts.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let rawHost = parts.host?.lowercased(),
+              parts.user == nil,
+              parts.password == nil,
+              parts.path.isEmpty,
+              parts.query == nil,
+              parts.fragment == nil else {
+            return false
+        }
+        if let port = parts.port, !(1...65535).contains(port) { return false }
+        let host = (rawHost.hasPrefix("[") && rawHost.hasSuffix("]"))
+            ? String(rawHost.dropFirst().dropLast())
+            : rawHost
+        return loopbackHosts.contains(host)
+    }
+
+    /// True if an HTTP `Host` header (or bind address) names `127.0.0.1`, `localhost`, or `::1`, with an optional valid port.
+    public static func isLoopbackHostHeader(_ hostHeader: String) -> Bool {
+        let trimmed = hostHeader.trimmingCharacters(in: .whitespaces).lowercased()
+        guard !trimmed.isEmpty else { return false }
+        if trimmed == "::1" { return true }
+        let host: String
+        if trimmed.hasPrefix("[") {
+            guard let close = trimmed.firstIndex(of: "]") else { return false }
+            host = String(trimmed[trimmed.index(after: trimmed.startIndex)..<close])
+            let rest = trimmed[trimmed.index(after: close)...]
+            if !rest.isEmpty {
+                let portStr = rest.dropFirst()
+                guard rest.hasPrefix(":"),
+                      !portStr.isEmpty,
+                      portStr.allSatisfy({ $0 >= "0" && $0 <= "9" }),
+                      let port = Int(portStr),
+                      (1...65535).contains(port) else { return false }
+            }
+            return host == "::1"
+        } else if let colon = trimmed.firstIndex(of: ":") {
+            let portStr = trimmed[trimmed.index(after: colon)...]
+            guard !portStr.contains(":"),
+                  !portStr.isEmpty,
+                  portStr.allSatisfy({ $0 >= "0" && $0 <= "9" }),
+                  let port = Int(portStr),
+                  (1...65535).contains(port) else { return false }
+            host = String(trimmed[..<colon])
+        } else {
+            host = trimmed
+        }
+        return loopbackHosts.contains(host)
+    }
 
     /// True if a TCP socket can bind `host:port` right now (SO_REUSEADDR).
     public static func isPortFree(host: String = "127.0.0.1", port: Int) -> Bool {
@@ -443,6 +562,19 @@ public final class LocalHTTPServer: @unchecked Sendable {
             log(String(format: "%@ %@ %.0f ms%@", r.method, r.path, Date().timeIntervalSince(t0) * 1000,
                        c.isClosed ? " (client gone)" : ""))
         }
+        // Block DNS rebinding when bound to a loopback interface.
+        if Self.isLoopbackHostHeader(config.host), let host = r.headers["host"], !Self.isLoopbackHostHeader(host) {
+            c.respond(403, json: OpenAIAPI.error("forbidden host header", type: "invalid_request_error"))
+            return
+        }
+        // Allow CORS only for strict loopback browser origins; reject external origins on all methods.
+        if let origin = r.headers["origin"] {
+            guard Self.isLoopbackOrigin(origin) else {
+                c.respond(403, json: OpenAIAPI.error("forbidden origin", type: "invalid_request_error"))
+                return
+            }
+            c.setCORSOrigin(origin)
+        }
         if r.method == "OPTIONS" { c.respondEmpty(204); return }
         switch (r.method, r.path) {
         case ("GET", "/health"), ("GET", "/"):
@@ -475,7 +607,8 @@ public final class LocalHTTPServer: @unchecked Sendable {
         let h = e.hotSessionStats
         var out: [String: Any] = [
             "status": "ok", "model": name, "backend": "swift-metal", "port": boundPort,
-            "layers": e.config.layerSpecs.count, "has_mtp": e.hasMTP, "max_context": e.options.maxContext,
+            "layers": e.config.layerSpecs.count, "has_mtp": e.hasMTP, "supports_vision": e.supportsVision,
+            "max_context": e.options.maxContext,
             "uptime_s": Int(Date().timeIntervalSince(started)), "requests": requestCount,
             "gpu_allocated_gib": Double(e.context.device.currentAllocatedSize) / Double(1 << 30),
             "prefix_cache": [
@@ -503,8 +636,9 @@ public final class LocalHTTPServer: @unchecked Sendable {
         return out
     }
 
-    private func prepare(_ p: ParsedChatRequest, engine e: MistralEngine) -> (prompt: [Int], options: GenerationOptions)? {
+    private func prepare(_ p: ParsedChatRequest, engine e: MistralEngine) throws -> (prompt: MultimodalPrompt, options: GenerationOptions)? {
         guard let tok = e.tokenizer else { return nil }
+        if p.hasImages && !e.supportsVision { throw VisionImageError.visionUnsupported }
         var p = p
         if config.forceGreedy { p.temperature = 0 }
         var o = p.generationOptions(useMTP: config.useMTP, usePrefixCache: config.usePrefixCache)
@@ -512,7 +646,14 @@ public final class LocalHTTPServer: @unchecked Sendable {
             transform(&o)
             if !p.speculative { o.useMTP = false; o.usePLD = false }
         }
-        return (p.promptTokens(tok), o)
+        return (try p.multimodalPrompt(tok, config: e.config), o)
+    }
+
+    /// A 400 message if the prompt doesn't fit the context window. Checked before a stream starts, since a stream has
+    /// already answered 200. Clients look for "prompt is too long" to shorten the conversation.
+    private func promptTooLong(_ prompt: [Int], _ e: MistralEngine) -> String? {
+        let limit = e.options.maxContext - 1   // leave room for one reply token
+        return prompt.count > limit ? "prompt is too long: \(prompt.count) tokens > \(limit) maximum" : nil
     }
 
     private func recordCompletion(_ t: TelemetrySnapshot, toolCalls: [ToolCall]) {
@@ -534,17 +675,32 @@ public final class LocalHTTPServer: @unchecked Sendable {
         let req: ParsedChatRequest
         do { req = try OpenAIAPI.parseRequest(r.body, defaultEffort: config.defaultEffort, defaultMaxTokens: config.defaultMaxTokens) }
         catch { c.respond(400, json: OpenAIAPI.error("\(error)")); return }
-        guard let (e, model) = currentEngine(), let (prompt, o) = prepare(req, engine: e) else {
+        guard let (e, model) = currentEngine() else {
             c.respond(503, json: OpenAIAPI.error("model not loaded")); return
+        }
+        let prepared: (prompt: MultimodalPrompt, options: GenerationOptions)?
+        do { prepared = try prepare(req, engine: e) }
+        catch { c.respond(400, json: OpenAIAPI.error("\(error)")); return }
+        guard let (prompt, o) = prepared else {
+            c.respond(503, json: OpenAIAPI.error("model not loaded")); return
+        }
+        if let message = promptTooLong(prompt.tokens, e) {
+            c.respond(400, json: OpenAIAPI.error(message, code: "context_length_exceeded")); return
         }
         let id = Self.newID("chatcmpl-"), created = Int(Date().timeIntervalSince1970)
         var content = "", reasoning = ""
         var calls: [ToolCall] = []
-        if req.stream { c.startEventStream(); c.write(OpenAIAPI.sse(OpenAIAPI.chunk(id: id, model: model, created: created, role: true))) }
+        var stop = StopSequenceFilter(req.stopSequences)
+        if req.stream {
+            c.startEventStream()
+            c.write(OpenAIAPI.sse(OpenAIAPI.chunk(id: id, model: model, created: created, role: true)))
+            c.startPings(OpenAIAPI.ping, every: config.pingInterval)
+        }
         do {
             var finish = FinishReason.eos
-            let (_, t) = try e.generateTokens(prompt: prompt, options: o, isCancelled: { c.isClosed }) { ev in
-                switch ev {
+            let (_, t) = try e.generateTokens(prompt: prompt, options: o,
+                                              isCancelled: { stop.matched != nil || c.clientGone() }) { event in
+                for ev in stop.filter(event) { switch ev {
                 case .reasoning(let s):
                     if req.stream { c.write(OpenAIAPI.sse(OpenAIAPI.chunk(id: id, model: model, created: created, reasoning: s))) }
                     else { reasoning += s }
@@ -558,8 +714,9 @@ public final class LocalHTTPServer: @unchecked Sendable {
                     calls.append(tc)
                 case .finished(let f, _): finish = f
                 default: break
-                }
+                } }
             }
+            if finish == .cancelled && t.generatedTokens == 0 { return }   // the client left before the reply began
             recordCompletion(t, toolCalls: calls)
             if !calls.isEmpty && finish == .eos { finish = .toolCalls }
             if req.stream {
@@ -584,33 +741,49 @@ public final class LocalHTTPServer: @unchecked Sendable {
         let req: ParsedChatRequest
         do { req = try AnthropicAPI.parseRequest(r.body, defaultEffort: config.defaultEffort, defaultMaxTokens: config.defaultMaxTokens) }
         catch { c.respond(400, json: AnthropicAPI.error("invalid_request_error", "\(error)")); return }
-        guard let (e, defaultModel) = currentEngine(), let (prompt, o) = prepare(req, engine: e) else {
+        guard let (e, defaultModel) = currentEngine() else {
             c.respond(503, json: AnthropicAPI.error("api_error", "model not loaded")); return
         }
+        let prepared: (prompt: MultimodalPrompt, options: GenerationOptions)?
+        do { prepared = try prepare(req, engine: e) }
+        catch { c.respond(400, json: AnthropicAPI.error("invalid_request_error", "\(error)")); return }
+        guard let (prompt, o) = prepared else {
+            c.respond(503, json: AnthropicAPI.error("api_error", "model not loaded")); return
+        }
+        if let message = promptTooLong(prompt.tokens, e) {
+            c.respond(400, json: AnthropicAPI.error("invalid_request_error", message)); return
+        }
         let id = Self.newID("msg_"), model = req.model ?? defaultModel
-        var enc = AnthropicAPI.StreamEncoder(id: id, model: model, inputTokens: prompt.count)
+        var enc = AnthropicAPI.StreamEncoder(id: id, model: model, inputTokens: prompt.tokens.count)
         var content = "", reasoning = ""
         var calls: [ToolCall] = []
-        if req.stream { c.startEventStream(); c.write(enc.start()) }
+        var stop = StopSequenceFilter(req.stopSequences)
+        if req.stream {
+            c.startEventStream()
+            c.write(enc.start())
+            c.startPings(AnthropicAPI.ping, every: config.pingInterval)
+        }
         do {
             var finish = FinishReason.eos
-            let (_, t) = try e.generateTokens(prompt: prompt, options: o, isCancelled: { c.isClosed }) { ev in
-                switch ev {
+            let (_, t) = try e.generateTokens(prompt: prompt, options: o,
+                                              isCancelled: { stop.matched != nil || c.clientGone() }) { event in
+                for ev in stop.filter(event) { switch ev {
                 case .reasoning(let s): if req.stream { c.write(enc.reasoning(s)) } else { reasoning += s }
                 case .content(let s): if req.stream { c.write(enc.text(s)) } else { content += s }
                 case .toolCall(let tc): if req.stream { c.write(enc.toolUse(tc)) }; calls.append(tc)
                 case .finished(let f, _): finish = f
                 default: break
-                }
+                } }
             }
+            if finish == .cancelled && t.generatedTokens == 0 { return }   // the client left before the reply began
             recordCompletion(t, toolCalls: calls)
             if !calls.isEmpty && finish == .eos { finish = .toolCalls }
-            let stop = AnthropicAPI.stopReason(finish)
+            let reason = AnthropicAPI.stopReason(finish)
             if req.stream {
-                c.write(enc.finish(stopReason: stop, outputTokens: t.generatedTokens, cachedTokens: t.cachedPrefixTokens))
+                c.write(enc.finish(stopReason: reason, stopSequence: stop.matched, outputTokens: t.generatedTokens, cachedTokens: t.cachedPrefixTokens))
             } else {
                 c.respond(200, json: AnthropicAPI.message(id: id, model: model, reasoning: reasoning, text: content,
-                                                          toolCalls: calls, stopReason: stop,
+                                                          toolCalls: calls, stopReason: reason, stopSequence: stop.matched,
                                                           inputTokens: t.promptTokens, outputTokens: t.generatedTokens,
                                                           cachedTokens: t.cachedPrefixTokens))
             }
@@ -626,7 +799,8 @@ public final class LocalHTTPServer: @unchecked Sendable {
             guard let (e, _) = currentEngine(), let tok = e.tokenizer else {
                 c.respond(503, json: AnthropicAPI.error("api_error", "model not loaded")); return
             }
-            c.respond(200, json: ["input_tokens": req.promptTokens(tok).count])
+            if req.hasImages && !e.supportsVision { throw VisionImageError.visionUnsupported }
+            c.respond(200, json: ["input_tokens": try req.multimodalPrompt(tok, config: e.config).tokens.count])
         } catch {
             c.respond(400, json: AnthropicAPI.error("invalid_request_error", "\(error)"))
         }

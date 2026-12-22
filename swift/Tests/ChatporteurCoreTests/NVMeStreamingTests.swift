@@ -146,6 +146,15 @@ final class NVMeStreamingTests: XCTestCase {
                                 mode: "affine", bits: 2, groupSize: 64, inputDims: 768, hiddenDims: 4096, segments: [])
         let m = PackedManifest(layers: [3: layer, 5: layer, 7: layer, 9: layer])
         XCTAssertEqual(PackedExperts.planHotSlots(ramBudgetGB: 11, config: cfg, manifest: m, nonStreamedBytes: 8 * GiB), 176)
+        XCTAssertNil(PackedExperts.feasiblePerLayerHotSlots(ramBudgetGB: 10.1, config: cfg, manifest: m,
+            nonStreamedBytes: 8 * GiB, coldSlots: 80, sharedColdSlab: false, headroomBytes: 2 * GiB))
+        XCTAssertNotNil(PackedExperts.feasiblePerLayerHotSlots(ramBudgetGB: 11, config: cfg, manifest: m,
+            nonStreamedBytes: 8 * GiB, coldSlots: 80, sharedColdSlab: false, headroomBytes: 2 * GiB))
+        // A boost may round early layers below the floor; fall back to the exact floor plan
+        // instead of rejecting a budget that can hold 16 slots in every layer.
+        XCTAssertNotNil(PackedExperts.feasiblePerLayerHotSlots(ramBudgetGB: 10.375, config: cfg, manifest: m,
+            nonStreamedBytes: 8 * GiB, coldSlots: 80, sharedColdSlab: false, earlyBoost: 1.5,
+            headroomBytes: 2 * GiB))
     }
 
     // MARK: Engine memory skip + exactness
@@ -203,6 +212,11 @@ final class NVMeStreamingTests: XCTestCase {
         let cold = Self.cfg.numExpertsPerTok * 8
         let bytes = nonStreamed + PackedExperts.defaultHeadroomBytes + moeLayers.count * (20 + cold) * rec
         let gb = Double(bytes) / Double(1 << 30) + 1e-9
+        XCTAssertThrowsError(try MistralEngine.load(reader: reader, config: Self.cfg,
+            options: options(packed: packed, ramBudgetGB: 1), context: TS.ctx)) { error in
+            XCTAssertTrue(error is PackedExperts.InfeasibleRAMBudget)
+        }
+        XCTAssertEqual(reader.copiedBytes, 0)
         let e = try MistralEngine.load(reader: reader, config: Self.cfg, options: options(packed: packed, ramBudgetGB: gb),
                                        context: TS.ctx)
         XCTAssertEqual(e.plannedHotSlots, 20)
@@ -212,5 +226,17 @@ final class NVMeStreamingTests: XCTestCase {
         let fixed = try MistralEngine.load(reader: SafetensorsReader(path: dir), config: Self.cfg,
                                            options: options(packed: packed, hotSlots: 7), context: TS.ctx)
         XCTAssertEqual(fixed.plannedHotSlots, 7)
+    }
+
+    func testKVCacheBytesAndHeadroomScaleForLargeContext() {
+        XCTAssertEqual(EngineOptions().maxContext, 32_768)
+        let cfg = MistralModelConfig() // Nano: 8 full-attention MQA+indexer layers
+        let kv8k = cfg.kvCacheBytes(maxContext: 8_192, includeMTP: false, maxRows: 32)
+        // 8 * (256 + 256 + 128) + 32 = 5152 floats/tok -> 20,608 B/tok
+        XCTAssertEqual(kv8k, 8_192 * 20_608)
+        XCTAssertEqual(PackedExperts.headroomBytes(forKVCacheBytes: kv8k), PackedExperts.defaultHeadroomBytes)
+        let kv128k = cfg.kvCacheBytes(maxContext: 131_072, includeMTP: false, maxRows: 32)
+        XCTAssertGreaterThan(kv128k + (1 << 30), PackedExperts.defaultHeadroomBytes)
+        XCTAssertEqual(PackedExperts.headroomBytes(forKVCacheBytes: kv128k), kv128k + (1 << 30))
     }
 }

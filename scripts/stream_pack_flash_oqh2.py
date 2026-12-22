@@ -29,6 +29,8 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 REPO_ID = "MrKingLollipop/NemoChonk-Flash-422B-A24B-MLX-oQh2"
+# Keep the standalone installer in sync with CheckpointCatalog.swift.
+FLASH_REVISION = "6d6216c972c02ac5249d0a32528d5325f453d226"
 PAGE_SIZE = 4096
 DEAD_BF16_THRESH = 0x3800  # abs(bf16) < 2^-15 = 3.0517578125e-5 -> ClampedReLU2(y) < 1e-15
 PRUNE_MIN_DEAD_FRAC = 0.10
@@ -174,27 +176,25 @@ def hf_download_file(repo_id: str, filename: str, dest: Path, token: Optional[st
     if dest.exists() and dest.stat().st_size > 0:
         return dest
 
+    revision = FLASH_REVISION if repo_id == REPO_ID else "main"
     try:
         from huggingface_hub import hf_hub_download
         # Download directly into temp staging dir (no duplicate cache copy!)
         local_dir = dest.parent
         got = hf_hub_download(
             repo_id=repo_id,
+            revision=revision,
             filename=filename,
             local_dir=str(local_dir),
             token=token,
         )
-        p = Path(got)
-        # Clean hf_hub metadata cache dir so nothing lingers
-        cache_dir = local_dir / ".cache"
-        if cache_dir.exists():
-            shutil.rmtree(cache_dir, ignore_errors=True)
-        return p
+        # The model directory may already contain the user's own .cache.
+        return Path(got)
     except ImportError:
         pass
 
     # Fallback: resumable HTTP stream
-    url = f"https://huggingface.co/{repo_id}/resolve/main/{filename}"
+    url = f"https://huggingface.co/{repo_id}/resolve/{revision}/{filename}"
     tmp = dest.with_suffix(dest.suffix + ".part")
     existing = tmp.stat().st_size if tmp.exists() else 0
     headers = {}
@@ -431,6 +431,28 @@ def save_progress_state(state_path: Path, state: dict) -> None:
     os.replace(tmp, state_path)
 
 
+def prepare_output(out_dir: Path, repo: str, prune: bool) -> None:
+    """Only resume a pack started here with the same weights and options."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stage = out_dir / ".hf_staging"
+    marker = stage / "source.json"
+    source = {"repo": repo, "revision": FLASH_REVISION if repo == REPO_ID else "main", "prune": prune}
+    if stage.is_symlink() or (out_dir / "packed_experts").is_symlink():
+        raise ValueError("Choose a model directory without symlinked staging or expert folders")
+    if marker.is_file():
+        if json.loads(marker.read_text()) != source:
+            raise ValueError("Staged weights or packing options differ. Choose a new --out directory.")
+        return
+    # Allow a pre-downloaded tokenizer and its metadata. Never combine models.
+    allowed = {"tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "chat_template.jinja", ".cache", ".DS_Store"}
+    if any(p.name not in allowed for p in out_dir.iterdir()):
+        raise ValueError("Choose an empty --out directory or one containing only tokenizer files")
+    if shutil.disk_usage(out_dir).free < 110 * 1024**3:
+        raise OSError("Flash preparation requires 110 GiB of free space on the destination volume")
+    stage.mkdir()
+    marker.write_text(json.dumps(source))
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Zero-duplication HF stream-packer for NemoChonk-Flash-422B oQh2")
     ap.add_argument("--out", default="./models/nemochonk-flash-oqh2", help="Output model directory")
@@ -442,9 +464,8 @@ def main() -> None:
     out_dir = Path(args.out).resolve()
     pack_dir = out_dir / "packed_experts"
     stage_dir = out_dir / ".hf_staging"
-    out_dir.mkdir(parents=True, exist_ok=True)
+    prepare_output(out_dir, args.repo, not args.no_prune)
     pack_dir.mkdir(parents=True, exist_ok=True)
-    stage_dir.mkdir(parents=True, exist_ok=True)
 
     # Isolate HF/Xet caches inside stage_dir so zero bytes leak into ~/.cache/huggingface,
     # and enable Xet high-performance mode for maximum download throughput.

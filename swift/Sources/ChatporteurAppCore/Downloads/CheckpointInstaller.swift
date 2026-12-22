@@ -2,7 +2,17 @@ import ChatporteurCore
 import Foundation
 
 extension ChatModel {
-    public var requiredGiB: Int { self == .nano ? 40 : 110 }
+    // Nano's checkpoint is ~36.1 GiB and low-memory Macs need the full
+    // 26.25 GiB expert pack beside it for SSD streaming.
+    public var requiredGiB: Int {
+        requiredGiB(systemMemoryGiB: MemorySampler.systemTotalGiB)
+    }
+    public func requiredGiB(systemMemoryGiB: Double) -> Int {
+        switch self {
+        case .nano: return systemMemoryGiB < 44 ? 67 : 40
+        case .flash: return 110
+        }
+    }
     public var installedGiB: String { self == .nano ? "36.1" : "99.4" }
     var folder: String { self == .nano ? "nemochonk-nano-oq2e" : "nemochonk-flash-oqh2" }
 }

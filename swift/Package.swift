@@ -34,6 +34,8 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("Metal"),
                 .linkedFramework("Accelerate"),
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("ImageIO"),
             ],
             plugins: ["EmbedShadersPlugin"]
         ),

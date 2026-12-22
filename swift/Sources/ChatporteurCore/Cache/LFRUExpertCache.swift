@@ -23,6 +23,14 @@ public struct CacheMetrics: Sendable, Equatable {
         r.residentExperts = a.residentExperts + b.residentExperts; r.slots = a.slots + b.slots
         return r
     }
+
+    public static func - (a: CacheMetrics, b: CacheMetrics) -> CacheMetrics {
+        var r = CacheMetrics()
+        r.hits = a.hits - b.hits; r.misses = a.misses - b.misses; r.promotions = a.promotions - b.promotions
+        r.evictions = a.evictions - b.evictions; r.decays = a.decays - b.decays
+        r.residentExperts = a.residentExperts; r.slots = a.slots
+        return r
+    }
 }
 
 /// Colibri-style LFRU hot-expert tracker (bit-identical decisions to `mf_lfru_*` / `_PyLFRU`).
@@ -81,6 +89,29 @@ public final class LFRUExpertCache: @unchecked Sendable {
     @inline(__always) public func slot(of expert: Int) -> Int {
         guard expert >= 0 && expert < numExperts else { return -1 }
         return Int(expertToSlot[expert])
+    }
+
+    /// Keep true top-k tail experts if resident or already requested by earlier rows.
+    /// Never change an earlier token's routing based on later prompt or draft tokens.
+    func retainAvailableExperts(ids: [Int32], scores: inout [Float], topK: Int, floor: Int, normalize: Bool) {
+        guard floor > 0, floor < topK else { return }
+        var requested = Set<Int32>()
+        for start in stride(from: 0, to: ids.count, by: topK) {
+            var total: Float = 0, kept: Float = 0
+            for i in start..<(start + topK) where scores[i] != 0 {
+                total += scores[i]
+                if i < start + floor {
+                    requested.insert(ids[i])
+                } else if slot(of: Int(ids[i])) < 0 && !requested.contains(ids[i]) {
+                    scores[i] = 0
+                }
+                kept += scores[i]
+            }
+            if normalize && kept > 0 && kept != total {
+                let factor = total / kept
+                for i in start..<(start + topK) { scores[i] *= factor }
+            }
+        }
     }
 
     public func expert(in slot: Int) -> Int {
@@ -149,8 +180,9 @@ public final class LFRUExpertCache: @unchecked Sendable {
             if victim >= 0 {
                 let hs = Self.score(heat: heat[e], last: last[e], clock: clk)
                 if forcePromote {
-                    // During prefill/topic-warming, admit new prompt experts into cold tail slots while still
-                    // protecting ultra-hot global core experts (`heat > 8x` candidate heat).
+                    // During prefill/topic-warming, admit new prompt experts into cold tail slots while protecting
+                    // ultra-hot core experts (`heat > 8x` candidate heat). Because `planResolve` sorts unique
+                    // experts by descending router mass, top-rank experts claim and pin hot slots first.
                     if heat[victim] > max(heat[e], 1) * 8 { continue }
                 } else if !Self.shouldPromote(candidate: hs, resident: bestScore) {
                     continue
@@ -174,6 +206,30 @@ public final class LFRUExpertCache: @unchecked Sendable {
         return AccessResult(slot: outSlot, promoted: outProm, evicted: outEvict)
     }
 
+    /// Fold GPU zero-sync decode hit counts back into LFRU recency, gentle heat, and periodic decay.
+    /// Does not advance `clock` (preserving prefill recency on repeat runs) while counting `steps` toward decay.
+    public func recordResidentHits(_ slotHits: [(slot: Int, hits: UInt32)], steps: Int) {
+        let stepCount = max(1, steps)
+        let clk = clock
+        for (s, rawHits) in slotHits {
+            guard s >= 0 && s < numSlots && rawHits > 0 else { continue }
+            let e = Int(slotToExpert[s])
+            guard e >= 0 && e < numExperts else { continue }
+            // Keep decode-active experts fresh; add gentle +1 heat only for sustained reuse (avoids cache ossification).
+            if rawHits >= 16 {
+                heat[e] = min(0xFFFFFF, heat[e] &+ 1)
+            }
+            last[e] = clk
+        }
+        if decayInterval > 0 {
+            sinceDecay += stepCount
+            while sinceDecay >= decayInterval {
+                sinceDecay -= decayInterval
+                decay()
+            }
+        }
+    }
+
     public var snapshot: CacheMetrics {
         var m = metrics
         m.residentExperts = slotToExpert.prefix(numSlots).filter { $0 >= 0 }.count
@@ -195,6 +251,8 @@ public final class StreamedExpertLayer: @unchecked Sendable {
     /// Live `[numExperts]` Int32 GPU lookup table (`expert -> hotSlot`, or `-1` if cold).
     /// Powers BOTH soft cache-aware routing (`slot >= 0`) AND zero-sync GPU-direct resident-only routing!
     public let slotLUTBuffer: MTLBuffer
+    /// Per-hot-slot atomic hit accumulator written on GPU during zero-sync decode (folded back into LFRU on CPU).
+    public let slotHitsBuffer: MTLBuffer
     private var residentCount = 0
 
     public init(context: MetalContext, streamer: PreadExpertStreamer, layer: Int, hotSlots: Int, coldSlots: Int,
@@ -211,12 +269,36 @@ public final class StreamedExpertLayer: @unchecked Sendable {
         slotLUTBuffer = try context.makeBuffer(length: max(1, lay.numExperts) * 4, label: "slotlut.layer\(layer)")
         let p = slotLUTBuffer.contents().assumingMemoryBound(to: Int32.self)
         for i in 0..<lay.numExperts { p[i] = -1 }
+        slotHitsBuffer = try context.makeBuffer(length: max(1, self.hotSlots) * 4, label: "slothits.layer\(layer)")
+        memset(slotHitsBuffer.contents(), 0, slotHitsBuffer.length)
     }
 
     /// True once the hot tier is populated enough for cache-aware / zero-sync routing (avoids cold-start lock-in).
     public var isCacheWarm: Bool { hotSlots > 0 && residentCount >= max(1, (hotSlots * 4) / 5) }
+    /// Fraction of hot-tier slots currently populated (`0.0...1.0`; `0.0` if `hotSlots == 0`).
+    public var warmFraction: Double { hotSlots > 0 ? min(1.0, Double(residentCount) / Double(hotSlots)) : 0.0 }
 
     public var slotLUTRef: BufferRef { BufferRef(slotLUTBuffer) }
+    public var slotHitsRef: BufferRef { BufferRef(slotHitsBuffer) }
+
+    public func clearSlotHits() {
+        memset(slotHitsBuffer.contents(), 0, slotHitsBuffer.length)
+    }
+
+    /// Read and clear GPU decode hit weights accumulated per hot slot.
+    public func consumeSlotHits() -> [(slot: Int, hits: UInt32)] {
+        guard hotSlots > 0 else { return [] }
+        let p = slotHitsBuffer.contents().assumingMemoryBound(to: UInt32.self)
+        var out: [(Int, UInt32)] = []
+        for s in 0..<hotSlots {
+            let v = p[s]
+            if v > 0 {
+                p[s] = 0
+                out.append((s, v))
+            }
+        }
+        return out
+    }
 
     private func setSlotLUT(_ expert: Int, slot: Int32) {
         guard expert >= 0 && expert < cache.numExperts else { return }
@@ -236,46 +318,103 @@ public final class StreamedExpertLayer: @unchecked Sendable {
         return misses
     }
 
+    /// Upper bound on transient cold staging slots needed for this chunk (empty hot slots always absorb misses first).
+    public func maxColdStagingNeeded(for expertIds: [Int32], scores: [Float]? = nil) -> Int {
+        let misses = coldMissCount(for: expertIds, scores: scores)
+        let emptyHot = max(0, hotSlots - residentCount)
+        return max(0, misses - emptyHot)
+    }
+
     /// Plan LFRU slot assignments & NVMe `pread` jobs without executing I/O yet (enables async overlap with GPU).
     /// Zero-score slots (dynamic top-p) are skipped with zero I/O and zero cache pollution.
+    /// When router `scores` are supplied, experts are ordered and heat-weighted by cumulative router mass so
+    /// high-weight top-rank experts claim hot slots ahead of rank-tail singletons.
     public func planResolve(expertIds: [Int32], scores: [Float]? = nil, forcePromote: Bool = false) throws -> (slots: [Int32], jobs: [PreadExpertStreamer.LoadJob]) {
+        let r = try planResolvePrefetched(expertIds: expertIds, scores: scores, forcePromote: forcePromote,
+                                          prefetchedReady: [:], prefetchedInFlight: [:], coldCap: nil)
+        return (r.slots, r.jobs)
+    }
+
+    /// Extended `planResolve` supporting zero-copy Region B prefetched experts (ready or in-flight) in `SharedColdSlab`.
+    public func planResolvePrefetched(
+        expertIds: [Int32], scores: [Float]? = nil, forcePromote: Bool = false,
+        prefetchedReady: [Int: Int], prefetchedInFlight: [Int: Int], coldCap: Int?
+    ) throws -> (slots: [Int32], jobs: [PreadExpertStreamer.LoadJob], deferredPromotes: [(expert: Int, hotSlot: Int, coldSlot: Int)]) {
         var unique: [Int] = []
-        var counts: [UInt32] = []
+        var occ: [UInt32] = []
+        var weightSum: [Float] = []
         var idxOf: [Int: Int] = [:]
+        var activeSlots = 0
+        var totalScore: Float = 0
         for (i, raw) in expertIds.enumerated() {
-            if let sc = scores, i < sc.count, sc[i] == 0 { continue }
+            let sVal: Float
+            if let sc = scores, i < sc.count {
+                sVal = sc[i]
+                if sVal == 0 { continue }
+            } else {
+                sVal = 1.0
+            }
             let e = Int(raw)
             guard e >= 0 else { continue }
+            activeSlots += 1
+            totalScore += abs(sVal)
             if let ui = idxOf[e] {
-                counts[ui] &+= 1
+                occ[ui] &+= 1
+                weightSum[ui] += abs(sVal)
             } else {
                 idxOf[e] = unique.count
                 unique.append(e)
-                counts.append(1)
+                occ.append(1)
+                weightSum.append(abs(sVal))
             }
         }
-        guard !unique.isEmpty else { return (Array(repeating: 0, count: expertIds.count), []) }
-        let res = cache.access(unique, counts: counts, forcePromote: forcePromote)
+        guard !unique.isEmpty else { return (Array(repeating: 0, count: expertIds.count), [], []) }
+        let orderedUnique: [Int]
+        let counts: [UInt32]
+        if scores != nil && activeSlots > 0 && totalScore > 0 {
+            let order = (0..<unique.count).sorted { a, b in
+                if weightSum[a] != weightSum[b] { return weightSum[a] > weightSum[b] }
+                if occ[a] != occ[b] { return occ[a] > occ[b] }
+                return a < b
+            }
+            orderedUnique = order.map { unique[$0] }
+            counts = order.map { occ[$0] }
+        } else {
+            orderedUnique = unique
+            counts = occ
+        }
+        let res = cache.access(orderedUnique, counts: counts, forcePromote: forcePromote)
         var mapping: [Int: Int32] = [:]
         var jobs: [PreadExpertStreamer.LoadJob] = []
+        var deferredPromotes: [(expert: Int, hotSlot: Int, coldSlot: Int)] = []
         var cold = 0
         let useShared = sharedColdSlab != nil
-        for (i, e) in unique.enumerated() {
+        let effectiveColdCap = coldCap ?? coldSlots
+        for (i, e) in orderedUnique.enumerated() {
             if res.slot[i] >= 0 {
                 mapping[e] = res.slot[i]
             } else if res.promoted[i] >= 0 {
                 let s = Int(res.promoted[i])
                 mapping[e] = Int32(s)
-                jobs.append(.init(expert: e, slot: s, isCold: false))
+                if let pfSlot = prefetchedReady[e], let cs = sharedColdSlab {
+                    let len = slab.layout.readBytes(expert: e)
+                    memcpy(slab.pointer(slot: s), cs.pointer(slot: pfSlot), len)
+                } else if let pfSlot = prefetchedInFlight[e], useShared {
+                    deferredPromotes.append((expert: e, hotSlot: s, coldSlot: pfSlot))
+                } else {
+                    jobs.append(.init(expert: e, slot: s, isCold: false))
+                }
                 if res.evicted[i] >= 0 {
                     setSlotLUT(Int(res.evicted[i]), slot: -1)
                 } else {
                     residentCount += 1
                 }
                 setSlotLUT(e, slot: Int32(s))
+            } else if let pfSlot = prefetchedReady[e] ?? prefetchedInFlight[e], useShared {
+                mapping[e] = Int32(hotSlots + pfSlot)
             } else {
-                guard cold < coldSlots else {
-                    throw SafetensorsError.io("layer \(layerIdx): more cold misses than \(coldSlots) staging slots")
+                guard cold < effectiveColdCap else {
+                    throw SafetensorsError.io("layer \(layerIdx): more cold misses than \(effectiveColdCap) staging slots")
                 }
                 let globalSlot = hotSlots + cold
                 mapping[e] = Int32(globalSlot)
@@ -287,7 +426,146 @@ public final class StreamedExpertLayer: @unchecked Sendable {
             if let sc = scores, i < sc.count, sc[i] == 0 { return 0 }
             return raw >= 0 ? (mapping[Int(raw)] ?? 0) : 0
         }
-        return (mapped, jobs)
+        return (mapped, jobs, deferredPromotes)
+    }
+
+    /// One wave of a multi-wave prefill plan (`planResolveWaves`).
+    /// - `slots`: length `expertIds.count` (`T * K`); holds the valid hot/cold slab slot for each `(t, k)` handled
+    ///   in this wave and `-1` for every `(t, k)` handled in another wave (or inactive with `score == 0`).
+    /// - `jobs`: SSD reads required before executing this wave (targeting hot slab and/or cold staging slab).
+    public struct PrefillWave: Sendable {
+        public let slots: [Int32]
+        public let jobs: [PreadExpertStreamer.LoadJob]
+        public init(slots: [Int32], jobs: [PreadExpertStreamer.LoadJob]) {
+            self.slots = slots
+            self.jobs = jobs
+        }
+    }
+
+    /// Plan wave-batched LFRU resolutions for a large chunk (`T * K`) even when cold misses exceed `coldSlots`.
+    /// - LFRU `cache.access(...)` runs exactly once for the whole chunk so heat/recency/hit/miss accounting is never
+    ///   double-counted across waves, and every active `(t, k)` (`score != 0 && expert >= 0`) appears in EXACTLY ONE
+    ///   wave (100% bit-exact).
+    /// - Wave 0 carries all hot hits, hot promotions (empty hot slots & valid evictions), and up to `coldSlots` cold misses.
+    /// - Remaining unique cold misses are sorted by ascending `expertId` (ascending LBA order) and partitioned into
+    ///   waves of size `<= coldSlots`; Wave `w >= 1` carries ONLY wave `w`'s cold misses (`-1` everywhere else).
+    /// - Always returns at least one wave (Wave 0).
+    public func planResolveWaves(
+        expertIds: [Int32],
+        scores: [Float]? = nil,
+        forcePromote: Bool = false
+    ) -> [PrefillWave] {
+        var unique: [Int] = []
+        var occ: [UInt32] = []
+        var weightSum: [Float] = []
+        var idxOf: [Int: Int] = [:]
+        var activeSlots = 0
+        var totalScore: Float = 0
+        for (i, raw) in expertIds.enumerated() {
+            let sVal: Float
+            if let sc = scores, i < sc.count {
+                sVal = sc[i]
+                if sVal == 0 { continue }
+            } else {
+                sVal = 1.0
+            }
+            let e = Int(raw)
+            guard e >= 0 && e < cache.numExperts else { continue }
+            activeSlots += 1
+            totalScore += abs(sVal)
+            if let ui = idxOf[e] {
+                occ[ui] &+= 1
+                weightSum[ui] += abs(sVal)
+            } else {
+                idxOf[e] = unique.count
+                unique.append(e)
+                occ.append(1)
+                weightSum.append(abs(sVal))
+            }
+        }
+        guard !unique.isEmpty else {
+            return [PrefillWave(slots: Array(repeating: -1, count: expertIds.count), jobs: [])]
+        }
+        let orderedUnique: [Int]
+        let counts: [UInt32]
+        if scores != nil && activeSlots > 0 && totalScore > 0 {
+            let order = (0..<unique.count).sorted { a, b in
+                if weightSum[a] != weightSum[b] { return weightSum[a] > weightSum[b] }
+                if occ[a] != occ[b] { return occ[a] > occ[b] }
+                return a < b
+            }
+            orderedUnique = order.map { unique[$0] }
+            counts = order.map { occ[$0] }
+        } else {
+            orderedUnique = unique
+            counts = occ
+        }
+
+        let res = cache.access(orderedUnique, counts: counts, forcePromote: forcePromote)
+        var hotMapping: [Int: Int32] = [:]
+        hotMapping.reserveCapacity(orderedUnique.count)
+        var hotJobs: [PreadExpertStreamer.LoadJob] = []
+        var coldMisses: [Int] = []
+        for (i, e) in orderedUnique.enumerated() {
+            if res.slot[i] >= 0 {
+                hotMapping[e] = res.slot[i]
+            } else if res.promoted[i] >= 0 {
+                let s = Int(res.promoted[i])
+                hotMapping[e] = Int32(s)
+                hotJobs.append(.init(expert: e, slot: s, isCold: false))
+                if res.evicted[i] >= 0 {
+                    setSlotLUT(Int(res.evicted[i]), slot: -1)
+                } else {
+                    residentCount += 1
+                }
+                setSlotLUT(e, slot: Int32(s))
+            } else {
+                coldMisses.append(e)
+            }
+        }
+
+        if coldMisses.count > 1 { coldMisses.sort() }
+
+        let useShared = sharedColdSlab != nil
+        let waveCap = max(1, coldSlots)
+        let numWaves = max(1, (coldMisses.count + waveCap - 1) / waveCap)
+        var waves: [PrefillWave] = []
+        waves.reserveCapacity(numWaves)
+
+        for w in 0..<numWaves {
+            let start = w * waveCap
+            let end = min(coldMisses.count, start + waveCap)
+            var waveMapping: [Int: Int32]
+            var waveJobs: [PreadExpertStreamer.LoadJob]
+            if w == 0 {
+                waveMapping = hotMapping
+                waveJobs = hotJobs
+            } else {
+                waveMapping = [:]
+                waveJobs = []
+            }
+            if start < end {
+                waveMapping.reserveCapacity(waveMapping.count + (end - start))
+                waveJobs.reserveCapacity(waveJobs.count + (end - start))
+                for idx in start..<end {
+                    let coldIdx = idx - start
+                    let e = coldMisses[idx]
+                    let globalSlot = hotSlots + coldIdx
+                    waveMapping[e] = Int32(globalSlot)
+                    waveJobs.append(.init(expert: e, slot: useShared ? coldIdx : globalSlot, isCold: useShared))
+                }
+            }
+            var waveSlots = [Int32](repeating: -1, count: expertIds.count)
+            for (i, raw) in expertIds.enumerated() {
+                if let sc = scores, i < sc.count, sc[i] == 0 { continue }
+                let e = Int(raw)
+                if e >= 0, let mapped = waveMapping[e] {
+                    waveSlots[i] = mapped
+                }
+            }
+            waves.append(PrefillWave(slots: waveSlots, jobs: waveJobs))
+        }
+        return waves
     }
 
     /// Map routed expert ids to slab slots, streaming every miss synchronously.

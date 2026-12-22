@@ -109,8 +109,9 @@ public final class SeamAwareNgramDrafter: @unchecked Sendable {
 
 /// Cost-aware PLD block sizing. Verify cost grows linearly with 4-row weight passes (T = 4 / 8 / 16 / 32 measured at
 /// ~38 / 73 / 142 / 284 ms on the 95B), so wide blocks only pay off on near-verbatim copies: escalate 3 -> 7 -> 15 -> 31
-/// drafts only after consecutive *fully accepted* PLD rounds (plus the mlxfast seam rule for long fresh matches).
-/// With MTP available a weak (short) match is left to MTP.
+/// drafts on consecutive *fully accepted* PLD rounds, and on an unbroken copy span (`copySpansBroken == 0`) with a
+/// long match and seam runway open directly at 7 (`n >= 16, run >= 9`), 15 (`n >= 16, run >= 64`), or 31
+/// (`n >= 32, run >= 64`). With MTP available a weak (short) match is left to MTP.
 struct PLDController {
     var streak = 0
     var copySpansBroken = 0
@@ -119,8 +120,8 @@ struct PLDController {
     func cap(for p: SeamAwareNgramDrafter.Proposal, limit: Int, mtpAvailable: Bool) -> Int {
         let n = p.matchLength, run = p.seamRunway
         var c: Int
-        if streak >= 3 && n >= 8 && run >= 33 { c = 31 }
-        else if streak >= 2 && n >= 8 && run >= 17 { c = 15 }
+        if (streak >= 3 && n >= 8 && run >= 33) || (copySpansBroken == 0 && n >= 32 && run >= 64) { c = 31 }
+        else if (streak >= 2 && n >= 8 && run >= 17) || (copySpansBroken == 0 && n >= 16 && run >= 64) { c = 15 }
         else if streak >= 1 || (copySpansBroken == 0 && n >= 16 && run >= 9) { c = 7 }
         else if n >= (mtpAvailable ? 6 : 4) { c = 3 }
         else { c = mtpAvailable ? 0 : 3 }
@@ -131,7 +132,7 @@ struct PLDController {
         if drafted >= 3 && accepted == drafted {
             streak = min(streak + 1, 4)
         } else {
-            if streak > 0 { copySpansBroken += 1 }
+            if streak > 0 || drafted >= 7 { copySpansBroken += 1 }
             streak = 0
         }
     }

@@ -3,6 +3,7 @@ import SwiftUI
 
 struct RootView: View {
     @Environment(AppState.self) private var state
+    @State private var isDropTargeted = false
 
     var body: some View {
         @Bindable var downloads = state.downloads
@@ -13,12 +14,38 @@ struct RootView: View {
                 .clipped()
             VRule().opacity(state.isSidebarVisible ? 1 : 0).frame(width: state.isSidebarVisible ? 1 : 0)
 
-            VStack(spacing: 0) {
-                StatusChromeRow()
-                HRule()
-                TranscriptView()
-                if let err = state.errorBanner { ErrorBanner(message: err) { state.errorBanner = nil } }
-                PromptComposerView()
+            ZStack {
+                VStack(spacing: 0) {
+                    StatusChromeRow()
+                    HRule()
+                    TranscriptView()
+                    if let err = state.errorBanner { ErrorBanner(message: err) { state.errorBanner = nil } }
+                    PromptComposerView()
+                }
+                if isDropTargeted && state.supportsVision {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(Theme.ember.opacity(0.08))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(Theme.ember.opacity(0.65), style: StrokeStyle(lineWidth: 2, dash: [7, 5]))
+                        )
+                        .overlay {
+                            VStack(spacing: 8) {
+                                Image(systemName: "photo.badge.plus")
+                                    .font(.system(size: 32, weight: .medium))
+                                    .foregroundStyle(Theme.ember)
+                                Text("Drop image to attach")
+                                    .font(.system(size: 14, weight: .semibold))
+                            }
+                            .padding(20)
+                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                        }
+                        .padding(16)
+                        .allowsHitTesting(false)
+                }
+            }
+            .onDrop(of: ImageAttachmentActions.dropTypes, isTargeted: $isDropTargeted) { providers in
+                ImageAttachmentActions.handleDrop(providers: providers, into: state)
             }
             .frame(minWidth: 460, maxWidth: .infinity)
 

@@ -150,6 +150,12 @@ public final class SafetensorsReader: @unchecked Sendable {
 
     public let directory: String
     public private(set) var tensors: [String: TensorInfo] = [:]
+    /// Header metadata of skipped vision/projector tensors (recorded with zero RAM/GPU allocation so
+    /// `PixtralVisionEncoder` can stream them on demand via `pread` without pinning 3.11 GiB in unified RAM).
+    public private(set) var visionTensors: [String: TensorInfo] = [:]
+    private var visionShardPaths: [String: String] = [:]
+    private let visionFDLock = NSLock()
+    private var visionFDs: [String: Int32] = [:]
     public private(set) var shards: [String: MappedShard] = [:]
     public private(set) var skippedTensorCount = 0
     public private(set) var skippedBytes = 0
@@ -204,6 +210,12 @@ public final class SafetensorsReader: @unchecked Sendable {
                 if skipVision && Self.visionPrefixes.contains(where: { rawName.hasPrefix($0) }) {
                     skippedTensorCount += 1
                     skippedBytes += offs[1] - offs[0]
+                    let vInfo = TensorInfo(name: rawName, dtype: dtype, shape: shape, shard: shardName,
+                                           fileOffset: shard.dataStart + offs[0], byteCount: offs[1] - offs[0])
+                    if vInfo.fileOffset + vInfo.byteCount <= shard.fileLength {
+                        visionTensors[rawName] = vInfo
+                        visionShardPaths[shardName] = file
+                    }
                     continue
                 }
                 var name = rawName
@@ -408,6 +420,61 @@ public final class SafetensorsReader: @unchecked Sendable {
     /// Zero-copy buffers over every shard (forces creation).
     public func allBuffers(context: MetalContext) throws -> [MTLBuffer] {
         try shards.values.map { try $0.buffer(context: context) }
+    }
+
+    deinit {
+        for fd in visionFDs.values where fd >= 0 { Darwin.close(fd) }
+    }
+
+    /// True if skipped vision/projector tensors were recorded in the checkpoint headers.
+    public var hasVisionTensors: Bool { !visionTensors.isEmpty }
+
+    /// Look up header metadata for a vision/projector tensor (checks both `visionTensors` and `tensors`).
+    public func visionInfo(_ name: String) -> TensorInfo? {
+        visionTensors[name] ?? tensors[name]
+    }
+
+    /// Read a vision/projector tensor directly from its safetensors shard via `pread` (zero wired-RAM overhead).
+    public func readVisionTensor(_ name: String, into dst: UnsafeMutableRawPointer) throws {
+        guard let t = visionInfo(name) else { throw SafetensorsError.missingTensor(name) }
+        if let shard = shards[t.shard] {
+            try shard.read(into: dst, offset: t.fileOffset, count: t.byteCount)
+            return
+        }
+        guard let path = visionShardPaths[t.shard] else {
+            throw SafetensorsError.io("vision shard \(t.shard) path unavailable")
+        }
+        let fd: Int32 = try visionFDLock.withLock {
+            if let existing = visionFDs[t.shard] { return existing }
+            let opened = Darwin.open(path, O_RDONLY)
+            guard opened >= 0 else {
+                throw SafetensorsError.io("open \(path): \(String(cString: strerror(errno)))")
+            }
+            visionFDs[t.shard] = opened
+            return opened
+        }
+        var done = 0
+        while done < t.byteCount {
+            let n = Darwin.pread(fd, dst + done, t.byteCount - done, off_t(t.fileOffset + done))
+            if n < 0 && errno == EINTR { continue }
+            guard n > 0 else {
+                throw SafetensorsError.io("pread \(path) @\(t.fileOffset + done): \(n < 0 ? String(cString: strerror(errno)) : "EOF")")
+            }
+            done += n
+        }
+    }
+
+    /// Decode a small 1-D vision norm tensor to `[Float]` via `pread`.
+    public func readVisionFloats(_ name: String) throws -> [Float] {
+        guard let t = visionInfo(name) else { throw SafetensorsError.missingTensor(name) }
+        var raw = Data(count: t.byteCount)
+        try raw.withUnsafeMutableBytes { ptr in
+            guard let base = ptr.baseAddress else { return }
+            try readVisionTensor(name, into: base)
+        }
+        return try raw.withUnsafeBytes { ptr in
+            try decodeFloats(ptr.baseAddress!, count: t.elementCount, dtype: t.dtype, name: name)
+        }
     }
 }
 

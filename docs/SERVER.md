@@ -1,12 +1,21 @@
 # Local API
 
-[Quick start](../README.md#try-it) · [MLX browser chat](MLX.md)
+[Quick start](../README.md#try-it) · [Runtime design](DESIGN.md) · [Benchmarks](BENCHMARKS.md)
 
 ## From the app
 
-Load [Nano](../README.md#chat-with-nano) or [Flash](../README.md#chat-with-flash), then expand **Local API server** in the inspector. The app enables
-it by default and shares the loaded model with chat. It prefers port `8766`
-and can choose a nearby port if that one is busy. Use the address shown in the app.
+Load [Nano](../README.md#chat-with-nano) or [Flash](../README.md#chat-with-flash).
+Expand **Inspector → Local API server** and turn on **Serve OpenAI & Anthropic API**.
+The app leaves the API off on a fresh install and remembers your preference on upgrades.
+Chat and the API share the loaded weights. The app prefers port `8766` and picks a
+nearby port if needed. Use the address shown in the inspector.
+
+The app listens on `127.0.0.1` and accepts browser requests only from loopback origins.
+Other local programs can send requests without a key. Turn it off when you don't need it.
+
+For Claude Code, click **Copy Claude Code** in the inspector to copy the
+launch command (`ANTHROPIC_BASE_URL=http://127.0.0.1:8766 ANTHROPIC_API_KEY=local claude`,
+adjusted for the active port).
 
 ## From the terminal
 
@@ -19,17 +28,21 @@ swift/.build/release/chatporteur-swift serve models/nemochonk-nano-oq2e \
   --host 127.0.0.1 --port 8766
 ```
 
-For Flash, pass the packed expert directory explicitly to `serve`. The standalone
-server uses its own cache settings, so its speed may differ from the CLI benchmark.
+For Flash, `serve` auto-detects an embedded `packed_experts/manifest.json`
+(and still accepts `--packed-experts` to override the path). It also supports
+`--ram-budget <GB>`, `--early-boost <F>`, and `--flash-turbo` (experimental
+approximate mode) to match `generate`.
 
 ```bash
 swift/.build/release/chatporteur-swift serve models/nemochonk-flash-oqh2 \
-  --packed-experts models/nemochonk-flash-oqh2/packed_experts \
+  --ram-budget 32 --early-boost 1.5 \
   --max-context 16384 --host 127.0.0.1 --port 8766
 ```
 
-Wait for the listening message. Use Ctrl-C to stop the server. Keep the listener
-on loopback. The server does not require an API key.
+Wait for the listening message. Use Ctrl-C to stop the server. The server binds
+to loopback by default, rejects non-loopback `Host` headers (DNS-rebinding
+protection), and only sends CORS headers for localhost origins. It does not
+require an API key.
 
 ## Send a request
 
@@ -67,7 +80,30 @@ curl -sS "$base/v1/messages" \
 ```
 
 The Swift server also implements `POST /v1/messages/count_tokens`. Both chat
-formats support streaming and tool-call messages. A client decides which tools
-to run and sends back the results. See the [wire formats](../swift/Sources/ChatporteurCore/Server/APIProtocol.swift)
+formats support streaming, tool-call messages, and image inputs on Nano (OpenAI
+`image_url` data URIs or public `http(s)` URLs, and Anthropic `image` `base64`
+or `url` blocks; Flash is text-only and returns HTTP 400 for image requests).
+Images over 20 MB, 100 megapixels or 32,768 pixels per side are rejected. A
+client decides which tools to run and sends back the results. See the
+[wire formats](../swift/Sources/ChatporteurCore/Server/APIProtocol.swift)
 and [request tests](../swift/Tests/ChatporteurAppTests/ServerProtocolTests.swift)
 for the supported fields.
+
+### Request behavior
+
+These apply to the local API server.
+
+- **Stop sequences.** `stop` and `stop_sequences` end the visible answer just
+  before the first match. Reasoning and tool calls are not searched.
+- **Tool choice.** `required`/`any` and a named tool make the reply start with
+  a tool call, so the model skips reasoning. Naming a tool that isn't in the
+  request returns HTTP 400. So does requiring one of Anthropic's own server
+  tools, such as `web_search`, which can't run here.
+- **Long prompts.** A prompt that doesn't fit the context window returns HTTP
+  400 with `prompt is too long`. While a prompt is being read, a streaming
+  response sends a ping about every 10 seconds.
+- **Disconnects.** When a client disconnects, its request stops, even while the
+  prompt is still being read. The next request with the same prompt continues
+  from the part already read.
+- **Control tokens.** Text such as `[INST]` or `</s>` in a message, file or tool
+  result is passed to the model as plain text.

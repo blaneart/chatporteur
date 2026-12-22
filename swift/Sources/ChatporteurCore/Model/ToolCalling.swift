@@ -404,12 +404,7 @@ public struct MistralOutputParser: Sendable {
                 let take = String(buffer.dropLast(keep))
                 if state == .name { name += take } else { callIDText += take }
                 buffer = String(buffer.suffix(keep))
-                // A JSON-array style call (`[TOOL_CALLS][{"name": …, "arguments": …}]`) never sees [ARGS]; it is
-                // resolved in `finish()`. A literal "[TOOL_CALLS]" inside prose followed by text is rare; if a name
-                // grows absurdly long, give it back as content.
-                if state == .name, name.count > 512, !name.hasPrefix("["), !name.hasPrefix("{") {
-                    out.append(.content(Self.toolCalls + name)); name = ""; state = .content
-                }
+                if state == .name, let text = giveBackOverlongName() { out.append(text) }
                 return out
             case .args:
                 if !scanArgs(&out) { return out }
@@ -418,11 +413,31 @@ public struct MistralOutputParser: Sendable {
         return out
     }
 
-    /// Feed one sampled token: special tool / think tokens (skipped by `StreamDecoder`) contribute their literal tag,
-    /// every other token its decoded text delta.
+    /// Feed one sampled token. Only the real tool / think tokens (skipped by `StreamDecoder`) act as tags. Ordinary
+    /// tokens that spell out `[TOOL_CALLS]`, e.g. when quoting a file, stay text and never start a call.
     public mutating func push(token id: Int, text: String, tokenizer: TekkenTokenizer) -> [Piece] {
         if let tag = tokenizer.parserSpecialIds[id] { return push(tag) }
-        return text.isEmpty ? [] : push(text)
+        return text.isEmpty ? [] : pushText(text)
+    }
+
+    private mutating func pushText(_ text: String) -> [Piece] {
+        switch state {
+        case .content: return [.content(text)]
+        case .think: return [.reasoning(text)]
+        case .name:
+            name += text
+            return giveBackOverlongName().map { [$0] } ?? []
+        case .callID: callIDText += text; return []
+        case .args:
+            let first = text.first { !$0.isWhitespace }
+            guard started || first == "{" || first == "[" else { argText += text; return [] }
+            buffer += text
+            var out: [Piece] = []
+            _ = scanArgs(&out)
+            // Whatever follows the closing brace is content again.
+            if state == .content, !buffer.isEmpty { out.append(.content(buffer)); buffer = "" }
+            return out
+        }
     }
 
     public mutating func finish() -> [Piece] {
@@ -448,6 +463,14 @@ public struct MistralOutputParser: Sendable {
     }
 
     // MARK: internals
+
+    /// A JSON-array style call (`[TOOL_CALLS][{"name": …, "arguments": …}]`) never sees [ARGS]; it is resolved in
+    /// `finish()`. Any other name that grows absurdly long was prose: give it back as content.
+    private mutating func giveBackOverlongName() -> Piece? {
+        guard name.count > 512, !name.hasPrefix("["), !name.hasPrefix("{") else { return nil }
+        defer { name = ""; state = .content }
+        return .content(Self.toolCalls + name)
+    }
 
     private func firstTag(_ tags: [String]) -> (Range<String.Index>, String)? {
         var best: (Range<String.Index>, String)?

@@ -158,7 +158,7 @@ struct MessageRow: View, Equatable {
 
     var body: some View {
         if message.role == .user {
-            UserBubble(text: message.content)
+            UserBubble(text: message.content, attachments: message.attachments)
         } else {
             AssistantTurnView(message: message, isStreaming: isStreaming, isLast: isLast)
         }
@@ -166,18 +166,91 @@ struct MessageRow: View, Equatable {
 }
 
 struct UserBubble: View {
+    @Environment(AppState.self) private var state
     let text: String
+    let attachments: [ImageAttachment]
+    @State private var previewAttachment: ImageAttachment?
 
     var body: some View {
         HStack {
             Spacer(minLength: 80)
-            Text(text)
-                .font(.system(size: 14))
-                .lineSpacing(2)
-                .textSelection(.enabled)
-                .padding(.horizontal, 15).padding(.vertical, 10)
-                .background(UnevenRoundedRectangle(topLeadingRadius: 12, bottomLeadingRadius: 12, bottomTrailingRadius: 2, topTrailingRadius: 12).fill(Theme.soft))
+            VStack(alignment: .trailing, spacing: 8) {
+                if !attachments.isEmpty {
+                    HStack(spacing: 8) {
+                        ForEach(attachments) { a in
+                            let url = state.attachmentURL(for: a)
+                            Button { previewAttachment = a } label: {
+                                AttachmentThumbnail(url: url, width: a.width, height: a.height)
+                            }
+                            .buttonStyle(.plain)
+                            .help("\(a.displayName ?? "Image") · \(a.width)×\(a.height)")
+                        }
+                    }
+                }
+                if !text.isEmpty {
+                    Text(text)
+                        .font(.system(size: 14))
+                        .lineSpacing(2)
+                        .textSelection(.enabled)
+                        .padding(.horizontal, 15).padding(.vertical, 10)
+                        .background(UnevenRoundedRectangle(topLeadingRadius: 12, bottomLeadingRadius: 12, bottomTrailingRadius: 2, topTrailingRadius: 12).fill(Theme.soft))
+                }
+            }
         }
+        .sheet(item: $previewAttachment) { a in
+            ImagePreviewSheet(url: state.attachmentURL(for: a), attachment: a)
+        }
+    }
+}
+
+private struct AttachmentThumbnail: View {
+    let url: URL
+    let width: Int
+    let height: Int
+
+    var body: some View {
+        Group {
+            if let img = NSImage(contentsOf: url) {
+                Image(nsImage: img)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                ZStack {
+                    Theme.soft
+                    Image(systemName: "photo").foregroundStyle(.secondary)
+                }
+            }
+        }
+        .frame(width: 128, height: 96)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.separator))
+    }
+}
+
+private struct ImagePreviewSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let url: URL
+    let attachment: ImageAttachment
+
+    var body: some View {
+        VStack(spacing: 12) {
+            HStack {
+                Text(attachment.displayName ?? "Image").font(.headline)
+                Text("\(attachment.width)×\(attachment.height)")
+                    .font(.system(size: 12, design: .monospaced)).foregroundStyle(.secondary)
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            if let img = NSImage(contentsOf: url) {
+                Image(nsImage: img)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: 760, maxHeight: 560)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+        }
+        .padding(18)
+        .frame(minWidth: 420, minHeight: 320)
     }
 }
 
@@ -209,7 +282,8 @@ struct AssistantTurnView: View {
                                 autoCollapse: state.autoCollapseReasoning)
             }
             if message.content.isEmpty && message.reasoning.isEmpty && isStreaming {
-                ThinkingIndicator(label: "Thinking…")
+                let prevHasImages = state.selectedConversation?.messages.last(where: { $0.role == .user })?.attachments.isEmpty == false
+                ThinkingIndicator(label: prevHasImages ? "Encoding image…" : "Thinking…")
             } else if !message.content.isEmpty {
                 MarkdownContentView(text: message.content)
             }

@@ -59,9 +59,17 @@ private struct ModelDownloadCard: View {
                     .padding(.horizontal, 8).padding(.vertical, 4)
                     .background(Theme.selection, in: Capsule())
             }
-            Text(model == .nano ? "Runs in unified memory." : "Automatically packs experts for streaming from SSD.")
-            Text("\(model.installedGiB) GiB on disk · Allow \(model.requiredGiB) GiB free")
+            Text(model == .nano
+                 ? (state.nanoFitsResident ? "Runs in unified memory." : "Runs via SSD expert streaming on this Mac. Full expert packing needs about 26.25 GiB in addition to the checkpoint.")
+                 : "Automatically packs experts for streaming from SSD.")
+            Text("\(model.installedGiB) GiB checkpoint · Allow \(model.requiredGiB(systemMemoryGiB: state.systemMemoryGiB)) GiB free")
                 .font(.callout).foregroundStyle(.secondary)
+            if let guidance = state.memoryGuidance(for: model) {
+                Label(guidance.message, systemImage: guidance.isWarning ? "exclamationmark.triangle" : "info.circle")
+                    .font(.callout)
+                    .foregroundStyle(guidance.isWarning ? Color.orange : Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if let error = downloads.errors[model] {
                 Label(error, systemImage: "exclamationmark.triangle")
                     .font(.callout).foregroundStyle(.red).textSelection(.enabled)
