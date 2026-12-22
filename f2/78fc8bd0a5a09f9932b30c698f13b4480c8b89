@@ -1,0 +1,60 @@
+swift/Sources/ChatporteurCore/Model/MistralEngine.swift
+  s_1637c91566e34f::t_69b6498c1f5b91 54,56-57,477-478,562-563,595-597,1270-1274,1303,1306-1308,1330-1332,1340,1344,1544,3901,4811-4815,4817-4829,4862-4863
+swift/Sources/ChatporteurCore/IO/CheckpointIdentity.swift
+  s_1637c91566e34f::t_144b8fdb33734a 32-36,42-45,58-62,80-89,93-94,96,108-111,136,139-140,142-143,145-154,157,252-253,258-260,279-281,284,289,301-308,356,359,363-367
+swift/Sources/ChatporteurCore/IO/SafetensorsReader.swift
+  s_1637c91566e34f::t_b79ef4d052f282 150-152,214,230-233,256
+swift/Tests/ChatporteurAppTests/Fixtures.swift
+  s_1637c91566e34f::t_33f3a8fa9dd170 2,8-14
+docs/DESIGN.md
+  s_1637c91566e34f::t_13eba747ebcc5d 75-85,172-178,184-187
+swift/Tests/ChatporteurCoreTests/FlashOqh2Tests.swift
+  s_1637c91566e34f::t_4365fd4f8dce46 663-695
+swift/Sources/ChatporteurCore/IO/PackedExpertsLayout.swift
+  s_1637c91566e34f::t_e6a7a4b9a22ca7 402-413,528-529,534-549,573,577-579,587-591,596,598-599,601-605,611,643,651-670,672-673
+swift/Sources/ChatporteurCore/Cache/HotSessionCache.swift
+  s_1637c91566e34f::t_05f833801a0f4f 87-94,117
+swift/Sources/ChatporteurCLI/main.swift
+  s_1637c91566e34f::t_7e37f5b1625ff3 1115,1360
+  s_1637c91566e34f::t_42414e1daf1cbf 1627-1629
+swift/Sources/ChatporteurCore/IO/PackValidation.swift
+  s_1637c91566e34f::t_e1b22f50cb59b1 1-167
+swift/Sources/ChatporteurAppCore/InferenceClient.swift
+  s_1637c91566e34f::t_a5356111e165a6 484
+swift/Tests/ChatporteurCoreTests/NVMeStreamingTests.swift
+  s_1637c91566e34f::t_6761bdf96902a0 301-302,309-315,363-535
+swift/Sources/ChatporteurCLI/Quality.swift
+  s_1637c91566e34f::t_4d442e523c86b9 41
+swift/Tests/ChatporteurCoreTests/HotSessionTests.swift
+  s_1637c91566e34f::t_436cdcd3046ab1 757,848,918-973,1077-1129,1202-1205,1399-1451
+swift/Sources/ChatporteurCLI/HTTPServer.swift
+  s_1637c91566e34f::t_90faa28bdc75af 43,79,106
+swift/Sources/ChatporteurCore/Cache/DiskSessionStore.swift
+  s_1637c91566e34f::t_065d346e7c5ac2 15-16,37-40,103-105,124,126-127,150-151,155,163-167,169,173,178-183,204-206,212-214,219,221,225-226,236,292-293,447-448,462,484-485,487-510,614,624-629,636-642,644,653,657,660-663,679-680,684,688-694,697-701,714-715
+swift/Tests/ChatporteurAppTests/ModelDownloadTests.swift
+  s_1637c91566e34f::t_5e0970bc4a2014 189,298
+swift/Tests/ChatporteurAppTests/NVMeStreamingAppTests.swift
+  s_1637c91566e34f::t_bc0e9359bb8da8 70-73,290,297-350,420
+swift/Sources/Chatporteur/InspectorView.swift
+  s_1637c91566e34f::t_6dfdb8dab783f8 596,600
+swift/Sources/ChatporteurAppCore/AppState.swift
+  s_1637c91566e34f::t_dbf368a9311f3c 345,348,357,361-365,1121,1128,1204-1206,1331-1333,1350-1351,1353-1355,1391,1395,1400-1406,1431,1474
+swift/Tests/ChatporteurAppTests/AppStateOffloadTests.swift
+  s_1637c91566e34f::t_49ee2481cc2967 127
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f278fc8bd0a5a09f9932b30c698f13b4480c8b89",
+  "prompts": {},
+  "sessions": {
+    "s_1637c91566e34f": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "00de42f2-b4b9-47ea-a0ed-0a41aa2c296e",
+        "model": "unknown"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
