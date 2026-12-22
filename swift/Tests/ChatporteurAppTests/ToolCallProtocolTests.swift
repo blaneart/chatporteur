@@ -50,7 +50,7 @@ final class ToolCallProtocolTests: XCTestCase {
         XCTAssertNil(none.toolsJSON)
         guard let tok = try? TekkenTokenizer(modelDirectory: Self.tokDir) else { throw XCTSkip("needs the real tokenizer.json") }
         let s = r.renderedPrompt(tok)
-        XCTAssertEqual(s, "<s>[AVAILABLE_TOOLS]" + r.toolsJSON! + "[/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"medium\"}[/MODEL_SETTINGS]"
+        XCTAssertEqual(s, "<s>[AVAILABLE_TOOLS]" + r.toolsJSON! + "[/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]"
                        + "[INST]What is the weather in Paris right now?[/INST][THINK]Need weather.[/THINK]"
                        + "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}</s>"
                        + "[TOOL_RESULTS]{\"temp_c\": 14, \"condition\": \"cloudy\"}[/TOOL_RESULTS][TOOL_RESULTS]Error: timeout[/TOOL_RESULTS]")

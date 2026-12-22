@@ -106,6 +106,9 @@ public struct SessionSnapshot: Sendable {
     /// Flattened view of `pagedBlobs` for backwards compatibility and `.m5session` serialization.
     var blobs: [Data] { pagedBlobs.map(\.flatData) }
     public var lastUsed: UInt64 = 0
+    /// Which period of the disk cache this state was made in. Clearing the cache or switching it on starts a new one, and
+    /// nothing from an earlier period is written to disk (see `MistralEngine.saveToDisk`).
+    var diskPeriod: UInt64 = 0
 
     public init(kind: Kind, tokens: [Int], mediaSpans: [MediaSpan] = [], mtpPosition: Int, mtpAligned: Bool,
                 blobs: [Data], lastUsed: UInt64 = 0) {

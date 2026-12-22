@@ -140,12 +140,13 @@ public enum JSONText {
     }
 }
 
+/// OpenAI-style effort names mapped to the levels Mistral 5 documents: `low`, `high` and `max`.
 func reasoningEffort(named s: String?) -> ReasoningEffort? {
     switch s?.lowercased() {
     case "none", "minimal", "off": return ReasoningEffort.none
     case "low": return .low
-    case "medium": return .medium
-    case "high", "max", "xhigh": return .high
+    case "medium", "high": return .high
+    case "xhigh", "max": return .max
     default: return nil
     }
 }
@@ -154,14 +155,15 @@ func reasoningEffort(named s: String?) -> ReasoningEffort? {
 
 public enum AnthropicAPI {
     /// `thinking: {"type": "enabled", "budget_tokens": N}` -> Mistral 5 `reasoning_effort`
-    /// (< 4096 low, < 16384 medium, otherwise high); `{"type": "disabled"}` -> none; absent -> `fallback`.
+    /// (< 4096 low, otherwise high); `{"type": "disabled"}` -> none; absent -> `fallback`. A budget never selects `max`,
+    /// which has to be asked for by name.
     public static func effort(thinking: Any?, fallback: ReasoningEffort) -> ReasoningEffort {
         guard let t = thinking as? [String: Any] else { return fallback }
         switch t["type"] as? String {
         case "disabled": return .none
         case "enabled", "adaptive":
             guard let b = JSONText.int(t["budget_tokens"]) else { return .high }
-            return b < 4096 ? .low : (b < 16384 ? .medium : .high)
+            return b < 4096 ? .low : .high
         default: return fallback
         }
     }
@@ -265,7 +267,7 @@ public enum AnthropicAPI {
     }
 
     /// Normalize a `/v1/messages` (or `/v1/messages/count_tokens`) body.
-    public static func parseRequest(_ body: Data, defaultEffort: ReasoningEffort = .medium,
+    public static func parseRequest(_ body: Data, defaultEffort: ReasoningEffort = .high,
                                      defaultMaxTokens: Int = 4096) throws -> ParsedChatRequest {
         let j = try JSONText.object(body)
         let oj = JSONValue.parse(body)
@@ -579,7 +581,7 @@ public enum OpenAIAPI {
         return (textOnly.joined(separator: "\n\n"), hasImage ? parts : nil)
     }
 
-    public static func parseRequest(_ body: Data, defaultEffort: ReasoningEffort = .medium,
+    public static func parseRequest(_ body: Data, defaultEffort: ReasoningEffort = .high,
                                      defaultMaxTokens: Int = 4096) throws -> ParsedChatRequest {
         let j = try JSONText.object(body)
         let oj = JSONValue.parse(body)

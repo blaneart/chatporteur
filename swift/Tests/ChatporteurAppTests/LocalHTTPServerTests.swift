@@ -462,6 +462,23 @@ final class LocalHTTPServerTests: XCTestCase {
         for _ in 0..<100 where s.apiServerStatus.requests < 1 { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertEqual(s.apiServerStatus.requests, 1)
 
+        // Settings changed in the app apply to the running server.
+        func ask() async throws -> (prompt: Int, drafted: Int) {
+            let body = try Self.jsonData(["max_tokens": 24, "temperature": 0, "messages": [["role": "user", "content": "hello"]]])
+            let (_, data) = try await Self.post("http://127.0.0.1:\(port1)/v1/chat/completions", body: body)
+            let t = try XCTUnwrap(Self.jsonObject(data)["timings"] as? [String: Any])
+            return (t["prompt_tokens"] as! Int, t["proposed_draft_tokens"] as! Int)
+        }
+        s.speculativeEnabled = false
+        s.reasoningEffort = .low
+        let plain = try await ask()
+        XCTAssertEqual(plain.drafted, 0)
+        s.speculativeEnabled = true
+        s.reasoningEffort = .high
+        let changed = try await ask()
+        XCTAssertGreaterThan(changed.drafted, 0)
+        XCTAssertEqual(changed.prompt, plain.prompt + 1, "\"high\" is one letter longer than \"low\"")
+
         // Toggling API server OFF stops the listener WITHOUT unloading the model.
         s.apiServerEnabled = false
         XCTAssertEqual(s.apiServerStatus, .stopped)

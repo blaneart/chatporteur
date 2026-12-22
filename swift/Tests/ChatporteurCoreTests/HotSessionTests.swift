@@ -786,4 +786,363 @@ final class HotSessionTests: XCTestCase {
         XCTAssertEqual(store.stats.entries, 1)
         XCTAssertEqual(store.bestMatch(for: [10, 11, 12, 13], checksum: 123, requireMTP: false)?.tokens, [10, 11, 12])
     }
+
+    func testDiskSessionsAreTiedToTheLearnedWeights() throws {
+        let dir = try tempDiskDir("m5weights")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let a = try makeEngine(mtp: false, diskCacheDir: dir.path)
+        _ = try gen(a, prompt(8, 41), 12, mtp: false)
+        let hist = a.liveTokens
+        _ = try gen(a, prompt(9, 41), 12, mtp: false)
+        a.diskSessionStore?.flush()
+        let next = hist + [31, 33, 37]
+
+        // Same architecture and options, different training.
+        let other = try SyntheticCheckpoint.build(config: Self.cfg, context: TS.ctx, seed: 56)
+        let b = try MistralEngine(config: Self.cfg, weights: other, options: a.options, context: TS.ctx)
+        XCTAssertNotEqual(b.sessionChecksum, a.sessionChecksum)
+        let (warm, tel) = try gen(b, next, 8, mtp: false)
+        XCTAssertEqual(tel.cachedPrefixTokens, 0, "another model's state must not be restored")
+        XCTAssertEqual(warm, try gen(b, next, 8, mtp: false, cache: false).0)
+
+        // The same weights still find it.
+        let again = try makeEngine(mtp: false, diskCacheDir: dir.path)
+        let (_, tel2) = try gen(again, next, 8, mtp: false)
+        XCTAssertEqual(tel2.prefixCacheSource, "disk")
+        XCTAssertEqual(tel2.cachedPrefixTokens, hist.count)
+    }
+
+    func testLongerDiskPrefixWinsOverAShortOneInRAM() throws {
+        let dir = try tempDiskDir("m5longest")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let e = try makeEngine(slots: 1, mtp: false, diskCacheDir: dir.path)
+        let shared = prompt(23, 80)
+        var o = opts(6, mtp: false)
+        o.checkpointPositions = [80]
+        _ = try e.generateTokens(prompt: shared + prompt(24, 200), options: o)
+        let long = e.liveTokens
+        // Two more chats with the same system prompt push the first one out of RAM, but keep its shared 80 tokens.
+        for seed in [25, 26] { _ = try e.generateTokens(prompt: shared + prompt(seed, 25), options: o) }
+        e.diskSessionStore?.flush()
+        XCTAssertFalse(e.sessionPool.slotTokens.contains(long))
+        let next = long + [11, 23, 56]
+        let r = try e.generateTokens(prompt: next, options: o)
+        XCTAssertEqual(r.telemetry.prefixCacheSource, "disk")
+        XCTAssertEqual(r.telemetry.cachedPrefixTokens, long.count)
+        XCTAssertEqual(r.tokens, try cold(next, 6, mtp: false))
+    }
+
+    func testDiskMatchMustBeatTheMinimumAndOldManifestsAreDropped() throws {
+        let dir = try tempDiskDir("m5minimum")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = DiskSessionStore(directory: dir, maxBytes: 1 << 20)
+        store.saveAsync(snap(Array(0..<50), mtp: false), checksum: 7)
+        // Not flushed: a queued write that answers the prompt is waited for.
+        let ask = Array(0..<60)
+        XCTAssertEqual(store.bestMatch(for: ask, checksum: 7, requireMTP: false, longerThan: 49)?.tokens.count, 50)
+        XCTAssertNil(store.bestMatch(for: ask, checksum: 7, requireMTP: false, longerThan: 50))
+        XCTAssertNil(store.bestMatch(for: ask, checksum: 8, requireMTP: false))
+        store.flush()
+
+        // Version 1 checksums ignored the weights, so those files can't be trusted.
+        let url = dir.appendingPathComponent("manifest.json")
+        let v1 = try String(contentsOf: url, encoding: .utf8).replacingOccurrences(of: "\"version\":2", with: "\"version\":1")
+        XCTAssertTrue(v1.contains("\"version\":1"))
+        try Data(v1.utf8).write(to: url)
+        XCTAssertEqual(DiskSessionStore(directory: dir, maxBytes: 1 << 20).stats.entries, 0)
+        XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: dir.path).contains { $0.hasSuffix(".m5session") })
+    }
+
+    /// Tokens of every session file in a cache folder.
+    func tokensOnDisk(_ dir: URL) throws -> [[Int]] {
+        try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "m5session" }
+            .map { url in
+                let d = try Data(contentsOf: url)
+                let checksum = d.withUnsafeBytes { UInt64(littleEndian: $0.loadUnaligned(fromByteOffset: 12, as: UInt64.self)) }
+                return try SessionFile.decode(d, checksum: checksum).tokens
+            }
+    }
+
+    /// RAM keeps earlier chats after the disk cache is cleared or switched on. They must not reach the disk from there.
+    func testEarlierChatsStayOffDiskAfterClearAndOptIn() throws {
+        for optIn in [false, true] {
+            let dir = try tempDiskDir("m5private-\(optIn)")
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let e = try makeEngine(slots: 1, mtp: false, diskCacheDir: optIn ? nil : dir.path)
+            let a = prompt(60, 23), b = prompt(61, 20), c = prompt(62, 20), d = prompt(63, 20)
+            _ = try gen(e, a, 6, mtp: false)
+            _ = try gen(e, b, 6, mtp: false)
+            e.diskSessionStore?.flush()
+            if optIn {
+                e.configureDiskSessionCache(enabled: true, maxBytes: 64 << 20, directory: dir.path)
+            } else {
+                XCTAssertEqual(try tokensOnDisk(dir).count, 1)
+                e.clearDiskSessionCache()
+            }
+            XCTAssertEqual(try tokensOnDisk(dir), [])
+
+            // C displaces B from the GPU and A from RAM. D then displaces C, the first chat that may be saved.
+            _ = try gen(e, c, 6, mtp: false)
+            e.diskSessionStore?.flush()
+            XCTAssertEqual(try tokensOnDisk(dir), [], "optIn=\(optIn)")
+            _ = try gen(e, d, 6, mtp: false)
+            e.diskSessionStore?.flush()
+            let saved = try tokensOnDisk(dir)
+            XCTAssertEqual(saved.count, 1, "optIn=\(optIn)")
+            XCTAssertTrue(saved.allSatisfy { $0.starts(with: c) }, "optIn=\(optIn)")
+
+            // Going back to an earlier chat makes it a current one again.
+            _ = try gen(e, b + [9, 8, 7], 6, mtp: false)
+            _ = try gen(e, d + [5], 6, mtp: false)
+            e.diskSessionStore?.flush()
+            XCTAssertTrue(try tokensOnDisk(dir).contains { $0.starts(with: b + [9, 8, 7]) }, "optIn=\(optIn)")
+            XCTAssertFalse(try tokensOnDisk(dir).contains { $0.starts(with: a) }, "optIn=\(optIn)")
+        }
+    }
+
+    /// A session can hold more undrafted rows than a smaller engine has room for. That is a miss, not an error.
+    func testSessionFromALargerBatchSizeIsSkipped() throws {
+        let dir = try tempDiskDir("m5batch")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let big = try makeEngine(maxRows: 32, diskCacheDir: dir.path)
+        _ = try gen(big, prompt(70, 15), 1, mtp: true)
+        let hist = big.liveTokens
+        XCTAssertGreaterThan(big.position - big.mtpPosition, 4)
+        _ = try gen(big, prompt(71, 15), 1, mtp: true)
+        big.diskSessionStore?.flush()
+        let next = hist + [31, 33, 37]
+
+        let small = try makeEngine(maxRows: 4, diskCacheDir: dir.path)
+        let (got, tel) = try gen(small, next, 8, mtp: true)
+        XCTAssertEqual(tel.cachedPrefixTokens, 0)
+        XCTAssertEqual(got, try cold(next, 8, mtp: true))
+        // The file is still good for the engine that wrote it.
+        let again = try makeEngine(maxRows: 32, diskCacheDir: dir.path)
+        XCTAssertEqual(try gen(again, next, 8, mtp: true).1.cachedPrefixTokens, hist.count)
+    }
+
+    /// The draft layer's entry for a token depends on the token after it, which an edited prompt can change.
+    func testEditedPromptRebuildsDraftStateAtTheRewindPoint() throws {
+        for rows in [4, 32] {
+            let old = prompt(2, 29)
+            var edited = old
+            edited[24] = (old[24] + 1) % 512
+            for cancel in [false, true] {
+                let e = try makeEngine(maxRows: rows)
+                if cancel {
+                    // Stopped while reading the prompt, right at the edited token.
+                    _ = try e.generateTokens(prompt: old, options: opts(4, mtp: true), isCancelled: { e.position >= 24 })
+                    XCTAssertEqual(e.liveTokens, Array(old[..<24]))
+                } else {
+                    _ = try gen(e, old, 4, mtp: true)
+                }
+                let (got, tel) = try gen(e, edited, 12, mtp: true)
+                XCTAssertEqual(tel.cachedPrefixTokens, 24)
+                XCTAssertEqual(got, try cold(edited, 12, mtp: true))
+                assertMTPCacheMatches(e, coldEngine, "rows=\(rows) cancel=\(cancel)")
+                // The rewind point taken after a resume right at the boundary has to be as good.
+                var third = old
+                third[24] = (old[24] + 2) % 512
+                XCTAssertEqual(try gen(e, third, 12, mtp: true).1.cachedPrefixTokens, 24)
+                _ = try cold(third, 12, mtp: true)
+                assertMTPCacheMatches(e, coldEngine, "again rows=\(rows) cancel=\(cancel)")
+            }
+        }
+    }
+
+    /// The app and the command line use the same folder by default.
+    func testStoresSharingAFolderKeepEachOthersSessions() throws {
+        let dir = try tempDiskDir("m5shared")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        @Sendable func snapshot(_ first: Int) -> SessionSnapshot {
+            SessionSnapshot(kind: .session, tokens: [first, 2, 3], mtpPosition: 0, mtpAligned: false,
+                            blobs: [Data(repeating: UInt8(first), count: 200)])
+        }
+        let size = SessionFile.encode(snapshot(1), checksum: 7).count
+        func filesOnDisk() throws -> Int {
+            try FileManager.default.contentsOfDirectory(atPath: dir.path).filter { $0.hasSuffix(".m5session") }.count
+        }
+        let a = DiskSessionStore(directory: dir, maxBytes: 2 * size + 10)
+        let b = DiskSessionStore(directory: dir, maxBytes: 2 * size + 10)
+        a.saveAsync(snapshot(1), checksum: 7)
+        a.flush()
+        b.saveAsync(snapshot(2), checksum: 7)
+        b.flush()
+        XCTAssertEqual(DiskSessionStore.currentUsage(directory: dir).entries, 2)
+        for store in [a, b] {
+            XCTAssertEqual(store.stats.entries, 2)
+            XCTAssertEqual(store.stats.bytes, 2 * size)
+            for first in [1, 2] {
+                XCTAssertNotNil(store.bestMatch(for: [first, 2, 3, 4], checksum: 7, requireMTP: false))
+            }
+        }
+        // The cap covers both, and the least recently used session goes first whoever saved it.
+        a.flush(); b.flush()
+        XCTAssertNotNil(a.bestMatch(for: [2, 2, 3, 4], checksum: 7, requireMTP: false))
+        a.flush()
+        b.saveAsync(snapshot(3), checksum: 7)
+        b.flush()
+        XCTAssertEqual(try filesOnDisk(), 2)
+        XCTAssertEqual(a.stats.bytes, 2 * size)
+        XCTAssertNil(a.bestMatch(for: [1, 2, 3, 4], checksum: 7, requireMTP: false))
+        XCTAssertNotNil(a.bestMatch(for: [3, 2, 3, 4], checksum: 7, requireMTP: false))
+        a.flush()
+
+        // Opening a third store deletes nothing, and clearing through one empties all.
+        XCTAssertEqual(DiskSessionStore(directory: dir, maxBytes: 1 << 20).stats.entries, 2)
+        a.clear()
+        XCTAssertEqual(b.stats.entries, 0)
+        XCTAssertEqual(try filesOnDisk(), 0)
+        b.saveAsync(snapshot(4), checksum: 7)
+        b.flush()
+        XCTAssertEqual(a.stats.entries, 1)
+
+        // Many at once.
+        let big = (0..<4).map { _ in DiskSessionStore(directory: dir, maxBytes: 1 << 20) }
+        DispatchQueue.concurrentPerform(iterations: 40) { i in big[i % 4].saveAsync(snapshot(10 + i), checksum: 7) }
+        big.forEach { $0.flush() }
+        XCTAssertEqual(big[0].stats.entries, 41)
+        XCTAssertEqual(try filesOnDisk(), 41)
+    }
+
+    func testAFolderBeingWrittenToIsNotCleanedUp() throws {
+        let dir = try tempDiskDir("m5temp")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let writing = dir.appendingPathComponent(".a.m5session.1.tmp"), abandoned = dir.appendingPathComponent(".b.m5session.2.tmp")
+        try Data([1]).write(to: abandoned)
+        let fd = open(writing.path, O_WRONLY | O_CREAT | O_EXLOCK, 0o600)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        _ = DiskSessionStore(directory: dir, maxBytes: 1 << 20)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: writing.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: abandoned.path))
+        // Clearing is a privacy action, so it takes the unfinished file too.
+        DiskSessionStore.clearDirectory(dir)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: writing.path))
+        close(fd)
+    }
+
+    func testSettingsAndClearDoNotWaitForGenerationAndReportSaves() throws {
+        let dir = try tempDiskDir("m5live")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let e = try makeEngine(slots: 1, mtp: false, diskCacheDir: dir.path)
+        let changes = Box<Int>()
+        e.onDiskSessionCacheChange = { changes.append(e.hotSessionStats.diskEntries) }
+        _ = try gen(e, prompt(75, 20), 4, mtp: false)
+        // The first save is still queued when the next reply ends. Its completion is reported.
+        let queue = try XCTUnwrap(e.diskSessionStore).writeQueue
+        queue.suspend()
+        _ = try gen(e, prompt(76, 20), 4, mtp: false)
+        XCTAssertEqual(e.hotSessionStats.diskEntries, 0)
+        XCTAssertEqual(changes.all, [])
+        queue.resume()
+        e.diskSessionStore?.flush()
+        XCTAssertEqual(changes.all.last, 1)
+
+        // From inside a reply, where waiting for it to end would never return.
+        var step = 0
+        _ = try e.generateTokens(prompt: prompt(77, 20), options: opts(8, mtp: false)) { event in
+            guard case .token = event else { return }
+            step += 1
+            if step == 2 { e.clearDiskSessionCache() }
+            if step == 3 { XCTAssertEqual(e.hotSessionStats.diskEntries, 0) }
+            if step == 4 { e.configureDiskSessionCache(enabled: false, maxBytes: 0, directory: dir.path) }
+            if step == 5 { XCTAssertFalse(e.hotSessionStats.diskEnabled) }
+            if step == 6 { e.configureDiskSessionCache(enabled: true, maxBytes: 1 << 26, directory: dir.path) }
+        }
+        XCTAssertGreaterThanOrEqual(step, 6)
+        // That reply began before the clear, so it is not saved.
+        _ = try gen(e, prompt(78, 20), 4, mtp: false)
+        e.diskSessionStore?.flush()
+        XCTAssertEqual(try tokensOnDisk(dir), [])
+    }
+
+    func testRawPromptsShorterThanADraftMatch() throws {
+        let e = try makeEngine()
+        for n in 1...5 {
+            let p = prompt(80, n)
+            XCTAssertEqual(try gen(e, p, 1, mtp: true).0.count, 1)
+            XCTAssertEqual(try gen(e, p, 12, mtp: true, cache: false).0, try gen(e, p, 12, mtp: false, cache: false).0)
+        }
+        let tokens = [5, 6, 7, 8, 5, 6, 7, 8, 5, 6, 7]
+        let whole = SeamAwareNgramDrafter(history: tokens), grown = SeamAwareNgramDrafter()
+        for t in tokens { grown.extend([t]) }
+        XCTAssertEqual(whole.history, grown.history)
+        XCTAssertEqual(whole.propose(anchor: 8, count: 3)?.tokens, [5, 6, 7])
+        XCTAssertEqual(grown.propose(anchor: 8, count: 3), whole.propose(anchor: 8, count: 3))
+    }
+
+    /// The draft tree and its root are verified as one batch, so together they have to fit the row buffers.
+    func testDraftTreeFitsSmallBatches() throws {
+        let p = prompt(90, 30)
+        let expected = try cold(p, 40, mtp: false)
+        for cap in 1...9 {
+            let e = try makeEngine(maxRows: cap)
+            for depth in 1...6 {
+                for branchB in 1...2 {
+                    var o = opts(40, mtp: true, cache: false)
+                    o.usePLD = false; o.adaptiveMTP = false; o.treeMTP = true
+                    o.treeMTPBranchB = branchB; o.mtpDepthOverride = depth
+                    let r = try e.generateTokens(prompt: p, options: o)
+                    let label = "cap=\(cap) depth=\(depth) bB=\(branchB)"
+                    XCTAssertEqual(r.tokens, expected, label)
+                    let widest = r.telemetry.verifyRowsHistogram.lastIndex { $0 > 0 } ?? 0
+                    XCTAssertLessThanOrEqual(widest, cap, label)
+                }
+            }
+        }
+    }
+
+    // MARK: context limit
+
+    /// A verified batch advances the state before its tokens are emitted. That must not end the reply early.
+    func testSpeculationFillsTheContextExactlyLikeSerialDecoding() throws {
+        let e = try makeEngine()
+        for room in 1...10 {
+            let p = prompt(42, 512 - room)
+            func run(_ change: (inout GenerationOptions) -> Void,
+                     cancelAfter: Int? = nil) throws -> (tokens: [Int], finish: FinishReason?, tel: TelemetrySnapshot) {
+                var o = opts(20, mtp: false, cache: false)
+                o.usePLD = false
+                change(&o)
+                var finish: FinishReason?
+                var seen = 0
+                let r = try e.generateTokens(prompt: p, options: o, isCancelled: { cancelAfter.map { seen >= $0 } ?? false }) {
+                    if case .token = $0 { seen += 1 }
+                    if case .finished(let reason, _) = $0 { finish = reason }
+                }
+                return (r.tokens, finish, r.telemetry)
+            }
+            e.testDraftProvider = nil
+            let serial = try run { _ in }
+            XCTAssertEqual(serial.tokens.count, room)
+            XCTAssertEqual(serial.finish, .contextFull)
+
+            // Correct drafts, so every batch is accepted in full.
+            e.testDraftProvider = { n, limit in Array(serial.tokens.dropFirst(n).prefix(limit)) }
+            let drafted = try run { $0.usePLD = true }
+            XCTAssertEqual(drafted.tokens, serial.tokens, "drafts, room \(room)")
+            XCTAssertEqual(drafted.finish, .contextFull, "drafts, room \(room)")
+            if room >= 4 { XCTAssertGreaterThan(drafted.tel.pldAccepted, 0) }
+
+            if room >= 5 {
+                let cancelled = try run({ $0.usePLD = true }, cancelAfter: 3)
+                XCTAssertEqual(cancelled.tokens, Array(serial.tokens.prefix(3)), "cancel inside a batch, room \(room)")
+                XCTAssertEqual(cancelled.finish, .cancelled)
+                let limited = try run { $0.usePLD = true; $0.maxTokens = 4 }
+                XCTAssertEqual(limited.tokens, Array(serial.tokens.prefix(4)), "token limit inside a batch, room \(room)")
+                XCTAssertEqual(limited.finish, .maxTokens)
+            }
+            e.testDraftProvider = nil
+
+            for (tree, branchB) in [(false, 1), (true, 1), (true, 2)] {
+                let mtp = try run {
+                    $0.useMTP = true; $0.adaptiveMTP = false; $0.treeMTP = tree
+                    $0.treeMTPBranchB = branchB; $0.mtpDepthOverride = 5
+                }
+                XCTAssertEqual(mtp.tokens, serial.tokens, "MTP tree=\(tree) bB=\(branchB), room \(room)")
+                XCTAssertEqual(mtp.finish, .contextFull, "MTP tree=\(tree) bB=\(branchB), room \(room)")
+            }
+        }
+    }
 }

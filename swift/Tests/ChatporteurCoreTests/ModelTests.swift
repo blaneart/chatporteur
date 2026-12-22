@@ -87,7 +87,8 @@ final class ConfigTokenizerTests: XCTestCase {
                        "<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"medium\"}[/MODEL_SETTINGS]"
                        + "[INST]Q1[/INST][THINK]R1[/THINK]A1</s>[INST]Q2[/INST]")
         XCTAssertTrue(t.renderChat([.user("x")], reasoningEffort: .none).contains("\"reasoning_effort\": \"low\""))
-        XCTAssertTrue(t.renderChat([.user("x")], reasoningEffort: .high).contains("\"high\""))
+        XCTAssertTrue(t.renderChat([.user("x")], reasoningEffort: .high).contains("\"reasoning_effort\": \"high\""))
+        XCTAssertTrue(t.renderChat([.user("x")], reasoningEffort: .max).contains("\"reasoning_effort\": \"max\""))
     }
 
     func testStreamDecoderAndThinkParser() throws {

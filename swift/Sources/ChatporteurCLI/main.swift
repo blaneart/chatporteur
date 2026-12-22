@@ -915,7 +915,7 @@ func testTokenize(_ dir: String, _ prompt: String) throws {
         let chat = tok.encodeChat([.system("You are a helpful assistant."), .user(prompt)], reasoningEffort: effort)
         print("chat[\(effort.rawValue)]: \(chat.count) tokens: \(chat.prefix(24))\(chat.count > 24 ? "..." : "")")
     }
-    print("rendered: \(tok.renderChat([.user(prompt)], reasoningEffort: .medium).debugDescription)")
+    print("rendered: \(tok.renderChat([.user(prompt)], reasoningEffort: .high).debugDescription)")
 }
 
 // MARK: - synthetic-generate
@@ -962,7 +962,7 @@ func trace(_ dir: String, _ args: [String]) throws {
         ids = s.split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
     } else {
         guard let tok = engine.tokenizer else { fail("no tokenizer; pass --ids") }
-        ids = tok.encodeChat([.user(flagValue(args, "--prompt") ?? "hi")], reasoningEffort: .medium)
+        ids = tok.encodeChat([.user(flagValue(args, "--prompt") ?? "hi")], reasoningEffort: .high)
     }
     print("ids (\(ids.count)): \(ids)")
     let dump = flagValue(args, "--dump")
@@ -1146,7 +1146,7 @@ func generate(_ dir: String, _ args: [String]) throws {
     }
     var prompt = flagValue(args, "--prompt") ?? (images.isEmpty ? "hi" : "Describe this image.")
     if let f = flagValue(args, "--prompt-file") { prompt = try String(contentsOfFile: f, encoding: .utf8) }
-    let effort = flagValue(args, "--effort").flatMap(ReasoningEffort.init(rawValue:)) ?? .medium
+    let effort = flagValue(args, "--effort").flatMap(ReasoningEffort.init(rawValue:)) ?? .high
     let maxTokens = flagValue(args, "--max-tokens").flatMap(Int.init) ?? 256
     var modes = ["baseline", "opt"]
     if let m = flagValue(args, "--modes") { modes = m.split(separator: ",").map(String.init) }
@@ -1608,7 +1608,7 @@ usage: chatporteur-swift <command>
   synthetic-generate [tokens]
   quality <model_dir> [--flash-turbo]  Read benchmark cases as JSON lines on stdin (benchmarks/quality.py).
   trace <model_dir> [--prompt TEXT | --ids 1,2,3] [--dump DIR]
-  generate <model_dir> (--prompt TEXT | --prompt-file F) [--image PATH ...] [--max-tokens N] [--max-context 32768] [--effort low|medium|high]
+  generate <model_dir> (--prompt TEXT | --prompt-file F) [--image PATH ...] [--max-tokens N] [--max-context 32768] [--effort low|high|max]
            [--modes baseline,mtp,opt | --baseline | --mtp-only] [--repeat N] [--warmup] [--diag-draft-head]
            [--no-mtp] [--no-fast-draft-head] [--no-fast-moe] [--no-pld] [--no-adaptive-mtp] [--no-low-latency]
            [--min-continue-prob P] [--draft-bits 2|4] [--draft-passes N] [--draft-cands C] [--history-rows N]
@@ -1621,7 +1621,7 @@ usage: chatporteur-swift <command>
       --turn2: two-turn chat benchmark (turn-2 TTFT with the HotSession prefix cache vs cold, + token parity).
   serve <model_dir> [--host 127.0.0.1] [--port 8766] [--packed-experts DIR] [--ram-budget GB] [--early-boost F]
         [--flash-turbo] [--no-mtp] [--no-prefix-cache] [--disk-session-cache | --no-disk-session-cache]
-        [--disk-cache-gb GiB] [--max-context N] [--effort low|medium|high]
+        [--disk-cache-gb GiB] [--max-context N] [--effort low|high|max]
         [--greedy] [--default-max-tokens N] [--session-slots 3]
       --max-context: 65536 by default, or 32768 when experts stream from SSD.
       --disk-session-cache: persist prefix KV state in ~/Library/Caches/Chatporteur/Sessions (off by default, 8 GiB cap).

@@ -214,15 +214,28 @@ private final class LiveAPIOptionsBox: @unchecked Sendable {
     private var speculative = true
     private var repetitionPenalty: Float = 1.0
     private var loopBreaker = true
+    private var effort: ReasoningEffort = .high
+    private var maxTokens = 4_096
 
-    func update(optimizations: ZeroLossOptimizations, speculative: Bool,
+    func update(optimizations: ZeroLossOptimizations, speculative: Bool, effort: ReasoningEffort, maxTokens: Int,
                 repetitionPenalty: Double = 1.0, loopBreaker: Bool = true) {
         lock.lock()
         self.optimizations = optimizations
         self.speculative = speculative
+        self.effort = effort
+        self.maxTokens = maxTokens
         self.repetitionPenalty = Float(max(1.0, repetitionPenalty))
         self.loopBreaker = loopBreaker
         lock.unlock()
+    }
+
+    /// Defaults for what a request leaves out.
+    func apply(to c: inout LocalServerConfig) {
+        lock.lock(); defer { lock.unlock() }
+        c.useMTP = speculative
+        c.usePrefixCache = optimizations.usePrefixCache
+        c.defaultEffort = effort
+        c.defaultMaxTokens = max(maxTokens, 4096)
     }
 
     func apply(to o: inout GenerationOptions) {
@@ -299,12 +312,12 @@ public final class AppState {
     }
 
     // MARK: Sampling settings (persisted)
-    public var reasoningEffort: ReasoningEffortLevel = .medium { didSet { persist() } }
+    public var reasoningEffort: ReasoningEffortLevel = .high { didSet { persist(); syncLiveAPIOptions() } }
     public var temperature: Double = 0 { didSet { persist() } }
     public var topP: Double = 0.95 { didSet { persist() } }
     public var repetitionPenalty: Double = 1.0 { didSet { persist(); syncLiveAPIOptions() } }
     public var loopBreaker = true { didSet { persist(); syncLiveAPIOptions() } }
-    public var maxTokens: Int = 4_096 { didSet { persist() } }
+    public var maxTokens: Int = 4_096 { didSet { persist(); syncLiveAPIOptions() } }
     public var speculativeEnabled = true { didSet { persist(); syncLiveAPIOptions() } }
     public var systemPrompt: String = "" { didSet { persist() } }
     /// Collapse the reasoning drawer once the answer starts streaming (off: reasoning stays visible). UI only.
@@ -412,6 +425,9 @@ public final class AppState {
     private var memoryTask: Task<Void, Never>?
     private var restoring = false
     private var pendingUnload: Task<Void, Never>?
+    /// The last queued change to the disk session cache.
+    @ObservationIgnored private(set) var diskCacheWork: Task<Void, Never>?
+    @ObservationIgnored private var diskCacheSyncQueued = false
     private let makeBackend: @MainActor () -> any InferenceBackend
     private var statusGeneration = 0
     private var packCancel: PackCancelFlag?
@@ -428,6 +444,7 @@ public final class AppState {
         // Disk session cache changes apply live via `configureDiskSessionCache` without reloading weights.
         current.diskSessionCacheEnabled = l.diskSessionCacheEnabled
         current.diskSessionCacheMaxBytes = l.diskSessionCacheMaxBytes
+        current.diskSessionCacheDirectory = l.diskSessionCacheDirectory
         return l != current
     }
 
@@ -1121,7 +1138,8 @@ public final class AppState {
                                     maxContext: maxContext,
                                     demoMode: nativeDemoMode,
                                     diskSessionCacheEnabled: diskSessionCacheEnabled,
-                                    diskSessionCacheMaxBytes: diskSessionCacheMaxBytes)
+                                    diskSessionCacheMaxBytes: diskSessionCacheMaxBytes,
+                                    diskSessionCacheDirectory: diskSessionCacheDirectory.path)
     }
 
     public func load() {
@@ -1167,12 +1185,13 @@ public final class AppState {
                 self.attachedEngine = engine
                 self.loadState = .ready(info)
                 self.streamingMetrics = info.streaming
-                if let e = engine?.engine,
-                   self.diskSessionCacheEnabled != cfg.diskSessionCacheEnabled ||
-                   self.diskSessionCacheMaxBytes != cfg.diskSessionCacheMaxBytes {
-                    e.configureDiskSessionCache(enabled: self.diskSessionCacheEnabled,
-                                                maxBytes: self.diskSessionCacheMaxBytes,
-                                                directory: self.diskSessionCacheDirectory.path)
+                // Sessions are saved in the background, often after the reply that made them has ended.
+                engine?.engine.onDiskSessionCacheChange = { [weak self] in
+                    Task { @MainActor [weak self] in self?.refreshDiskSessionCacheUsage() }
+                }
+                if self.diskSessionCacheEnabled != cfg.diskSessionCacheEnabled ||
+                    self.diskSessionCacheMaxBytes != cfg.diskSessionCacheMaxBytes {
+                    self.syncDiskSessionCache()
                 }
                 self.refreshDiskSessionCacheUsage()
                 self.syncAPIServer()
@@ -1225,6 +1244,7 @@ public final class AppState {
 
     private func syncLiveAPIOptions() {
         liveAPIOptions.update(optimizations: optimizations, speculative: speculativeEnabled,
+                              effort: reasoningEffort.core, maxTokens: maxTokens,
                               repetitionPenalty: repetitionPenalty, loopBreaker: loopBreaker)
     }
 
@@ -1240,13 +1260,12 @@ public final class AppState {
             return
         }
         stopAPIServer()
-        let cfg = LocalServerConfig(host: "127.0.0.1", port: requestedPort, autoPickPort: requestedPort != 0,
-                                    useMTP: speculativeEnabled, usePrefixCache: usePrefixCache,
-                                    defaultEffort: reasoningEffort.core, defaultMaxTokens: max(maxTokens, 4096),
-                                    forceGreedy: false, logToStderr: false)
+        // `liveAPIOptions` supplies the request defaults, so settings changed later apply too.
+        let cfg = LocalServerConfig(host: "127.0.0.1", port: requestedPort, autoPickPort: requestedPort != 0)
         do {
             let server = try LocalHTTPServer(config: cfg)
             let box = liveAPIOptions
+            server.configTransform = { c in box.apply(to: &c) }
             server.optionsTransform = { o in box.apply(to: &o) }
             server.onRequestCompleted = { [weak self] telemetry, count in
                 Task { @MainActor [weak self] in
@@ -1289,16 +1308,36 @@ public final class AppState {
 
     // MARK: Disk session cache
 
+    /// Run changes one after another and off the main actor, since they can wait for session files being written.
+    /// `work` runs on the main actor when its turn comes and returns the part to run in the background.
+    @discardableResult
+    private func queueDiskCacheWork(_ work: @escaping @MainActor (AppState) -> @Sendable () -> Void) -> Task<Void, Never> {
+        let previous = diskCacheWork
+        let t = Task { [weak self] in
+            await previous?.value
+            guard let job = self.map({ work($0) }) else { return }
+            await Task.detached(priority: .userInitiated, operation: job).value
+            self?.refreshDiskSessionCacheUsage()
+        }
+        diskCacheWork = t
+        return t
+    }
+
+    /// Apply the current settings. Slider moves made before a queued change starts are part of it.
     private func syncDiskSessionCache() {
-        attachedEngine?.engine.configureDiskSessionCache(enabled: diskSessionCacheEnabled,
-                                                         maxBytes: diskSessionCacheMaxBytes,
-                                                         directory: diskSessionCacheDirectory.path)
-        refreshDiskSessionCacheUsage()
+        guard !diskCacheSyncQueued else { return }
+        diskCacheSyncQueued = true
+        queueDiskCacheWork { s in
+            s.diskCacheSyncQueued = false
+            let engine = s.attachedEngine?.engine, enabled = s.diskSessionCacheEnabled
+            let maxBytes = s.diskSessionCacheMaxBytes, directory = s.diskSessionCacheDirectory.path
+            return { engine?.configureDiskSessionCache(enabled: enabled, maxBytes: maxBytes, directory: directory) }
+        }
     }
 
     public func refreshDiskSessionCacheUsage() {
-        if let engine = attachedEngine?.engine {
-            let stats = engine.hotSessionStats
+        // While the cache is off the engine has no store, but earlier sessions can still be on disk.
+        if let stats = attachedEngine?.engine.hotSessionStats, stats.diskEnabled {
             diskSessionCacheEntries = stats.diskEntries
             diskSessionCacheBytes = stats.diskBytes
         } else {
@@ -1308,13 +1347,18 @@ public final class AppState {
         }
     }
 
-    public func clearDiskSessionCache() {
-        if let engine = attachedEngine?.engine {
-            engine.clearDiskSessionCache()
-        } else {
-            DiskSessionStore.clearDirectory(diskSessionCacheDirectory)
+    @discardableResult
+    public func clearDiskSessionCache() -> Task<Void, Never> {
+        queueDiskCacheWork { s in
+            let engine = s.attachedEngine?.engine, directory = s.diskSessionCacheDirectory
+            return {
+                if let engine, engine.hotSessionStats.diskEnabled {
+                    engine.clearDiskSessionCache()
+                } else {
+                    DiskSessionStore.clearDirectory(directory)
+                }
+            }
         }
-        refreshDiskSessionCacheUsage()
     }
 
     // MARK: NVMe packed-experts cache
@@ -1525,6 +1569,7 @@ public final class AppState {
         do {
             for file in disposable { try FileManager.default.removeItem(at: file) }
             try FileManager.default.removeItem(at: directory.appendingPathComponent(PackedExperts.manifestName))
+            try? FileManager.default.removeItem(at: directory.appendingPathComponent(PackedExperts.verificationName))
         } catch {
             errorBanner = "Could not finish removing the expert cache. " + error.localizedDescription
         }

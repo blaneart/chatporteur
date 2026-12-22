@@ -231,4 +231,87 @@ final class NVMeStreamingAppTests: XCTestCase {
         XCTAssertEqual(s?.hitRate ?? 0, 0.75, accuracy: 1e-9)
         XCTAssertEqual(s?.ioMs ?? 0, 2, accuracy: 1e-9)
     }
+
+    private func wait(for semaphore: DispatchSemaphore) async {
+        await withCheckedContinuation { c in DispatchQueue.global().async { semaphore.wait(); c.resume() } }
+    }
+
+    /// Load with a custom folder, save, change settings while a reply is running, switch the cache off and clear it.
+    func testDiskSessionCacheFollowsTheAppsFolderAndNeverBlocksIt() async throws {
+        _ = try writeModel()
+        let cache = URL(fileURLWithPath: tmp + "/sessions", isDirectory: true)
+        let suite = "NVMeStreamingAppTests.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let backend = NativeMetalInferenceClient()
+        let s = AppState(store: ConversationStore(directory: URL(fileURLWithPath: tmp + "/conv")),
+                         defaults: UserDefaults(suiteName: suite)!, sampleMemory: false,
+                         diskSessionCacheDirectory: cache) { backend }
+        s.nativeDemoMode = false
+        s.modelPath = tmp + "/model"
+        s.diskSessionCacheEnabled = true
+        try await loadAndWait(s)
+        let loaded = await backend.loadedEngine()
+        let engine = try XCTUnwrap(loaded).engine
+        var o = GenerationOptions(maxTokens: 2)
+        o.stopOnEOS = false
+        let options = o
+        for first in [10, 60] { _ = try engine.generateTokens(prompt: Array(first..<(first + 20)), options: options) }
+        // The save finishes in the background. No turn or click asks for a refresh.
+        for _ in 0..<400 where s.diskSessionCacheEntries == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(s.diskSessionCacheEntries, 1)
+        func files() throws -> [String] {
+            try FileManager.default.contentsOfDirectory(atPath: cache.path).filter { $0.hasSuffix(".m5session") }
+        }
+        XCTAssertEqual(try files().count, 1)
+
+        let busy = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0), done = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            var waited = false
+            _ = try? engine.generateTokens(prompt: Array(100..<120), options: options) { _ in
+                if !waited { waited = true; busy.signal(); release.wait() }
+            }
+            done.signal()
+        }
+        await wait(for: busy)
+        let start = ContinuousClock.now
+        for gb in 3...30 { s.diskSessionCacheGB = Double(gb) }
+        XCTAssertLessThan(ContinuousClock.now - start, .milliseconds(200))
+        await s.diskCacheWork?.value
+        XCTAssertEqual(engine.hotSessionStats.diskMaxBytes, 30 * 1_073_741_824, "applied while the reply is still running")
+        s.diskSessionCacheEnabled = false
+        await s.diskCacheWork?.value
+        XCTAssertFalse(engine.hotSessionStats.diskEnabled)
+        // The running reply displaced the second chat, which was saved too.
+        XCTAssertEqual(s.diskSessionCacheEntries, 2, "switching it off keeps the files")
+        await s.clearDiskSessionCache().value
+        XCTAssertEqual(s.diskSessionCacheEntries, 0)
+        XCTAssertEqual(try files(), [])
+        release.signal()
+        await wait(for: done)
+        await s.unload().value
+    }
+
+    /// Turning the cache off keeps its files, so the app must still show them and offer to clear them.
+    func testDiskSessionUsageStaysVisibleWhileTheCacheIsOff() async throws {
+        _ = try writeModel()
+        let cache = URL(fileURLWithPath: tmp + "/sessions", isDirectory: true)
+        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        try Data(count: 4096).write(to: cache.appendingPathComponent("old.m5session"))
+        let suite = "NVMeStreamingAppTests.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let s = AppState(store: ConversationStore(directory: URL(fileURLWithPath: tmp + "/conv")),
+                         defaults: UserDefaults(suiteName: suite)!,
+                         sampleMemory: false, diskSessionCacheDirectory: cache)
+        s.nativeDemoMode = false
+        s.modelPath = tmp + "/model"
+        try await loadAndWait(s)
+        XCTAssertFalse(s.diskSessionCacheEnabled)
+        s.refreshDiskSessionCacheUsage()
+        XCTAssertEqual(s.diskSessionCacheEntries, 1)
+        XCTAssertEqual(s.diskSessionCacheBytes, 4096)
+        await s.clearDiskSessionCache().value
+        XCTAssertEqual(s.diskSessionCacheBytes, 0)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: cache.path), [])
+        await s.unload().value
+    }
 }

@@ -2,8 +2,7 @@ import Foundation
 import Metal
 
 /// Source of named checkpoint tensors (names without the `language_model.` prefix).
-public protocol WeightStore: AnyObject, Sendable {
-    func tensorShape(_ name: String) -> (dtype: TensorDType, shape: [Int])?
+public protocol WeightStore: AnyObject, TensorSource {
     /// GPU binding whose byte offset satisfies `alignment` (nil -> dtype default, see
     /// `SafetensorsReader.requiredAlignment`).
     func bufferRef(_ name: String, alignment: Int?) throws -> BufferRef
@@ -15,6 +14,10 @@ public protocol WeightStore: AnyObject, Sendable {
 extension WeightStore {
     public func has(_ name: String) -> Bool { tensorShape(name) != nil }
     public func bufferRef(_ name: String) throws -> BufferRef { try bufferRef(name, alignment: nil) }
+
+    public func readBytes(_ name: String, offset: Int, count: Int, into dst: UnsafeMutableRawPointer) throws {
+        memcpy(dst, try rawPointer(name) + offset, count)
+    }
 
     public func floats(_ name: String) throws -> [Float] {
         guard let (dt, shape) = tensorShape(name) else { throw SafetensorsError.missingTensor(name) }
@@ -34,8 +37,9 @@ public final class SafetensorsWeightStore: WeightStore, @unchecked Sendable {
         self.context = context
     }
 
-    public func tensorShape(_ name: String) -> (dtype: TensorDType, shape: [Int])? {
-        reader.tensors[name].map { ($0.dtype, $0.shape) }
+    public func tensorShape(_ name: String) -> (dtype: TensorDType, shape: [Int])? { reader.tensorShape(name) }
+    public func readBytes(_ name: String, offset: Int, count: Int, into dst: UnsafeMutableRawPointer) throws {
+        try reader.readBytes(name, offset: offset, count: count, into: dst)
     }
     public func bufferRef(_ name: String, alignment: Int?) throws -> BufferRef {
         try reader.bufferRef(name, context: context, alignment: alignment)

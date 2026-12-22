@@ -40,7 +40,7 @@ final class ServerProtocolTests: XCTestCase {
         XCTAssertEqual(r.temperature, 0.5)
         XCTAssertEqual(r.topP, 0.9, accuracy: 1e-6)
         XCTAssertTrue(r.stream)
-        XCTAssertEqual(r.reasoningEffort, .medium, "10k thinking budget -> medium")
+        XCTAssertEqual(r.reasoningEffort, .high, "10k thinking budget -> high")
         XCTAssertEqual(r.messages, [
             .system("You are Claude Code.\n\nBe terse."),
             .user("List files"),
@@ -189,6 +189,23 @@ final class ServerProtocolTests: XCTestCase {
         let msg = try XCTUnwrap(((full["choices"] as? [[String: Any]])?.first?["message"]) as? [String: Any])
         XCTAssertEqual(msg["content"] as? String, "c")
         XCTAssertNil(msg["reasoning_content"])
+    }
+
+    /// Mistral 5 documents low, high and max, with high as the default.
+    func testReasoningEffortNamesMapToDocumentedLevels() throws {
+        let expected: [(String, ReasoningEffort)] = [
+            ("none", .none), ("minimal", .none), ("low", .low), ("medium", .high), ("high", .high), ("xhigh", .max), ("max", .max),
+        ]
+        for (name, level) in expected {
+            let json = #"{"reasoning_effort":"\#(name)","messages":[{"role":"user","content":"hi"}]}"#
+            XCTAssertEqual(try OpenAIAPI.parseRequest(body(json)).reasoningEffort, level, name)
+            XCTAssertEqual(try AnthropicAPI.parseRequest(body(json)).reasoningEffort, level, name)
+        }
+        let plain = body(#"{"messages":[{"role":"user","content":"hi"}]}"#)
+        XCTAssertEqual(try OpenAIAPI.parseRequest(plain).reasoningEffort, .high)
+        XCTAssertEqual(try AnthropicAPI.parseRequest(plain).reasoningEffort, .high)
+        XCTAssertEqual(LocalServerConfig().defaultEffort, .high)
+        XCTAssertEqual(ReasoningEffortLevel.allCases.map(\.templateValue), ["low", "high", "max"])
     }
 
     func testRepetitionPenaltyAndLoopBreakerParsing() throws {

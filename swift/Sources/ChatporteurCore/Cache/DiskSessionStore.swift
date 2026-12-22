@@ -6,7 +6,11 @@ import Foundation
 /// Storage layout:
 /// - Directory created with POSIX mode `0700`.
 /// - `<id>.m5session` files and `manifest.json` written atomically with mode `0600`.
-/// - All writes execute asynchronously on a serial `.utility` queue; `bestMatch` waits only when writes are in flight.
+/// - All writes execute asynchronously on a serial `.utility` queue; `bestMatch` waits only for a write it could use.
+///
+/// Several stores can share a folder, in one process or in several: the app and the command line use the same one by
+/// default. The manifest on disk is the common truth. Every change is applied to its current content while holding a lock
+/// on the folder, so stores see each other's sessions and the size limit covers all of them.
 public final class DiskSessionStore: @unchecked Sendable {
     struct Entry: Codable, Equatable {
         let id: String
@@ -33,7 +37,8 @@ public final class DiskSessionStore: @unchecked Sendable {
         let mtpAligned: Bool
     }
 
-    private static let manifestVersion = 1
+    /// 2: checksums cover the learned weights. Version 1 entries could belong to another revision of a model.
+    private static let manifestVersion = 2
     private static let manifestFilename = "manifest.json"
     private static let sessionExtension = "m5session"
 
@@ -47,11 +52,17 @@ public final class DiskSessionStore: @unchecked Sendable {
     public let maxBytes: Int
 
     private let lock = NSLock()
-    private let writeQueue = DispatchQueue(label: "chatporteur.disk-session-store", qos: .utility)
+    let writeQueue = DispatchQueue(label: "chatporteur.disk-session-store", qos: .utility)
+    /// The manifest as last read or written, and the file it was read from.
     private var entries: [Entry] = []
-    private var clock: UInt64 = 0
+    private var manifestStamp: String?
+    /// Entries used or found unreadable since the manifest was last written, uses in order.
+    private var used: [String] = []
+    private var unreadable = Set<String>()
+    /// Valid sessions the engine can't hold.
+    private var unsuitable = Set<String>()
+    private var _onChange: (@Sendable () -> Void)?
     private var hits = 0
-    private var pendingWrites = 0
     private var inFlightKeys = Set<EntryKey>()
     private var clearGeneration: UInt64 = 0
     private var manifestWriteScheduled = false
@@ -63,8 +74,15 @@ public final class DiskSessionStore: @unchecked Sendable {
         loadAndRepairManifest()
     }
 
+    /// Called on a background queue after the saved sessions changed.
+    var onChange: (@Sendable () -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return _onChange }
+        set { lock.lock(); _onChange = newValue; lock.unlock() }
+    }
+
     /// Snapshot counts and byte usage suitable for telemetry / `GET /health`.
     public var stats: (entries: Int, bytes: Int, maxBytes: Int, hits: Int) {
+        adoptManifest()
         lock.lock(); defer { lock.unlock() }
         let bytes = entries.reduce(0) { $0 + $1.byteCount }
         return (entries.count, bytes, maxBytes, hits)
@@ -85,116 +103,76 @@ public final class DiskSessionStore: @unchecked Sendable {
         let key = EntryKey(checksum: checksum, prefixDigest: digest,
                            tokenCount: snapshot.tokens.count, mtpAligned: snapshot.mtpAligned)
 
-        var shouldSchedule = false
-        let generation: UInt64
-
+        adoptManifest()
         lock.lock()
-        if let idx = entries.firstIndex(where: { Self.key(for: $0) == key }) {
-            clock &+= 1
-            entries[idx].lastUsed = clock
-            if !manifestWriteScheduled {
-                manifestWriteScheduled = true
-                shouldSchedule = true
-            }
-            lock.unlock()
-            if shouldSchedule { scheduleManifestWrite() }
-            return
-        }
-        if inFlightKeys.contains(key) {
+        if let saved = entries.first(where: { Self.key(for: $0) == key }) {
+            markUsedLocked(saved.id)
             lock.unlock()
             return
         }
-        inFlightKeys.insert(key)
-        pendingWrites += 1
-        generation = clearGeneration
+        guard inFlightKeys.insert(key).inserted else { lock.unlock(); return }
+        let generation = clearGeneration
         lock.unlock()
 
-        let kindRaw = snapshot.kind.rawValue
-        let tokenCount = snapshot.tokens.count
-        let mtpAligned = snapshot.mtpAligned
-        let mediaSpans = snapshot.mediaSpans
-
+        let entry = Entry(id: UUID().uuidString.lowercased(), checksum: checksum, kind: snapshot.kind.rawValue,
+                          tokenCount: snapshot.tokens.count, mtpAligned: snapshot.mtpAligned,
+                          mediaSpans: snapshot.mediaSpans, prefixDigest: digest, byteCount: 0, lastUsed: 0)
         writeQueue.async { [self] in
             defer {
                 lock.lock()
                 inFlightKeys.remove(key)
-                pendingWrites = max(0, pendingWrites - 1)
                 lock.unlock()
             }
-
             guard isCurrentGeneration(generation) else { return }
             let encoded = SessionFile.encode(snapshot, checksum: checksum)
-            guard encoded.count <= maxBytes else { return }
-
-            // Re-check deduplication in case an equivalent entry committed before us.
-            lock.lock()
-            guard clearGeneration == generation else { lock.unlock(); return }
-            if let idx = entries.firstIndex(where: { Self.key(for: $0) == key }) {
-                clock &+= 1
-                entries[idx].lastUsed = clock
-                let m = makeManifestLocked()
-                lock.unlock()
-                try? writeManifestAtomic(m)
-                return
+            guard encoded.count <= maxBytes,
+                  let file = try? TemporaryFile(encoded, for: fileURL(for: entry.id)) else { return }
+            defer { file.discard() }
+            let saved = updateManifest { m in
+                guard isCurrentGeneration(generation) else { return }
+                if let i = m.entries.firstIndex(where: { Self.key(for: $0) == key }) {
+                    m.clock += 1
+                    m.entries[i].lastUsed = m.clock
+                } else if (try? file.publish()) != nil {
+                    m.clock += 1
+                    m.entries.append(entry.with(byteCount: encoded.count, lastUsed: m.clock))
+                }
             }
-            lock.unlock()
-
-            let id = UUID().uuidString.lowercased()
-            let url = fileURL(for: id)
-            do {
-                try Self.writeFileAtomic(encoded, to: url)
-            } catch {
-                return
-            }
-
-            var toDelete: [URL] = []
-            let manifestCopy: Manifest
-            lock.lock()
-            guard clearGeneration == generation else {
-                lock.unlock()
-                try? FileManager.default.removeItem(at: url)
-                return
-            }
-            clock &+= 1
-            entries.append(Entry(id: id, checksum: checksum, kind: kindRaw, tokenCount: tokenCount,
-                                 mtpAligned: mtpAligned, mediaSpans: mediaSpans,
-                                 prefixDigest: digest, byteCount: encoded.count, lastUsed: clock))
-            while totalBytesLocked() > maxBytes,
-                  let victimIdx = entries.indices.min(by: { entries[$0].lastUsed < entries[$1].lastUsed }) {
-                let victim = entries.remove(at: victimIdx)
-                toDelete.append(fileURL(for: victim.id))
-            }
-            manifestCopy = makeManifestLocked()
-            lock.unlock()
-
-            let fm = FileManager.default
-            for victimURL in toDelete {
-                try? fm.removeItem(at: victimURL)
-            }
-            try? writeManifestAtomic(manifestCopy)
+            if !saved { try? FileManager.default.removeItem(at: fileURL(for: entry.id)) }
         }
     }
 
-    /// Return the longest valid cached snapshot that is an exact strict prefix of `prompt` under `checksum`.
+    /// Return the longest valid cached snapshot that is an exact strict prefix of `prompt` under `checksum` and covers
+    /// more than `minimum` tokens. Only the manifest is searched; a snapshot file is opened once its entry matches.
+    /// A session `accepts` turns down stays on disk for other engines, and is not offered to this one again.
     public func bestMatch(for prompt: [Int], mediaSpans: [MediaSpan] = [], checksum: UInt64,
-                          requireMTP: Bool) -> SessionSnapshot? {
-        guard prompt.count > 1 else { return nil }
+                          requireMTP: Bool, longerThan minimum: Int = 0,
+                          accepts: (SessionSnapshot) -> Bool = { _ in true }) -> SessionSnapshot? {
+        guard prompt.count > minimum + 1 else { return nil }
 
-        // Drain queued writes only when something is in flight so steady-state misses stay fast.
-        let needsDrain: Bool = {
+        // Writing a large snapshot takes a while, so wait for the queue only if it holds an answer to this prompt.
+        let inFlight: Set<EntryKey> = {
             lock.lock(); defer { lock.unlock() }
-            return pendingWrites > 0
+            return inFlightKeys
         }()
-        if needsDrain { writeQueue.sync {} }
+        let useful = inFlight.contains { key in
+            guard key.checksum == checksum, key.tokenCount > minimum, key.tokenCount < prompt.count,
+                  !requireMTP || key.mtpAligned else { return false }
+            let spans = mediaSpans.filter { $0.position + $0.count <= key.tokenCount }
+            return Self.prefixDigest(tokens: prompt[..<key.tokenCount], mediaSpans: spans) == key.prefixDigest
+        }
+        if useful { writeQueue.sync {} }
+        adoptManifest()
 
         let candidates: [Entry] = {
             lock.lock(); defer { lock.unlock() }
             return entries
                 .filter { entry in
                     entry.checksum == checksum
-                        && entry.tokenCount > 0
+                        && entry.tokenCount > minimum
                         && entry.tokenCount < prompt.count
                         && (!requireMTP || entry.mtpAligned)
+                        && !unsuitable.contains(entry.id)
                         && MediaSpan.prefixMatches(entry.mediaSpans, length: entry.tokenCount, in: mediaSpans)
                 }
                 .sorted {
@@ -218,6 +196,10 @@ public final class DiskSessionStore: @unchecked Sendable {
                 removeCorruptEntry(id: candidate.id, url: url)
                 continue
             }
+            guard accepts(snapshot) else {
+                lock.lock(); unsuitable.insert(candidate.id); lock.unlock()
+                continue
+            }
             snapshot.kind = SessionSnapshot.Kind(rawValue: candidate.kind) ?? .session
             recordHit(id: candidate.id)
             return snapshot
@@ -233,14 +215,16 @@ public final class DiskSessionStore: @unchecked Sendable {
 
         writeQueue.sync {}
 
-        lock.lock()
-        entries.removeAll()
-        clock = 0
-        hits = 0
-        manifestWriteScheduled = false
-        lock.unlock()
-
         Self.clearDirectory(directory)
+        lock.lock()
+        entries = []
+        manifestStamp = nil
+        used = []
+        unreadable = []
+        unsuitable = []
+        hits = 0
+        lock.unlock()
+        onChange?()
     }
 
     /// Inspect disk usage in `directory` without loading a `MistralEngine`.
@@ -278,6 +262,11 @@ public final class DiskSessionStore: @unchecked Sendable {
 
     /// Remove all `.m5session` files, `manifest.json`, and temp files inside `directory` without loading an engine.
     public static func clearDirectory(_ directory: URL = defaultDirectory) {
+        withDirectoryLock(directory) { removeFiles(in: directory) }
+    }
+
+    /// Call with the folder locked. A store that is still writing a temp file then has nothing left to publish.
+    private static func removeFiles(in directory: URL) {
         let fm = FileManager.default
         guard let urls = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else { return }
         for url in urls {
@@ -327,154 +316,180 @@ public final class DiskSessionStore: @unchecked Sendable {
         EntryKey(checksum: e.checksum, prefixDigest: e.prefixDigest, tokenCount: e.tokenCount, mtpAligned: e.mtpAligned)
     }
 
-    private func totalBytesLocked() -> Int {
-        entries.reduce(0) { $0 + $1.byteCount }
-    }
-
-    private func makeManifestLocked() -> Manifest {
-        Manifest(version: Self.manifestVersion, clock: clock, entries: entries)
-    }
-
     private func isCurrentGeneration(_ gen: UInt64) -> Bool {
         lock.lock(); defer { lock.unlock() }
         return clearGeneration == gen
     }
 
-    private func scheduleManifestWrite() {
-        lock.lock()
-        let generation = clearGeneration
-        lock.unlock()
+    /// Run `body` while no other store, in this process or another, changes the folder. Held for milliseconds:
+    /// sessions are written to temp files before taking it.
+    private static func withDirectoryLock<T>(_ directory: URL, _ body: () -> T) -> T {
+        let fd = Darwin.open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        defer { if fd >= 0 { Darwin.close(fd) } }   // also unlocks
+        if fd >= 0 { while flock(fd, LOCK_EX) != 0 && errno == EINTR {} }
+        return body()
+    }
 
+    private func readManifest() -> Manifest? {
+        guard let data = try? Data(contentsOf: manifestURL),
+              let m = try? JSONDecoder().decode(Manifest.self, from: data), m.version == Self.manifestVersion else { return nil }
+        return m
+    }
+
+    /// Pick up what other stores saved or removed. Costs one `stat` if nothing changed.
+    private func adoptManifest() {
+        let stamp = FileStamp.of(path: manifestURL.path)   // before reading, so a later change is noticed next time
+        lock.lock()
+        let known = stamp == manifestStamp
+        lock.unlock()
+        guard !known else { return }
+        let current = readManifest()?.entries ?? []
+        lock.lock()
+        entries = current.filter { !unreadable.contains($0.id) }
+        manifestStamp = stamp
+        lock.unlock()
+    }
+
+    /// Apply `change` and everything noted since the last write to the current manifest, then enforce the size limit.
+    /// False if the manifest could not be written, which leaves the old one in place.
+    @discardableResult
+    private func updateManifest(_ change: (inout Manifest) -> Void = { _ in }) -> Bool {
+        Self.ensurePrivateDirectory(directory)
+        let written = Self.withDirectoryLock(directory) { () -> Bool in
+            var m = readManifest() ?? Manifest()
+            lock.lock()
+            let (used, unreadable) = (self.used, self.unreadable)
+            self.used = []
+            lock.unlock()
+            m.entries.removeAll { unreadable.contains($0.id) }
+            for id in used {
+                guard let i = m.entries.firstIndex(where: { $0.id == id }) else { continue }
+                m.clock += 1
+                m.entries[i].lastUsed = m.clock
+            }
+            change(&m)
+            let evicted = evict(from: &m)
+            guard (try? writeManifestAtomic(m)) != nil else { return false }
+            for victim in evicted { try? FileManager.default.removeItem(at: fileURL(for: victim.id)) }
+            adopt(m)
+            return true
+        }
+        onChange?()
+        return written
+    }
+
+    /// Call with the folder locked, after writing `m`.
+    private func adopt(_ m: Manifest) {
+        let stamp = FileStamp.of(path: manifestURL.path)
+        lock.lock()
+        entries = m.entries
+        manifestStamp = stamp
+        lock.unlock()
+    }
+
+    /// Drop the least recently used entries until the rest fit.
+    private func evict(from m: inout Manifest) -> [Entry] {
+        var evicted: [Entry] = []
+        var total = m.entries.reduce(0) { $0 + $1.byteCount }
+        while total > maxBytes, let i = m.entries.indices.min(by: { m.entries[$0].lastUsed < m.entries[$1].lastUsed }) {
+            total -= m.entries[i].byteCount
+            evicted.append(m.entries.remove(at: i))
+        }
+        return evicted
+    }
+
+    /// Note a use of `id`, to be written with the next manifest. Call with `lock` held.
+    private func markUsedLocked(_ id: String) {
+        used.removeAll { $0 == id }
+        used.append(id)
+        scheduleManifestWriteLocked()
+    }
+
+    private func scheduleManifestWriteLocked() {
+        guard !manifestWriteScheduled else { return }
+        manifestWriteScheduled = true
+        let generation = clearGeneration
         writeQueue.async { [self] in
-            let manifestCopy: Manifest?
             lock.lock()
             manifestWriteScheduled = false
-            guard clearGeneration == generation else { lock.unlock(); return }
-            manifestCopy = makeManifestLocked()
+            let current = clearGeneration == generation
             lock.unlock()
-            if let manifestCopy {
-                try? writeManifestAtomic(manifestCopy)
-            }
+            if current { updateManifest() }
         }
     }
 
     private func recordHit(id: String) {
-        var shouldSchedule = false
-        lock.lock()
-        if let idx = entries.firstIndex(where: { $0.id == id }) {
-            clock &+= 1
-            entries[idx].lastUsed = clock
-            hits += 1
-            if !manifestWriteScheduled {
-                manifestWriteScheduled = true
-                shouldSchedule = true
-            }
-        }
-        lock.unlock()
-        if shouldSchedule { scheduleManifestWrite() }
+        lock.lock(); defer { lock.unlock() }
+        hits += 1
+        markUsedLocked(id)
     }
 
     private func removeCorruptEntry(id: String, url: URL) {
-        var shouldSchedule = false
         lock.lock()
-        let before = entries.count
         entries.removeAll { $0.id == id }
-        if entries.count != before && !manifestWriteScheduled {
-            manifestWriteScheduled = true
-            shouldSchedule = true
-        }
+        unreadable.insert(id)
+        scheduleManifestWriteLocked()
         lock.unlock()
         try? FileManager.default.removeItem(at: url)
-        if shouldSchedule { scheduleManifestWrite() }
     }
 
     private func writeManifestAtomic(_ manifest: Manifest) throws {
         let enc = JSONEncoder()
         enc.outputFormatting = [.sortedKeys]
-        let data = try enc.encode(manifest)
-        try Self.writeFileAtomic(data, to: manifestURL)
+        let file = try TemporaryFile(try enc.encode(manifest), for: manifestURL)
+        defer { file.discard() }
+        try file.publish()
     }
 
     private func loadAndRepairManifest() {
-        let fm = FileManager.default
-        var dirty = false
-        var loaded: Manifest?
-
-        if fm.fileExists(atPath: manifestURL.path) {
-            if let data = try? Data(contentsOf: manifestURL),
-               let m = try? JSONDecoder().decode(Manifest.self, from: data),
-               m.version == Self.manifestVersion {
-                loaded = m
-            } else {
-                // Corrupt or unsupported manifest: wipe everything in the cache directory cleanly.
-                Self.clearDirectory(directory)
-                entries = []
-                clock = 0
-                try? writeManifestAtomic(Manifest())
-                return
+        Self.withDirectoryLock(directory) {
+            let fm = FileManager.default
+            var m = Manifest()
+            var dirty = false
+            if fm.fileExists(atPath: manifestURL.path) {
+                if let loaded = readManifest() {
+                    m = loaded
+                } else {
+                    // Corrupt or unsupported manifest: wipe everything in the cache directory cleanly.
+                    Self.removeFiles(in: directory)
+                    dirty = true
+                }
             }
-        }
 
-        var validEntries: [Entry] = []
-        var knownIDs = Set<String>()
-        var maxLastUsed: UInt64 = 0
-
-        if let loaded {
-            clock = loaded.clock
-            for e in loaded.entries {
+            var knownIDs = Set<String>()
+            m.entries = m.entries.compactMap { e in
                 guard Self.isSafeID(e.id), e.tokenCount > 0, e.byteCount >= 0,
                       e.kind != SessionSnapshot.Kind.rewind.rawValue,
-                      knownIDs.insert(e.id).inserted else {
-                    dirty = true
-                    continue
-                }
-                let url = fileURL(for: e.id)
-                guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                      knownIDs.insert(e.id).inserted,
+                      let values = try? fileURL(for: e.id).resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
                       values.isRegularFile == true else {
                     dirty = true
-                    continue
+                    return nil
                 }
+                m.clock = max(m.clock, e.lastUsed)
                 let actualBytes = values.fileSize ?? e.byteCount
-                let fixed = (actualBytes == e.byteCount) ? e : Entry(
-                    id: e.id, checksum: e.checksum, kind: e.kind, tokenCount: e.tokenCount,
-                    mtpAligned: e.mtpAligned, mediaSpans: e.mediaSpans, prefixDigest: e.prefixDigest,
-                    byteCount: actualBytes, lastUsed: e.lastUsed)
                 if actualBytes != e.byteCount { dirty = true }
-                maxLastUsed = max(maxLastUsed, fixed.lastUsed)
-                validEntries.append(fixed)
+                return e.with(byteCount: actualBytes, lastUsed: e.lastUsed)
             }
-        }
-        clock = max(clock, maxLastUsed)
 
-        // Delete orphan .m5session files and stale temp files.
-        if let urls = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
-            for url in urls {
+            // Delete orphan .m5session files and the temp files of stores that are gone.
+            for url in (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? [] {
                 let name = url.lastPathComponent
                 if url.pathExtension == Self.sessionExtension {
-                    let stem = url.deletingPathExtension().lastPathComponent
-                    if !knownIDs.contains(stem) {
-                        try? fm.removeItem(at: url)
-                    }
+                    if !knownIDs.contains(url.deletingPathExtension().lastPathComponent) { try? fm.removeItem(at: url) }
                 } else if name.hasPrefix(".") && name.hasSuffix(".tmp") {
-                    try? fm.removeItem(at: url)
+                    TemporaryFile.removeIfAbandoned(url)
                 }
             }
-        }
 
-        entries = validEntries
-        while totalBytesLocked() > maxBytes,
-              let victimIdx = entries.indices.min(by: { entries[$0].lastUsed < entries[$1].lastUsed }) {
-            let victim = entries.remove(at: victimIdx)
-            try? fm.removeItem(at: fileURL(for: victim.id))
-            dirty = true
-        }
-
-        if dirty {
-            try? writeManifestAtomic(makeManifestLocked())
+            let evicted = evict(from: &m)
+            for victim in evicted { try? fm.removeItem(at: fileURL(for: victim.id)) }
+            if dirty || !evicted.isEmpty { try? writeManifestAtomic(m) }
+            adopt(m)
         }
     }
 
-    private static func ensurePrivateDirectory(_ dir: URL) {
+    fileprivate static func ensurePrivateDirectory(_ dir: URL) {
         let fm = FileManager.default
         if !fm.fileExists(atPath: dir.path) {
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true,
@@ -482,44 +497,71 @@ public final class DiskSessionStore: @unchecked Sendable {
         }
         Darwin.chmod(dir.path, 0o700)
     }
+}
 
-    /// Write `data` to a `0600` temp file in the same directory and atomically rename into place.
-    private static func writeFileAtomic(_ data: Data, to url: URL) throws {
-        ensurePrivateDirectory(url.deletingLastPathComponent())
-        let tmpURL = url.deletingLastPathComponent()
-            .appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
-        let fd = Darwin.open(tmpURL.path, O_WRONLY | O_CREAT | O_TRUNC, mode_t(0o600))
-        guard fd >= 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
-        let writeError: Error? = data.withUnsafeBytes { raw -> Error? in
-            guard let base = raw.baseAddress, raw.count > 0 else { return nil }
-            var off = 0
-            while off < raw.count {
-                let n = Darwin.write(fd, base.advanced(by: off), raw.count - off)
-                if n < 0 {
-                    if errno == EINTR { continue }
-                    return POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+private extension DiskSessionStore.Entry {
+    func with(byteCount: Int, lastUsed: UInt64) -> Self {
+        Self(id: id, checksum: checksum, kind: kind, tokenCount: tokenCount, mtpAligned: mtpAligned, mediaSpans: mediaSpans,
+             prefixDigest: prefixDigest, byteCount: byteCount, lastUsed: lastUsed)
+    }
+}
+
+/// A complete `0600` file that takes its final name in one step. It stays locked until then, so a store that opens the
+/// folder meanwhile can tell it from one a crash left behind.
+private final class TemporaryFile {
+    private let path: String
+    private let target: String
+    private var fd: Int32
+
+    init(_ data: Data, for url: URL) throws {
+        let folder = url.deletingLastPathComponent()
+        DiskSessionStore.ensurePrivateDirectory(folder)
+        target = url.path
+        path = folder.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp").path
+        fd = Darwin.open(path, O_WRONLY | O_CREAT | O_TRUNC | O_EXLOCK | O_CLOEXEC, mode_t(0o600))
+        guard fd >= 0 else { throw Self.lastError() }
+        do {
+            try data.withUnsafeBytes { raw in
+                var off = 0
+                while off < raw.count {
+                    let n = Darwin.write(fd, raw.baseAddress! + off, raw.count - off)
+                    if n < 0 && errno == EINTR { continue }
+                    guard n > 0 else { throw Self.lastError() }
+                    off += n
                 }
-                off += n
             }
-            return nil
-        }
-        _ = Darwin.fchmod(fd, mode_t(0o600))
-        let closeRC = Darwin.close(fd)
-        if let writeError {
-            _ = Darwin.unlink(tmpURL.path)
-            throw writeError
-        }
-        if closeRC != 0 {
-            let err = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-            _ = Darwin.unlink(tmpURL.path)
-            throw err
-        }
-        if Darwin.rename(tmpURL.path, url.path) != 0 {
-            let err = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-            _ = Darwin.unlink(tmpURL.path)
-            throw err
+            _ = Darwin.fchmod(fd, mode_t(0o600))
+        } catch {
+            discard()
+            throw error
         }
     }
+
+    deinit { discard() }
+
+    func publish() throws {
+        guard Darwin.rename(path, target) == 0 else { throw Self.lastError() }
+        close()
+    }
+
+    /// Delete the file unless it was published.
+    func discard() {
+        guard fd >= 0 else { return }
+        _ = Darwin.unlink(path)
+        close()
+    }
+
+    private func close() {
+        if fd >= 0 { _ = Darwin.close(fd) }
+        fd = -1
+    }
+
+    static func removeIfAbandoned(_ url: URL) {
+        let fd = Darwin.open(url.path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { return }
+        defer { _ = Darwin.close(fd) }
+        if flock(fd, LOCK_EX | LOCK_NB) == 0 { _ = Darwin.unlink(url.path) }
+    }
+
+    private static func lastError() -> POSIXError { POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
 }
