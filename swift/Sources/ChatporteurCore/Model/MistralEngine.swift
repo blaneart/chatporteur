@@ -28,8 +28,6 @@ public struct EngineOptions: Sendable {
     public var noCacheStreaming: Bool = true
     /// Share a single global cold staging slab across all streamed oQh2 layers (frees ~3.5 GiB on Flash 422B).
     public var sharedColdSlab: Bool = true
-    /// LFRU heat halving interval in routing steps (512 default; lower values like 32-64 adapt faster to topic shifts).
-    public var decayInterval: Int = 512
     /// Non-uniform early-layer hot-slot boost (`1.0` = uniform; e.g. `1.4..1.6` gives early layers higher residency).
     public var earlyLayerBoost: Double = 1.0
     public var loadMTP: Bool = true
@@ -388,7 +386,6 @@ public final class MistralEngine: @unchecked Sendable {
     /// Allows zero-sync RAM-only Turbo drafting at `warmFraction >= 0.55` during exact self-speculation
     /// (decoding with `--zero-sync` alone keeps the stricter `isCacheWarm` 80% threshold).
     var allowPartialResidentDraft: Bool = false
-    var prefillForcePromote: Bool = false
     var softRefreshActive: Bool = false
     /// Specific MoE layer indices scheduled for selective async soft-refresh on the current decode round.
     var refreshLayers: Set<Int> = []
@@ -396,9 +393,6 @@ public final class MistralEngine: @unchecked Sendable {
     var starveExactRefresh: Bool = false
     /// Bitmask of MoE layer indices that actually executed zero-sync resident routing (and wrote `routerStats`) in the last forward.
     var zeroSyncRanMask: UInt64 = 0
-    /// Prefill chunk counter in Turbo mode (`expertCacheBias < 0`) so LFRU heat decays smoothly across topic shifts
-    /// even though zero-sync decode skips `cache.access` (preventing `decayInterval = 512` from never firing).
-    private var turboPrefillChunks: Int = 0
     /// Which of `(g.state, g.snapshot)` currently holds the committed state (`0 = state, 1 = snapshot`).
     /// The other buffer holds the pre-block (linear) or post-t0 (tree) checkpoint.
     private var activeGDPBuf: Int = 0
@@ -689,7 +683,7 @@ public final class MistralEngine: @unchecked Sendable {
             if let li = layerIdx, let st = streamer, let lay = st.layout(li) {
                 let layerHot = hotSlotsByLayer[li] ?? avgHotSlots
                 let sl = try StreamedExpertLayer(context: ctx, streamer: st, layer: li, hotSlots: layerHot,
-                                                 coldSlots: coldSlots, decayInterval: options.decayInterval,
+                                                 coldSlots: coldSlots,
                                                  sharedColdSlab: lay.mode == "oqh2" ? sharedCold : nil)
                 var signs: (BufferRef, BufferRef)? = nil
                 if lay.mode == "oqh2" {
@@ -1959,7 +1953,6 @@ public final class MistralEngine: @unchecked Sendable {
                         if pf.canStage(unpredictedMisses: unpredicted) {
                             let r = try st.planResolvePrefetched(
                                 expertIds: allIds, scores: allScores,
-                                forcePromote: prefillForcePromote || isSoftRefresh || isExactStarve,
                                 prefetchedReady: claimed.ready, prefetchedInFlight: claimed.inFlight,
                                 coldCap: pf.fallbackSlots)
                             mapped = r.slots; jobs = r.jobs; deferredPromotes = r.deferredPromotes
@@ -1968,13 +1961,11 @@ public final class MistralEngine: @unchecked Sendable {
                         } else {
                             pf.stopAndWait()
                             activePrefetcher = nil
-                            let r = try st.planResolve(expertIds: allIds, scores: allScores,
-                                                       forcePromote: prefillForcePromote || isSoftRefresh || isExactStarve)
+                            let r = try st.planResolve(expertIds: allIds, scores: allScores)
                             mapped = r.slots; jobs = r.jobs
                         }
                     } else {
-                        let r = try st.planResolve(expertIds: allIds, scores: allScores,
-                                                   forcePromote: prefillForcePromote || isSoftRefresh || isExactStarve)
+                        let r = try st.planResolve(expertIds: allIds, scores: allScores)
                         mapped = r.slots; jobs = r.jobs
                     }
                     for i in 0..<mapped.count { slotsP[i] = mapped[i] }
@@ -2040,8 +2031,7 @@ public final class MistralEngine: @unchecked Sendable {
                         pf.stopAndWait()
                         activePrefetcher = nil
                     }
-                    let waves = st.planResolveWaves(expertIds: allIds, scores: allScores,
-                                                    forcePromote: prefillForcePromote || isSoftRefresh || isExactStarve)
+                    let waves = st.planResolveWaves(expertIds: allIds, scores: allScores)
                     let w0 = waves[0]
                     for i in 0..<w0.slots.count { slotsP[i] = w0.slots[i] }
                     let ioHandle = st.streamer.loadAsync(layer: st.layerIdx, jobs: w0.jobs, hotSlab: slab, coldSlab: coldSlab)
@@ -2606,13 +2596,12 @@ public final class MistralEngine: @unchecked Sendable {
                                                     floor: promptExpertFloor, normalize: c.normTopkProb)
                     scP.update(from: scores, count: scores.count)
                 }
-                let promoteNow = prefillForcePromote || isSoftRefresh || isExactStarve
                 if st.maxColdStagingNeeded(for: all, scores: scores) <= st.coldSlots {
-                    let mapped = try st.resolve(expertIds: all, scores: scores, forcePromote: promoteNow)
+                    let mapped = try st.resolve(expertIds: all, scores: scores)
                     for i in 0..<mapped.count { slots[i] = mapped[i] }
                     try experts(rows: 0..<T, indices: sc.moeSlotIds)
                 } else if isOqh2 {
-                    let waves = st.planResolveWaves(expertIds: all, scores: scores, forcePromote: promoteNow)
+                    let waves = st.planResolveWaves(expertIds: all, scores: scores)
                     for (wIdx, wave) in waves.enumerated() {
                         if wIdx > 0 { try s.sync() }
                         try st.load(wave.jobs)
@@ -2623,8 +2612,7 @@ public final class MistralEngine: @unchecked Sendable {
                     for r in 0..<T {
                         if r > 0 { try s.sync() }
                         let mapped = try st.resolve(expertIds: Array(all[(r * K)..<((r + 1) * K)]),
-                                                    scores: Array(scores[(r * K)..<((r + 1) * K)]),
-                                                    forcePromote: promoteNow)
+                                                    scores: Array(scores[(r * K)..<((r + 1) * K)]))
                         for i in 0..<K { slots[r * K + i] = mapped[i] }
                         try experts(rows: r..<(r + 1), indices: sc.moeSlotIds)
                     }
@@ -2963,9 +2951,8 @@ public final class MistralEngine: @unchecked Sendable {
         try setDenseShadow(sharedBits: o.denseShadowSharedBits, gdpBits: o.denseShadowGDPBits)
         allowZeroSyncResident = false
         allowPartialResidentDraft = false
-        prefillForcePromote = (o.expertCacheBias < 0)
         reset()
-        defer { reset(); allowZeroSyncResident = false; prefillForcePromote = false; expertBlockBias = 0.0; routerMaxK = 0 }
+        defer { reset(); allowZeroSyncResident = false; expertBlockBias = 0.0; routerMaxK = 0 }
         let D = config.hiddenSize, V = config.vocabSize
         promptExpertFloor = o.promptExpertFloor
         defer { promptExpertFloor = 0 }
@@ -2980,7 +2967,6 @@ public final class MistralEngine: @unchecked Sendable {
             i = end
         }
         // Evaluate each target position in T=4 verify-sized chunks (exact match to decode block coalescing!)
-        prefillForcePromote = false
         promptExpertFloor = 0
         allowZeroSyncResident = (o.expertCacheBias < 0)
         expertBlockBias = o.expertBlockBias
@@ -3444,7 +3430,6 @@ public final class MistralEngine: @unchecked Sendable {
         useDenseShadows = !useSelfSpec || o.denseShadowSharedBits > 0 || o.denseShadowGDPBits > 0
         allowZeroSyncResident = false
         allowPartialResidentDraft = false
-        prefillForcePromote = (o.expertCacheBias < 0)
         softRefreshActive = false
         refreshLayers = []
         starveExactRefresh = false
@@ -3458,12 +3443,12 @@ public final class MistralEngine: @unchecked Sendable {
                 for l in layers {
                     if case .streamed(let st, _) = l.moe?.experts {
                         let hits = st.consumeSlotHits()
-                        if !hits.isEmpty { st.cache.recordResidentHits(hits, steps: zeroSyncRounds) }
+                        if !hits.isEmpty { st.cache.recordResidentHits(hits, rounds: zeroSyncRounds) }
                     }
                 }
             }
             allowZeroSyncResident = false; allowPartialResidentDraft = false
-            prefillForcePromote = false; softRefreshActive = false
+            softRefreshActive = false
             refreshLayers = []; starveExactRefresh = false; useDenseShadows = true
             // Stop the round's prefetcher itself: `activePrefetcher` is still nil when a draft pass throws, and a worker
             // left running would keep writing into staging slots the next request reads.
@@ -3805,15 +3790,6 @@ public final class MistralEngine: @unchecked Sendable {
             }
             try finishSession(s)
             position += chunk.count
-            if o.expertCacheBias < 0 {
-                turboPrefillChunks += 1
-                if turboPrefillChunks >= 40 {
-                    turboPrefillChunks = 0
-                    for l in layers {
-                        if case .streamed(let st, _) = l.moe?.experts { st.cache.decay() }
-                    }
-                }
-            }
             if !isLast && useMTP {
                 mtpPosition += isCheckpointEnd ? chunk.count - 1 : chunk.count
                 fedRows = isCheckpointEnd ? 1 : chunk.count
@@ -3970,7 +3946,6 @@ public final class MistralEngine: @unchecked Sendable {
             let refreshDue = o.expertCacheRefreshEvery > 0 && tel.verifyRounds > 0
                 && (tel.verifyRounds % o.expertCacheRefreshEvery == 0)
             let warmOpening = needWarmOpening && tel.verifyRounds < 1
-            prefillForcePromote = warmOpening || refreshDue
             promptExpertFloor = warmOpening ? o.promptExpertFloor : 0
             softRefreshActive = refreshDue
             allowZeroSyncResident = (o.expertCacheBias < 0) && !refreshDue && !warmOpening
@@ -4023,7 +3998,6 @@ public final class MistralEngine: @unchecked Sendable {
                         let savedBlockBias = expertBlockBias
                         let savedFastVerifyHead = useFastVerifyHead
                         let savedPromptFloor = promptExpertFloor
-                        let savedPrefillForce = prefillForcePromote
                         let savedSoftRefresh = softRefreshActive
                         let savedRefreshLayers = refreshLayers
                         let savedStarveExact = starveExactRefresh
@@ -4039,7 +4013,6 @@ public final class MistralEngine: @unchecked Sendable {
                             expertBlockBias = savedBlockBias
                             useFastVerifyHead = savedFastVerifyHead
                             promptExpertFloor = savedPromptFloor
-                            prefillForcePromote = savedPrefillForce
                             softRefreshActive = savedSoftRefresh
                             refreshLayers = savedRefreshLayers
                             starveExactRefresh = savedStarveExact
@@ -4071,7 +4044,6 @@ public final class MistralEngine: @unchecked Sendable {
                         expertBlockBias = useSelfSpecMTP ? o.selfSpeculateDraftBlockBias : 0.0
                         useFastVerifyHead = o.selfSpeculateDraftFastHead && lmHeadColEnergy != nil
                         promptExpertFloor = 0
-                        prefillForcePromote = false
                         softRefreshActive = false
                         refreshLayers = []
                         starveExactRefresh = false

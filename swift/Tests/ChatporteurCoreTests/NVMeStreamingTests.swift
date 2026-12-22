@@ -640,12 +640,25 @@ final class NVMeStreamingTests: XCTestCase {
 
         // A failed replacement loses the newcomer and the expert it displaced, but not the others.
         try write(Data())
-        XCTAssertThrowsError(try layer.resolve(expertIds: Array(repeating: 9, count: 40), scores: nil, forcePromote: true))
+        XCTAssertThrowsError(try layer.resolve(expertIds: [9]))
         let left = Set(layer.residentExpertsByHeat())
         XCTAssertEqual(left.count, 2)
         XCTAssertTrue(left.isSubset(of: [0, 5, 7]))
         try write(good)
         for (e, slot) in zip([9, 0, 5, 7], try layer.resolve(expertIds: [9, 0, 5, 7])) { assertHolds(e, slot) }
+    }
+
+    /// Experts that a long prompt used in every row once kept newer ones out, and each round read those again.
+    func testExpertsAreNotReadAgainInTheNextRound() throws {
+        let dir = try makeCheckpoint(), packed = dir + "/packed"
+        try PackedExpertsWriter.packCheckpoint(modelDirectory: dir, to: packed)
+        let streamer = try PreadExpertStreamer(directory: packed)
+        let layer = try StreamedExpertLayer(context: TS.ctx, streamer: streamer, layer: moeLayers[0], hotSlots: 4, coldSlots: 4)
+        let prompt = (0..<32).flatMap { _ in [Int32](0..<4) }
+        for _ in 0..<8 { _ = try layer.resolve(expertIds: prompt) }
+        XCTAssertEqual(streamer.stats.reads, 4)
+        for _ in 0..<5 { _ = try layer.resolve(expertIds: [20, 21]) }
+        XCTAssertEqual(streamer.stats.reads, 6, "read once, then cached")
     }
 
     func testReplyAfterAFailedReadMatchesAFreshEngine() throws {
