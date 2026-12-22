@@ -1,0 +1,35 @@
+docs/SERVER.md
+  s_9ec99e5d30da86::t_0cf6f545157aa8 109-112
+swift/Sources/ChatporteurAppCore/InferenceClient.swift
+  s_9ec99e5d30da86::t_2747cdb30cac8c 437-442,656-658,695-701
+swift/Sources/ChatporteurCore/Model/Generation.swift
+  s_9ec99e5d30da86::t_6a0d12349893dd 298,300-302
+swift/Sources/ChatporteurCore/Model/MistralEngine.swift
+  s_9ec99e5d30da86::t_4ce08830e9e3ba 440-441,3423-3424,3473,4698
+swift/Sources/ChatporteurCore/Model/ToolCalling.swift
+  s_9ec99e5d30da86::t_5db68cd414e83a 18,47,351-352,358-359,446-448,455-457,460,465-471,480-519
+swift/Sources/ChatporteurCore/Server/StopSequenceFilter.swift
+  s_9ec99e5d30da86::t_61d1a1fd055c0c 17
+swift/Tests/ChatporteurAppTests/APIRequestHandlingTests.swift
+  s_9ec99e5d30da86::t_de864296516ff0 162,166-292
+swift/Tests/ChatporteurAppTests/PromptSegmentTests.swift
+  s_9ec99e5d30da86::t_5634cdc4d584d5 70
+swift/Tests/ChatporteurCoreTests/ToolCallingTests.swift
+  s_9ec99e5d30da86::t_c9e964549c56c5 84-87,91-92,98,101-102,138,142,149-153,156,164-214,231
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "3f94fbb072ce51c802733f07ac24264c344d3cb0",
+  "prompts": {},
+  "sessions": {
+    "s_9ec99e5d30da86": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "9c75d640-303a-44cf-97ca-dfb184ee69ef",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
