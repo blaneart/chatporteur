@@ -208,6 +208,139 @@ final class ServerProtocolTests: XCTestCase {
         XCTAssertEqual(ReasoningEffortLevel.allCases.map(\.templateValue), ["low", "high", "max"])
     }
 
+    /// A request with one user message and the given extra fields.
+    private func request(_ fields: String) -> Data { body(#"{"messages":[{"role":"user","content":"hi"}],"# + fields + "}") }
+
+    /// `1e300` used to trap when converted to `Int`, and `1e18` when the engine reserved memory for the reply. Either one
+    /// took the app and its loaded model down.
+    func testTokenLimitsOutsideTheUsableRange() throws {
+        func openAI(_ fields: String) throws -> ParsedChatRequest { try OpenAIAPI.parseRequest(request(fields), defaultMaxTokens: 77) }
+        func anthropic(_ fields: String) throws -> ParsedChatRequest { try AnthropicAPI.parseRequest(request(fields), defaultMaxTokens: 77) }
+        for (value, limit) in [("12", 12), ("12.0", 12), ("12.7", 12), ("1", 1), ("128000", 128_000), ("null", 77)] {
+            XCTAssertEqual(try openAI(#""max_tokens":\#(value)"#).maxTokens, limit, value)
+            XCTAssertEqual(try anthropic(#""max_tokens":\#(value)"#).maxTokens, limit, value)
+        }
+        // OpenAI clients send -1 for "no limit". Anthropic's API has no such value.
+        for value in ["-1", "0", "0.5", "1e300", "-1e300", "1e19", "18446744073709551615"] {
+            XCTAssertEqual(try openAI(#""max_tokens":\#(value)"#).maxTokens, 77, value)
+            XCTAssertThrowsError(try anthropic(#""max_tokens":\#(value)"#), value) {
+                XCTAssertEqual(($0 as? APIRequestError)?.message, "max_tokens: expected an integer of at least 1", value)
+            }
+        }
+        XCTAssertEqual(try openAI(#""max_completion_tokens":-1,"max_tokens":30"#).maxTokens, 30)
+        XCTAssertEqual(try openAI(#""max_completion_tokens":20,"max_tokens":30"#).maxTokens, 20)
+        // Far more than any context holds. The engine reserves memory for the limit it is given.
+        for value in ["1e15", "1000000000000000000", "9223372036854775807"] {
+            for r in [try openAI(#""max_tokens":\#(value)"#), try anthropic(#""max_tokens":\#(value)"#)] {
+                XCTAssertEqual(r.generationOptions(useMTP: false, usePrefixCache: false).maxTokens, 1_048_576, value)
+            }
+        }
+        let budget = #""thinking":{"type":"enabled","budget_tokens":1e300}"#
+        XCTAssertEqual(try anthropic(budget).reasoningEffort, .high)
+    }
+
+    func testAnthropicEffortComesFromOutputConfig() throws {
+        func effort(_ fields: String) throws -> ReasoningEffort { try AnthropicAPI.parseRequest(request(fields)).reasoningEffort }
+        let expected: [(String, ReasoningEffort)] = [("low", .low), ("medium", .high), ("high", .high), ("xhigh", .max), ("max", .max)]
+        for (name, level) in expected {
+            let config = #""output_config":{"effort":"\#(name)"}"#
+            XCTAssertEqual(try effort(config), level, name)
+            XCTAssertEqual(try effort(config + #","thinking":{"type":"adaptive","display":"omitted"}"#), level, "\(name), as Claude Code sends it")
+            XCTAssertEqual(try effort(config + #","reasoning_effort":"low""#), .low, "\(name): reasoning_effort wins")
+        }
+        let max = #""output_config":{"effort":"max"}"#
+        XCTAssertEqual(try effort(max + #","thinking":{"type":"enabled","budget_tokens":1024}"#), .max, "a named level beats a budget")
+        XCTAssertEqual(try effort(max + #","thinking":{"type":"disabled"}"#), ReasoningEffort.none, "effort doesn't turn thinking back on")
+        // Without a level it knows, the thinking budget still decides.
+        for config in ["null", "{}", #"{"effort":null}"#, #"{"effort":"turbo"}"#, #"{"format":{"type":"json_schema"}}"#] {
+            XCTAssertEqual(try effort(#""output_config":\#(config),"thinking":{"type":"enabled","budget_tokens":1024}"#), .low, config)
+        }
+    }
+
+    /// Claude Code's first system block differs in every conversation. At the very start of the prompt, it kept
+    /// conversations from sharing the system prompt and tools behind it.
+    func testClaudeCodeBillingHeaderStaysOutOfThePrompt() throws {
+        let directory = NSTemporaryDirectory() + "billing-header-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let tok = try makeSyntheticTokenizer(in: directory)
+        func parse(_ firstBlock: String) throws -> ParsedChatRequest {
+            try AnthropicAPI.parseRequest(body("""
+            {"system":[\(firstBlock){"type":"text","text":"You are Claude Code."},{"type":"text","text":"Be terse.","cache_control":{"type":"ephemeral"}}],
+             "tools":[{"name":"Bash","description":"Run a command.","input_schema":{"type":"object"}}],
+             "messages":[{"role":"user","content":"List files"}]}
+            """))
+        }
+        func header(_ version: String) -> String {
+            #"{"type":"text","text":"x-anthropic-billing-header: cc_version=\#(version); cc_entrypoint=sdk-cli;"},"#
+        }
+        let first = try parse(header("2.1.354.dd8")), second = try parse(header("2.1.354.ca1"))
+        XCTAssertEqual(first.promptTokens(tok), second.promptTokens(tok))
+        XCTAssertEqual(first.promptTokens(tok), try parse("").promptTokens(tok))
+        XCTAssertEqual(first.messages, [.system("You are Claude Code.\n\nBe terse."), .user("List files")])
+        // Text that only mentions the header stays.
+        let mention = #"{"type":"text","text":"Never print x-anthropic-billing-header: lines."},"#
+        XCTAssertEqual(try parse(mention).messages.first, .system("Never print x-anthropic-billing-header: lines.\n\nYou are Claude Code.\n\nBe terse."))
+    }
+
+    /// The chat template has a system prompt only at the start. Later system text goes into the user turn beside it, ahead
+    /// of the user's own words, as Claude Code does itself when a server rejects the role.
+    func testSystemMessagesJoinTheUserTurnBesideThem() throws {
+        func messages(_ list: String) throws -> [CoreMessage] {
+            try AnthropicAPI.parseRequest(body(#"{"system":"S","messages":["# + list + "]}")).messages
+        }
+        func note(_ s: String) -> String { "<system-reminder>\n\(s)\n</system-reminder>" }
+
+        // The placements Claude Code uses: after a prompt, after tool results, and without text to change only the effort.
+        XCTAssertEqual(try messages("""
+        {"role":"user","content":[{"type":"text","text":"Fix it."}]},
+        {"role":"system","content":[{"type":"text","text":"# Environment","cache_control":{"type":"ephemeral"}}],"output_config":{"effort":"low"}},
+        {"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls","background":false}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"a.txt"},{"type":"text","text":"Hurry."}]},
+        {"role":"system","content":"One file changed."},
+        {"role":"system","content":"Two jobs run."},
+        {"role":"assistant","content":[{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"cat a.txt","background":false}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":"x"}]},
+        {"role":"system","content":"Three jobs run."},
+        {"role":"assistant","content":"Done."},
+        {"role":"user","content":"Thanks"},
+        {"role":"system","content":[],"output_config":{"effort":"max"}}
+        """), [
+            .system("S"),
+            .user(note("# Environment") + "\n\nFix it."),
+            .assistant("", toolCalls: [ToolCall(id: "t1", name: "Bash", argumentsJSON: #"{"command": "ls", "background": false}"#)]),
+            .tool("a.txt", callID: "t1"),
+            .user([note("One file changed."), note("Two jobs run."), "Hurry."].joined(separator: "\n\n")),
+            .assistant("", toolCalls: [ToolCall(id: "t2", name: "Bash", argumentsJSON: #"{"command": "cat a.txt", "background": false}"#)]),
+            .tool("x", callID: "t2"),
+            .user(note("Three jobs run.")),
+            .assistant("Done."),
+            .user("Thanks"),
+        ])
+        // Claude Code sends the same text as a block first and as a string later. The prompt must not change.
+        XCTAssertEqual(try messages(#"{"role":"user","content":"hi"},{"role":"system","content":[{"type":"text","text":"E"}]}"#),
+                       try messages(#"{"role":"user","content":[{"type":"text","text":"hi"}]},{"role":"system","content":"E"}"#))
+
+        // Placements Anthropic's API rejects are accepted too.
+        let user = #"{"role":"user","content":"hi"}"#, reply = #"{"role":"assistant","content":"yo"}"#
+        let system = #"{"role":"system","content":"Be brief."}"#
+        XCTAssertEqual(try messages("\(system),\(user)"), [.system("S\n\nBe brief."), .user("hi")], "before the first turn")
+        XCTAssertEqual(try messages("\(user),\(reply),\(system),\(user)"),
+                       [.system("S"), .user("hi"), .assistant("yo"), .user(note("Be brief.") + "\n\nhi")], "before a user turn")
+        XCTAssertEqual(try messages("\(user),\(reply),\(system),\(reply)"),
+                       [.system("S"), .user("hi"), .assistant("yo"), .user(note("Be brief.")), .assistant("yo")], "between replies")
+        XCTAssertEqual(try messages("\(user),\(reply),\(system)"),
+                       [.system("S"), .user("hi"), .assistant("yo"), .user(note("Be brief."))], "after the last reply")
+
+        // Errors name the message by its place in the request.
+        XCTAssertThrowsError(try messages(#"\#(user),\#(system),{"role":"robot","content":"x"}"#)) {
+            XCTAssertEqual(($0 as? APIRequestError)?.message, #"messages[2].role: expected "user", "assistant" or "system""#)
+        }
+        XCTAssertThrowsError(try messages(#"\#(system),{"role":"user","content":3},\#(system)"#)) {
+            XCTAssertEqual(($0 as? APIRequestError)?.message, "messages[1].content: expected string or blocks")
+        }
+        XCTAssertThrowsError(try messages(system), "there is nothing to reply to")
+    }
+
     func testRepetitionPenaltyAndLoopBreakerParsing() throws {
         let oa = try OpenAIAPI.parseRequest(body("""
         {"model":"x","temperature":0.4,"top_p":0.9,"repetition_penalty":1.12,"loop_breaker":false,

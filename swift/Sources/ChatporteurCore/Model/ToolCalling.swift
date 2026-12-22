@@ -49,7 +49,7 @@ public struct ToolCall: Codable, Sendable, Equatable {
     public static func normalizeArguments(_ raw: String) -> String {
         let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if t.isEmpty { return "{}" }
-        if JSONValue.parse(t) != nil { return t }
+        if let valid = decodable(t) { return valid }
         // close what is open
         var stack: [Character] = []
         var inString = false, escape = false
@@ -70,16 +70,22 @@ public struct ToolCall: Codable, Sendable, Equatable {
             }
         }
         if let end = lastComplete {
-            let prefix = String(t[...end])
-            if JSONValue.parse(prefix) != nil { return prefix }   // trailing junk after a complete value
+            if let valid = decodable(String(t[...end])) { return valid }   // trailing junk after a complete value
         }
         var fixed = t
         if inString { if escape { fixed.removeLast() }; fixed += "\"" }
         var trimmed = fixed
         while let l = trimmed.last, l == "," || l == ":" || l.isWhitespace { trimmed.removeLast() }
-        let closed = trimmed + String(stack.reversed())
-        if JSONValue.parse(closed) != nil { return closed }
+        if let valid = decodable(trimmed + String(stack.reversed())) { return valid }
         return JSONValue.object([("_raw_arguments", .string(raw))]).serialized(style: .compact)
+    }
+
+    /// `text` if it is JSON. One that `JSONSerialization` rejects over half an escaped emoji (`\ud83d` alone) is written
+    /// out again with U+FFFD in its place, so clients still get the arguments.
+    private static func decodable(_ text: String) -> String? {
+        guard let value = JSONValue.parse(text) else { return nil }
+        let accepted = (try? JSONSerialization.jsonObject(with: Data(text.utf8), options: [.fragmentsAllowed])) != nil
+        return accepted ? text : value.serialized(style: .python)
     }
 }
 
@@ -298,7 +304,9 @@ public indirect enum JSONValue: Sendable, Equatable {
         }
 
         mutating func hex4() -> UInt32? {
-            guard i + 4 <= b.count, let v = UInt32(String(decoding: b[i..<(i + 4)], as: UTF8.self), radix: 16) else { return nil }
+            // `UInt32(_:radix:)` also takes a sign, which sorts before the digits.
+            guard i + 4 <= b.count, b[i] >= UInt8(ascii: "0"),
+                  let v = UInt32(String(decoding: b[i..<(i + 4)], as: UTF8.self), radix: 16) else { return nil }
             i += 4
             return v
         }
@@ -326,10 +334,16 @@ public indirect enum JSONValue: Sendable, Equatable {
                     case UInt8(ascii: "u"):
                         guard var cp = hex4() else { return nil }
                         if cp >= 0xD800, cp < 0xDC00, i + 6 <= b.count, b[i] == 0x5C, b[i + 1] == UInt8(ascii: "u") {
+                            let next = i
                             i += 2
                             guard let lo = hex4() else { return nil }
-                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo &- 0xDC00)
+                            if lo >= 0xDC00, lo < 0xE000 {
+                                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+                            } else {
+                                i = next   // not the other half of a pair: read it on its own
+                            }
                         }
+                        // Half a pair is not a scalar and becomes U+FFFD.
                         out.append(contentsOf: Array(String(Unicode.Scalar(cp).map(Character.init) ?? "\u{FFFD}").utf8))
                     default: return nil
                     }
