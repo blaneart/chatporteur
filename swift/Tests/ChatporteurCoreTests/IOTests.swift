@@ -266,40 +266,73 @@ final class IOTests: XCTestCase {
 
     // MARK: LFRU
 
-    func testLFRUScoreHysteresisAndDecay() {
-        XCTAssertEqual(LFRUExpertCache.score(heat: 3, last: 10, clock: 10), (3 << 8) | 255)
-        XCTAssertEqual(LFRUExpertCache.score(heat: 1, last: 0, clock: 300), 1 << 8)
-        // 25% + 4-heat hysteresis
-        let resident = LFRUExpertCache.score(heat: 8, last: 1, clock: 1)
-        XCTAssertFalse(LFRUExpertCache.shouldPromote(candidate: resident + resident / 4 + (4 << 8), resident: resident))
-        XCTAssertTrue(LFRUExpertCache.shouldPromote(candidate: resident + resident / 4 + (4 << 8) + 1, resident: resident))
-
-        let c = LFRUExpertCache(numExperts: 16, numSlots: 2, decayInterval: 4)
-        // fill empty slots unconditionally
+    func testLFRUKeepsEveryMissInPlaceOfTheLeastUsedExpert() {
+        let c = LFRUExpertCache(numExperts: 16, numSlots: 3)
         var r = c.access([1, 2])
         XCTAssertEqual(r.slot, [-1, -1])
-        XCTAssertEqual(r.promoted, [0, 1])
+        XCTAssertEqual(r.promoted, [0, 1], "empty slots first")
+        for _ in 0..<5 { XCTAssertEqual(c.access([1]).slot, [0]) }
+        XCTAssertEqual(c.access([7]).promoted, [2])
+        // One use is enough to get in, whatever the others have done. Expert 2 was used once, longest ago.
+        r = c.access([8])
+        XCTAssertEqual(r.promoted, [1])
+        XCTAssertEqual(r.evicted, [2])
+        XCTAssertEqual(c.access([1, 7, 8]).slot, [0, 2, 1], "all three are cached now")
+        // Six uses outlast newer single uses, but not forever.
+        for e in 9..<13 { _ = c.access([e]) }
         XCTAssertEqual(c.slot(of: 1), 0)
-        XCTAssertEqual(c.slot(of: 2), 1)
-        // hits
-        r = c.access([1, 2])
-        XCTAssertEqual(r.slot, [0, 1])
-        // a cold newcomer cannot evict hot residents
-        r = c.access([7])
-        XCTAssertEqual(r.promoted, [-1])
-        XCTAssertEqual(c.slot(of: 7), -1)
-        // after the residents age and the newcomer heats up, it gets promoted
-        for _ in 0..<12 { _ = c.access([7]) }
-        XCTAssertGreaterThanOrEqual(c.slot(of: 7), 0)
+        for _ in 0..<40 { _ = c.access([14]); _ = c.access([15]) }
+        _ = c.access([13])
+        XCTAssertEqual(c.slot(of: 1), -1)
         let m = c.snapshot
-        XCTAssertEqual(m.hits + m.misses, 2 + 2 + 1 + 12)
-        XCTAssertGreaterThanOrEqual(m.evictions, 1)
-        XCTAssertEqual(m.decays, 3)
-        XCTAssertEqual(m.residentExperts, 2)
+        XCTAssertEqual(m.hits + m.misses, 2 + 5 + 1 + 1 + 3 + 4 + 80 + 1)
+        XCTAssertEqual(m.promotions, m.misses, "nothing was read and thrown away")
+        XCTAssertEqual(m.evictions, m.promotions - 3)
+        XCTAssertEqual(m.residentExperts, 3)
+    }
+
+    func testLFRUScoreCountsRecentRounds() {
+        let c = LFRUExpertCache(numExperts: 4, numSlots: 2)
+        _ = c.access([0])
+        XCTAssertEqual(c.score(of: 0), 1, accuracy: 1e-12)
+        _ = c.access([0, 1])
+        XCTAssertEqual(c.score(of: 0), 1.98, accuracy: 1e-12)
+        _ = c.access([1])
+        XCTAssertEqual(c.score(of: 0), 1.98 * 0.98, accuracy: 1e-12)
+        for _ in 0..<2_000 { _ = c.access([1]) }
+        XCTAssertEqual(c.score(of: 1), 50, accuracy: 1e-6)
+    }
+
+    /// The cache raises the value of new uses instead of lowering every score, and rescales now and then. Over enough
+    /// rounds for several rescales it must make the same choices as the plain definition.
+    func testLFRUMatchesItsDefinitionOverManyRounds() {
+        let experts = 48, slots = 12
+        let c = LFRUExpertCache(numExperts: experts, numSlots: slots)
+        var score = [Double](repeating: 0, count: experts)
+        var held = [Int](repeating: -1, count: slots)
+        var rng = SplitMix64(seed: 9)
+        for round in 0..<8_000 {
+            // Uneven popularity whose favorites drift, as in real routing.
+            var used: [Int] = []
+            while used.count < 5 {
+                let u = Double(rng.uniform())
+                let e = (Int(u * u * Double(experts)) + round / 200) % experts
+                if !used.contains(e) { used.append(e) }
+            }
+            for e in 0..<experts { score[e] *= 0.98 }
+            for e in used { score[e] += 1 }
+            for e in used where !held.contains(e) {
+                if let free = held.firstIndex(of: -1) { held[free] = e; continue }
+                let lowest = held.indices.filter { !used.contains(held[$0]) }.min { score[held[$0]] < score[held[$1]] }
+                held[lowest!] = e
+            }
+            _ = c.access(used)
+            guard (0..<slots).map({ c.expert(in: $0) }) == held else { return XCTFail("different experts after round \(round)") }
+        }
     }
 
     func testLFRUPinnedSlotsAreNotEvictedWithinStep() {
-        let c = LFRUExpertCache(numExperts: 8, numSlots: 2, decayInterval: 0)
+        let c = LFRUExpertCache(numExperts: 8, numSlots: 2)
         _ = c.access([0, 1])
         let r = c.access([0, 1, 5])
         XCTAssertEqual(r.slot, [0, 1, -1])
@@ -366,7 +399,7 @@ final class IOTests: XCTestCase {
             try PackedManifest(layers: [0: lay]).save(directory: dir)
         }
         let st = try PreadExpertStreamer(directory: dir)
-        let layer = try StreamedExpertLayer(context: TS.ctx, streamer: st, layer: 0, hotSlots: 2, coldSlots: 3, decayInterval: 4)
+        let layer = try StreamedExpertLayer(context: TS.ctx, streamer: st, layer: 0, hotSlots: 2, coldSlots: 3)
         // Before any loads, 2 empty hot slots absorb 2 of 4 unique misses -> only 2 cold slots needed.
         XCTAssertEqual(layer.maxColdStagingNeeded(for: [1, 2, 3, 4]), 2)
         // Expert 9 appears last with the highest weight (0.8), expert 5 second-highest (0.5): they must claim hot slots [0, 1].
@@ -375,14 +408,12 @@ final class IOTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(Int(slots[0]), 2, "lowest-weight experts fall to cold staging")
         XCTAssertGreaterThanOrEqual(Int(slots[1]), 2)
 
-        // Decode hit feedback preserves clock, boosts sustained hits, and triggers periodic decay.
-        let clkBefore = layer.cache.clock
-        let heatBefore = layer.cache.heat[9]
-        let slot9 = layer.cache.slot(of: 9)
-        layer.cache.recordResidentHits([(slot: slot9, hits: 20)], steps: 3)
-        XCTAssertEqual(layer.cache.clock, clkBefore, "recordResidentHits must not advance clock")
-        XCTAssertEqual(layer.cache.heat[9], (heatBefore + 1) >> 1, "1 prefill + 3 decode steps hit decayInterval=4")
-        XCTAssertEqual(layer.cache.snapshot.decays, 1)
+        // Rounds the GPU routed by itself count too: expert 9 was hit in each of the three, expert 5 in none.
+        let nine = layer.cache.score(of: 9), five = layer.cache.score(of: 5)
+        layer.cache.recordResidentHits([(slot: layer.cache.slot(of: 9), hits: 20)], rounds: 3)
+        let three = 0.98 * 0.98 * 0.98
+        XCTAssertEqual(layer.cache.score(of: 9), nine * three + 1 + 0.98 + 0.98 * 0.98, accuracy: 1e-9)
+        XCTAssertEqual(layer.cache.score(of: 5), five * three, accuracy: 1e-9)
     }
 
     func testPlanResolveWavesWarmFractionAndPrefetcherSplit() throws {
@@ -488,13 +519,14 @@ final class IOTests: XCTestCase {
         XCTAssertFalse(pf.canStage(unpredictedMisses: 30))
         XCTAssertTrue(pf.canStage(unpredictedMisses: 26))
 
-        // The largest accepted count must plan without throwing while prefetched experts outrank every other miss.
+        // The largest accepted count must plan without throwing in the worst case: this round needs every cached expert, so
+        // none can be evicted, and prefetched experts outrank every other miss.
         let layer = try StreamedExpertLayer(context: TS.ctx, streamer: st, layer: 0, hotSlots: 20, coldSlots: 104,
                                             sharedColdSlab: shared)
-        _ = try layer.resolve(expertIds: (0..<11).map(Int32.init))
-        let ready = Array(20..<30), unpredicted = Array(30..<56)
+        let cached = Array(0..<11), ready = Array(20..<30), unpredicted = Array(30..<56)
+        _ = try layer.resolve(expertIds: cached.map(Int32.init))
         let plan = try layer.planResolvePrefetched(
-            expertIds: (ready + unpredicted).map(Int32.init), scores: (0..<36).map { 1 - Float($0) * 0.01 },
+            expertIds: (cached + ready + unpredicted).map(Int32.init), scores: (0..<47).map { 1 - Float($0) * 0.01 },
             prefetchedReady: Dictionary(uniqueKeysWithValues: ready.enumerated().map { ($1, pf.fallbackSlots + $0) }),
             prefetchedInFlight: [:], coldCap: pf.fallbackSlots)
         XCTAssertEqual(plan.jobs.filter(\.isCold).count, 26)

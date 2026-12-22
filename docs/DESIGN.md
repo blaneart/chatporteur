@@ -137,10 +137,19 @@ The remaining 11.6 GiB includes the shared weights and prediction head.
 The packed files are required for inference.
 
 A [cache](../swift/Sources/ChatporteurCore/Cache/LFRUExpertCache.swift)
-tracks both frequency and recency, and the [reader](../swift/Sources/ChatporteurCore/IO/PreadExpertStreamer.swift)
-fetches missing experts from storage. If a read fails, the reply stops with an
+keeps recently used experts in RAM, and the [reader](../swift/Sources/ChatporteurCore/IO/PreadExpertStreamer.swift)
+fetches missing ones from storage. If a read fails, the reply stops with an
 error and the affected cache slots are emptied, so the next request reads those
 experts again.
+
+An expert's score counts the rounds that used it, and a use counts 2% less with
+every round that passes. Every expert read from the SSD takes the slot with the
+lowest score. Making new experts earn their place looks safer but reads far
+more: under an earlier rule, 95% of the experts read during a reply were dropped,
+and many were read again a few rounds later. In standard Flash the cache never
+changes which experts a token uses, only how often they are read.
+[Measurements](BENCHMARKS.md#expert-cache-policy) compare the two rules.
+
 Flash shares a 104-slot staging buffer for incoming reads across the 36 layers,
 and processes cold prompt chunks in 32-row waves (`planResolveWaves`) so large
 miss batches stay batched rather than falling back to serial 1-row reads. The

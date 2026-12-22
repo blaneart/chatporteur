@@ -1122,7 +1122,6 @@ func generate(_ dir: String, _ args: [String]) throws {
     if let cs = flagValue(args, "--cold-slots").flatMap(Int.init) { eo.coldSlots = cs }
     if args.contains("--allow-os-cache") { eo.noCacheStreaming = false }
     if args.contains("--no-shared-cold") { eo.sharedColdSlab = false }
-    if let di = flagValue(args, "--decay-interval").flatMap(Int.init) { eo.decayInterval = di }
     if let eb = flagValue(args, "--early-boost").flatMap(Double.init) { eo.earlyLayerBoost = eb }
     let engine = try MistralEngine.load(modelDirectory: dir, options: eo)
     if let wc = flagValue(args, "--warm-cache"), FileManager.default.fileExists(atPath: wc) {
@@ -1369,13 +1368,12 @@ func evalFlash(_ dir: String, _ args: [String]) throws {
     if let cs = flagValue(args, "--cold-slots").flatMap(Int.init) { eo.coldSlots = cs }
     if args.contains("--allow-os-cache") { eo.noCacheStreaming = false }
     if args.contains("--no-shared-cold") { eo.sharedColdSlab = false }
-    if let di = flagValue(args, "--decay-interval").flatMap(Int.init) { eo.decayInterval = di }
     if let eb = flagValue(args, "--early-boost").flatMap(Double.init) { eo.earlyLayerBoost = eb }
     let engine = try MistralEngine.load(modelDirectory: dir, options: eo)
-    print(String(format: "loaded Flash in %.1f s (%d hot / %d shared-cold, %.2f GB GPU alloc, noCache=%@, decay=%d, boost=%.2f)",
+    print(String(format: "loaded Flash in %.1f s (%d hot / %d shared-cold, %.2f GB GPU alloc, noCache=%@, boost=%.2f)",
                  Date().timeIntervalSince(t0), engine.plannedHotSlots, engine.plannedColdSlots,
                  Double(engine.context.device.currentAllocatedSize) / 1e9,
-                 eo.noCacheStreaming ? "on" : "off", eo.decayInterval, eo.earlyLayerBoost))
+                 eo.noCacheStreaming ? "on" : "off", eo.earlyLayerBoost))
     if let wc = flagValue(args, "--warm-cache"), FileManager.default.fileExists(atPath: wc) {
         let tw = Date(); try engine.loadWarmExperts(from: wc)
         print(String(format: "preloaded warm cache in %.1f s", Date().timeIntervalSince(tw)))

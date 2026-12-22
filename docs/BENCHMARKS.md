@@ -397,6 +397,47 @@ The [earlier](../benchmarks/results/decode.txt) and
 [same-day](../benchmarks/results/decode-turbo.txt) timing output includes every
 rate and the final trial's counters.
 
+### Expert cache policy
+
+On 2026-12-22 Flash's [expert cache](DESIGN.md#streaming-flash-from-ssd) started
+keeping every expert it reads. Before, a new expert had to beat the coldest cached
+one by a margin. Both builds answered the same requests through `serve`, with
+greedy decoding and a 1.5× early-layer boost. Each workload started with an
+empty cache.
+
+| 32 GiB budget | Before | After | Change | SSD reads |
+| --- | ---: | ---: | ---: | ---: |
+| Four topics, one after another | 5.7 tokens/s | **8.6 tokens/s** | +51% | 351 → 224 GB |
+| One chat, five turns | 7.1 tokens/s | **8.3 tokens/s** | +17% | 481 → 379 GB |
+| The same prompt, first time | 5.4 tokens/s | **7.7 tokens/s** | +42% | 106 → 74 GB |
+| Second and third time | 8.8 tokens/s | **8.8 tokens/s** | +1% | 97 → 91 GB |
+
+All 12 replies were identical. SSD reads include prompt processing, decode rates
+don't. A long chat gains less, because the earlier rule catches up when the topic
+stays the same. Short answers gain little, since they mostly wait for the prompt.
+This is one run per workload on one Mac.
+
+The quality suites give the same answers too. All 50 short answers and 11 of the 12
+long-form replies match the saved Flash runs. The twelfth, `longfact-01`, is worded
+differently with both rules, because the engine has changed in other ways since that
+run.
+
+The 2% fade comes from replaying the router's choices for 1,414 reply tokens,
+recorded from requests like these, through a simulated cache:
+
+| SSD reads per reply token | 24 GiB budget | 32 GiB budget |
+| --- | ---: | ---: |
+| Earlier rule | 0.85 GB | 0.57 GB |
+| Uses fade by 10% per round | 0.59 GB | 0.37 GB |
+| 5% | 0.58 GB | 0.35 GB |
+| **2%** | **0.58 GB** | **0.34 GB** |
+| 1% | 0.58 GB | 0.35 GB |
+| A cache that knows the future | 0.36 GB | 0.19 GB |
+
+The other Flash speeds and read counts on this page were measured with the earlier
+rule. So were the cache-routed controls, whose answers depend on the cache and can
+change when they are run again.
+
 ### Long-context throughput
 
 On a 2,847-token prompt generating 64 tokens on Nano (95B), GPU radix top-K
