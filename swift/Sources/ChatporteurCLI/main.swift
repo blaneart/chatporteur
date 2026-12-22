@@ -438,6 +438,39 @@ func benchKernels(iters: Int, fastMoE: Bool = true, fastDraftHead: Bool = true) 
         }
         b.report("mqa_sparse_sdpa 16x256 top-2048/8k", ms, bytes: Double(2 * NS * HD * 4))
     }
+    // DSA indexer_scores: H=4 (Nano) & H=8 (Flash), D=128, kvLen=8192/32768/60000, T=1/4/8
+    do {
+        let D = 128
+        for H in [4, 8] {
+            for kvLen in [8192, 32768, 60000] {
+                let kc = try b.floats(kvLen * D, amp: 1, UInt64(70 + H))
+                let q = try b.floats(8 * H * D, amp: 1, UInt64(80 + H))
+                let w = try b.floats(8 * H, amp: 1, UInt64(90 + H))
+                let out = try ctx.makeBuffer(length: 8 * kvLen * 4)
+                for T in [1, 4, 8] {
+                    let p = IndexerParams(nHeads: UInt32(H), headDim: UInt32(D), kvLen: UInt32(kvLen), qLen: UInt32(T),
+                                          kvStride: UInt32(D), qStride: UInt32(H * D), wStride: UInt32(H),
+                                          wScale: 1 / (Float(D).squareRoot() * Float(H).squareRoot()), treeSplit: 0)
+                    let bytes = Double(kvLen * D * 4 + T * H * D * 4 + T * H * 4 + T * kvLen * 4)
+                    let msU = try b.time { e, _ in
+                        try e.indexerScores(q: BufferRef(q), keys: BufferRef(kc), weights: BufferRef(w), out: BufferRef(out), params: p)
+                    }
+                    let msT = try b.time { e, _ in
+                        try e.indexerScoresTiled(q: BufferRef(q), keys: BufferRef(kc), weights: BufferRef(w), out: BufferRef(out), params: p)
+                    }
+                    var note = String(format: "tiled %.4f ms (%.2fx)", msT, msU / msT)
+                    if T < 8 {
+                        let msS = try b.time { e, _ in
+                            try e.indexerScoresSmallT(q: BufferRef(q), keys: BufferRef(kc), weights: BufferRef(w), out: BufferRef(out), params: p)
+                        }
+                        let gbpsS = bytes / (msS / 1000) / 1e9
+                        note += String(format: " | small_t %.4f ms %.1f GB/s (%.2fx)", msS, gbpsS, msU / msS)
+                    }
+                    b.report("idx_scores H\(H) K\(kvLen) T\(T)", msU, bytes: bytes, note: note)
+                }
+            }
+        }
+    }
 }
 
 func benchFlash(iters: Int) throws {

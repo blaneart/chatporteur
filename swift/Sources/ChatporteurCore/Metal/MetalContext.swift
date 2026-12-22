@@ -397,7 +397,7 @@ public final class MetalContext: @unchecked Sendable {
             "copy_rows_f32", "copy_u32", "embed_affine",
             "gdp_conv1d_silu", "gdp_householder3_t1",
             "mqa_sparse_sdpa", "mqa_sparse_sdpa_sg", "mqa_sparse_sdpa_sg_splitk", "mqa_sdpa_splitk_reduce",
-            "indexer_scores", "indexer_scores_tiled", "indexer_topk_radix",
+            "indexer_scores", "indexer_scores_small_t", "indexer_scores_tiled", "indexer_topk_radix",
             "fused_router_512_topk", "fused_router_256_topk",
             "moe_expert_group", "moe_wsum_rms_norm",
             "affine2_w1_fast_r4", "affine2_w2_fast_r4", "affine2_w1_fast_f32_sg", "affine2_w2_fast_f32_sg",
@@ -1473,6 +1473,17 @@ public struct KernelEncoder {
         set(q, 0); set(keys, 1); set(weights, 2); set(out, 3)
         setParams(p, 4)
         grid(Int(p.kvLen), Int(p.qLen), tg: 256)
+    }
+
+    /// Coalesced SIMDgroup DSA indexer for small `q_len` (1...7, D=128, any H >= 1).
+    public func indexerScoresSmallT(q: BufferRef, keys: BufferRef, weights: BufferRef, out: BufferRef,
+                                    params p: IndexerParams) throws {
+        precondition(p.nHeads >= 1 && p.headDim == 128 && p.qLen >= 1 && p.qLen < 8
+                     && p.kvStride % 4 == 0 && p.qStride % 4 == 0)
+        try use("indexer_scores_small_t")
+        set(q, 0); set(keys, 1); set(weights, 2); set(out, 3)
+        setParams(p, 4)
+        groups((Int(p.kvLen) + 31) / 32, threads: 128)
     }
 
     /// Metal 3 `simdgroup_matrix` tiled DSA indexer (any H >= 1, D=128, BM=32, BN=32).
