@@ -22,6 +22,8 @@ public struct TurnMetrics: Codable, Sendable, Equatable {
     /// Prompt tokens served from the prefix cache instead of being re-prefilled (0 = cold prefill).
     /// Optional so conversations saved before this field existed still decode.
     public var cachedPrefixTokens: Int?
+    /// Where cached prefix tokens came from (`"live"`, `"pool"`, `"disk"`, or `nil` when cold / unknown).
+    public var prefixCacheSource: String?
     /// Vision telemetry (nil for text-only turns).
     public var imageCount: Int?
     public var visionEncodeMilliseconds: Double?

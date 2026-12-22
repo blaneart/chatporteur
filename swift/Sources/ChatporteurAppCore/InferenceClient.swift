@@ -262,11 +262,19 @@ public struct BackendConfiguration: Sendable, Equatable {
     public var maxContext: Int
     /// Instant synthetic weights instead of a checkpoint.
     public var demoMode: Bool
+    /// Persist prefix KV/recurrent state snapshots to local disk cache (`~/Library/Caches/Chatporteur/Sessions`).
+    public var diskSessionCacheEnabled: Bool
+    /// Disk session cache cap in bytes (LRU eviction).
+    public var diskSessionCacheMaxBytes: Int
 
     public init(modelPath: String, packedExpertsPath: String? = nil, ramBudgetGB: Double? = nil,
-                maxContext: Int = 32_768, demoMode: Bool = false) {
+                maxContext: Int = 32_768, demoMode: Bool = false,
+                diskSessionCacheEnabled: Bool = false,
+                diskSessionCacheMaxBytes: Int = 8 * 1_073_741_824) {
         self.modelPath = modelPath; self.packedExpertsPath = packedExpertsPath
         self.ramBudgetGB = ramBudgetGB; self.maxContext = maxContext; self.demoMode = demoMode
+        self.diskSessionCacheEnabled = diskSessionCacheEnabled
+        self.diskSessionCacheMaxBytes = diskSessionCacheMaxBytes
     }
 
     /// Look for a local checkpoint when launched from dist/, SwiftPM, or an installed app.
@@ -452,6 +460,8 @@ public actor NativeMetalInferenceClient: InferenceBackend {
         guard FileManager.default.fileExists(atPath: c.modelPath) else { throw InferenceError.invalidPath(c.modelPath) }
         var o = EngineOptions()
         o.maxContext = max(1024, c.maxContext)
+        o.diskSessionCacheEnabled = c.diskSessionCacheEnabled
+        o.diskSessionCacheMaxBytes = c.diskSessionCacheMaxBytes
         if let p = c.packedExpertsPath, !p.isEmpty {
             o.packedExpertsDirectory = p
             o.ramBudgetGB = c.ramBudgetGB
@@ -497,6 +507,7 @@ public actor NativeMetalInferenceClient: InferenceBackend {
                             tokensPerRound: t.tokensPerRound, acceptanceRate: t.mtpDrafted > 0 ? t.acceptanceRate : nil,
                             generatedTokens: t.generatedTokens, promptTokens: t.promptTokens, isEstimate: !final)
         m.cachedPrefixTokens = t.cachedPrefixTokens > 0 ? t.cachedPrefixTokens : nil
+        m.prefixCacheSource = t.prefixCacheSource.isEmpty ? nil : t.prefixCacheSource
         if t.imageCount > 0 {
             m.imageCount = t.imageCount
             m.visionEncodeMilliseconds = t.visionEncodeSeconds * 1000

@@ -179,7 +179,7 @@ struct TelemetrySection: View {
                               unit: "tok", footnote: "of \(Format.contextTokens(activeCtx)) (prompt + gen)")
                 HUDMetricView(title: "Prefix Cache", value: m.map { "\($0.cachedPrefixTokens ?? 0)" } ?? "—", unit: "tok",
                               tint: (m?.cachedPrefixTokens ?? 0) > 0 ? .green : .secondary,
-                              footnote: state.usePrefixCache ? "reused, not re-prefilled" : "off")
+                              footnote: prefixCacheFootnote(m))
                 if let vms = m?.visionEncodeMilliseconds, vms > 0 {
                     let count = m?.imageCount ?? 1
                     HUDMetricView(title: "Vision Encode", value: Format.num(vms, 0), unit: "ms",
@@ -214,6 +214,12 @@ struct TelemetrySection: View {
                     .font(.system(size: 11)).foregroundStyle(.tertiary)
             }
         }
+    }
+
+    private func prefixCacheFootnote(_ m: TurnMetrics?) -> String {
+        guard state.usePrefixCache else { return "off" }
+        if let src = m?.prefixCacheSource, !src.isEmpty { return "from prompt · \(src)" }
+        return "reused, not re-prefilled"
     }
 }
 
@@ -253,6 +259,7 @@ struct RuntimeSection: View {
                 ContextWindowControl()
                 NVMeStreamingControls()
             }
+            DiskSessionCacheControls()
             if state.needsReload {
                 Label("Config changed — Reload to apply", systemImage: "exclamationmark.triangle.fill")
                     .font(.system(size: 11.5, weight: .medium))
@@ -561,6 +568,52 @@ struct NVMeStreamingControls: View {
                 Text("Packing failed: \(e)").font(.system(size: 10.5)).foregroundStyle(.red).lineLimit(4).textSelection(.enabled)
             }
         }
+    }
+}
+
+/// Opt-in bounded NVMe disk cache for HotSession prefix snapshots + privacy controls.
+struct DiskSessionCacheControls: View {
+    @Environment(AppState.self) private var state
+
+    var body: some View {
+        @Bindable var state = state
+        let hasData = state.diskSessionCacheEntries > 0 || state.diskSessionCacheBytes > 0
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle(isOn: $state.diskSessionCacheEnabled) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Disk session cache (NVMe)").font(.system(size: 12))
+                    Text("Stores token IDs & KV state locally in Caches")
+                        .font(.system(size: 10)).foregroundStyle(.tertiary)
+                }
+            }
+            .toggleStyle(.switch).controlSize(.small)
+
+            if state.diskSessionCacheEnabled || state.diskSessionCacheBytes > 0 {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack {
+                        Text("Disk cache cap").font(.system(size: 12))
+                        Spacer()
+                        Text("\(Int(state.diskSessionCacheGB)) GB")
+                            .font(.system(size: 11.5)).monospacedDigit().foregroundStyle(.secondary)
+                    }
+                    Slider(value: $state.diskSessionCacheGB, in: AppState.diskSessionCacheGBRange, step: 1)
+                }
+
+                HStack(spacing: 6) {
+                    Text("\(state.diskSessionCacheEntries) items · \(Format.mem(state.diskSessionCacheBytes))")
+                        .font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit()
+                        .lineLimit(1).minimumScaleFactor(0.8)
+                    Spacer(minLength: 4)
+                    Button("Clear Disk Cache", role: .destructive) {
+                        state.clearDiskSessionCache()
+                    }
+                    .controlSize(.mini)
+                    .disabled(!hasData)
+                }
+            }
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(state.diskSessionCacheEnabled ? 0.05 : 0.025)))
     }
 }
 
