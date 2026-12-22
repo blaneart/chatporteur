@@ -1,0 +1,23 @@
+docs/SERVER.md
+  s_f0ae95b39cdcf1::t_2ad7657b7f9bd5 121-122
+swift/Sources/ChatporteurCore/Server/LocalHTTPServer.swift
+  s_f0ae95b39cdcf1::t_b4a5c982ab6774 68-71,74-75,79-84,98,100,120-123,129,133,180,183-184,187,189-218,481-482,586
+swift/Tests/ChatporteurAppTests/APIRequestHandlingTests.swift
+  s_f0ae95b39cdcf1::t_5ef7acf2019db9 445-497
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c00c03925d119453b70092d787a1439eef131537",
+  "prompts": {},
+  "sessions": {
+    "s_f0ae95b39cdcf1": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "c8d7ca18-9504-4462-8250-833558771a33",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
