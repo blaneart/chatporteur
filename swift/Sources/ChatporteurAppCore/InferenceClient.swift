@@ -390,13 +390,17 @@ public struct InferenceRequest: Sendable, Equatable {
     public var maxTokens: Int
     public var speculative: Bool
     public var optimizations: ZeroLossOptimizations
+    /// Chat this turn belongs to, so its saved sessions can be deleted together with it.
+    public var conversationID: UUID?
 
     public init(messages: [PromptMessage], reasoningEffort: ReasoningEffortLevel = .high, temperature: Double = 0,
                 topP: Double = 1.0, repetitionPenalty: Double = 1.0, loopBreaker: Bool = true,
-                maxTokens: Int = 1024, speculative: Bool = true, optimizations: ZeroLossOptimizations = .allOn) {
+                maxTokens: Int = 1024, speculative: Bool = true, optimizations: ZeroLossOptimizations = .allOn,
+                conversationID: UUID? = nil) {
         self.messages = messages; self.reasoningEffort = reasoningEffort; self.temperature = temperature
         self.topP = topP; self.repetitionPenalty = repetitionPenalty; self.loopBreaker = loopBreaker
         self.maxTokens = maxTokens; self.speculative = speculative; self.optimizations = optimizations
+        self.conversationID = conversationID
     }
 }
 
@@ -543,6 +547,7 @@ public actor NativeMetalInferenceClient: InferenceBackend {
         // "Speculative MTP + PLD" off means plain serial decode: no prompt-lookup or self-spec drafts either.
         if !r.speculative { o.usePLD = false; o.selfSpeculate = false }
         o.telemetryInterval = 8
+        o.sessionOwner = r.conversationID?.uuidString
         return o
     }
 

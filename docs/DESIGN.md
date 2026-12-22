@@ -77,6 +77,12 @@ switching it on also covers chats still held in memory: they are saved only if
 you continue them. The app and `serve` can share the folder. They lock it while
 updating its manifest, and the size limit applies to the total.
 
+On disk, full pages of the attention cache go into page files that later turns of
+the same chat refer to, so each save writes only the new part. The latest turn
+replaces earlier ones. Loading maps the files instead of copying them first.
+Deleting a chat in the app deletes its saved sessions, and switching the disk
+cache off deletes all of them.
+
 - **Fused in-register GDP replay and ping-pong state.** Recurrent Gated
   DeltaProduct layers (`gdp_t1_impl` and `gdp_conv1d_silu` in
   [MistralShaders.metal](../swift/Sources/ChatporteurCore/Metal/MistralShaders.metal))

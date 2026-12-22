@@ -582,13 +582,13 @@ struct DiskSessionCacheControls: View {
             Toggle(isOn: $state.diskSessionCacheEnabled) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Disk session cache (NVMe)").font(.system(size: 12))
-                    Text("Stores token IDs & KV state locally in Caches")
+                    Text("Keeps chats ready on this Mac. Turning it off deletes them.")
                         .font(.system(size: 10)).foregroundStyle(.tertiary)
                 }
             }
             .toggleStyle(.switch).controlSize(.small)
 
-            if state.diskSessionCacheEnabled || state.diskSessionCacheBytes > 0 {
+            if state.diskSessionCacheEnabled || hasData {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack {
                         Text("Disk cache cap").font(.system(size: 12))

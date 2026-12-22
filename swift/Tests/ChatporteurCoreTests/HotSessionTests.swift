@@ -709,8 +709,7 @@ final class HotSessionTests: XCTestCase {
         }
 
         let s1 = makeSnap([1, 2, 3], payloadBytes: 200)
-        let encodedSize = SessionFile.encode(s1, checksum: 7).count
-        let maxBytes = encodedSize * 2 + 10
+        let maxBytes = try diskSize(of: s1) * 2 + 10
         let store = DiskSessionStore(directory: dir, maxBytes: maxBytes)
 
         // Verify POSIX 0700 directory permissions.
@@ -735,9 +734,9 @@ final class HotSessionTests: XCTestCase {
         XCTAssertNil(store.bestMatch(for: [4, 5, 6, 99], checksum: 7, requireMTP: false), "LRU s2 must be evicted")
         XCTAssertNotNil(store.bestMatch(for: [7, 8, 9, 99], checksum: 7, requireMTP: false), "new s3 must remain")
 
-        // Verify POSIX 0600 permissions on manifest.json and .m5session files.
+        // Verify POSIX 0600 permissions on manifest.json and .m5state files.
         let files = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
-        let sessionFiles = files.filter { $0.pathExtension == "m5session" }
+        let sessionFiles = files.filter { $0.pathExtension == "m5state" }
         XCTAssertEqual(sessionFiles.count, 2)
         for file in sessionFiles + [dir.appendingPathComponent("manifest.json")] {
             let attrs = try FileManager.default.attributesOfItem(atPath: file.path)
@@ -756,7 +755,7 @@ final class HotSessionTests: XCTestCase {
         XCTAssertEqual(DiskSessionStore.currentUsage(directory: dir).entries, 0)
         XCTAssertEqual(DiskSessionStore.currentUsage(directory: dir).bytes, 0)
         let remaining = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
-        XCTAssertTrue(remaining.filter { $0.pathExtension == "m5session" || $0.lastPathComponent == "manifest.json" }.isEmpty)
+        XCTAssertEqual(remaining, [])
 
         // Disable live without reloading weights.
         e.configureDiskSessionCache(enabled: false, maxBytes: maxBytes, directory: dir.path)
@@ -844,24 +843,40 @@ final class HotSessionTests: XCTestCase {
         XCTAssertNil(store.bestMatch(for: ask, checksum: 8, requireMTP: false))
         store.flush()
 
-        // Version 1 checksums ignored the weights, so those files can't be trusted.
+        // Version 1 checksums ignored the weights, so those files can't be trusted. Files of any older version go.
+        try Data([1]).write(to: dir.appendingPathComponent("old.m5session"))
         let url = dir.appendingPathComponent("manifest.json")
-        let v1 = try String(contentsOf: url, encoding: .utf8).replacingOccurrences(of: "\"version\":2", with: "\"version\":1")
+        let v1 = try String(contentsOf: url, encoding: .utf8).replacingOccurrences(of: "\"version\":3", with: "\"version\":1")
         XCTAssertTrue(v1.contains("\"version\":1"))
         try Data(v1.utf8).write(to: url)
         XCTAssertEqual(DiskSessionStore(directory: dir, maxBytes: 1 << 20).stats.entries, 0)
-        XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: dir.path).contains { $0.hasSuffix(".m5session") })
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path), ["manifest.json"])
     }
 
-    /// Tokens of every session file in a cache folder.
+    /// Tokens of every session file in a cache folder, read without the store.
     func tokensOnDisk(_ dir: URL) throws -> [[Int]] {
-        try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
-            .filter { $0.pathExtension == "m5session" }
-            .map { url in
-                let d = try Data(contentsOf: url)
-                let checksum = d.withUnsafeBytes { UInt64(littleEndian: $0.loadUnaligned(fromByteOffset: 12, as: UInt64.self)) }
-                return try SessionFile.decode(d, checksum: checksum).tokens
+        try files(dir, "m5state").map { name in
+            let d = try Data(contentsOf: dir.appendingPathComponent(name))
+            let headerBytes = d.withUnsafeBytes { Int(UInt64(littleEndian: $0.loadUnaligned(fromByteOffset: 8, as: UInt64.self))) }
+            let header = try XCTUnwrap(JSONSerialization.jsonObject(with: d[16..<(16 + headerBytes)]) as? [String: Any])
+            return try (0..<XCTUnwrap(header["tokenCount"] as? Int)).map { i in
+                d.withUnsafeBytes { Int(Int32(littleEndian: $0.loadUnaligned(fromByteOffset: 16 + headerBytes + 4 * i, as: Int32.self))) }
             }
+        }
+    }
+
+    func files(_ dir: URL, _ ext: String) throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: dir.path).filter { $0.hasSuffix("." + ext) }.sorted()
+    }
+
+    /// Bytes one snapshot takes in an otherwise empty cache.
+    func diskSize(of s: SessionSnapshot) throws -> Int {
+        let dir = try tempDiskDir("m5size")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = DiskSessionStore(directory: dir, maxBytes: 1 << 24)
+        store.saveAsync(s, checksum: 7)
+        store.flush()
+        return store.stats.bytes
     }
 
     /// RAM keeps earlier chats after the disk cache is cleared or switched on. They must not reach the disk from there.
@@ -959,10 +974,8 @@ final class HotSessionTests: XCTestCase {
             SessionSnapshot(kind: .session, tokens: [first, 2, 3], mtpPosition: 0, mtpAligned: false,
                             blobs: [Data(repeating: UInt8(first), count: 200)])
         }
-        let size = SessionFile.encode(snapshot(1), checksum: 7).count
-        func filesOnDisk() throws -> Int {
-            try FileManager.default.contentsOfDirectory(atPath: dir.path).filter { $0.hasSuffix(".m5session") }.count
-        }
+        let size = try diskSize(of: snapshot(1))
+        func filesOnDisk() throws -> Int { try files(dir, "m5state").count }
         let a = DiskSessionStore(directory: dir, maxBytes: 2 * size + 10)
         let b = DiskSessionStore(directory: dir, maxBytes: 2 * size + 10)
         a.saveAsync(snapshot(1), checksum: 7)
@@ -1006,10 +1019,189 @@ final class HotSessionTests: XCTestCase {
         XCTAssertEqual(try filesOnDisk(), 41)
     }
 
+    /// A snapshot of `count` tokens whose first pages come from `shared`, as a longer turn of the same chat has them.
+    func pagedSnap(_ tokens: [Int], pages: [SnapshotPage], owner: String? = nil,
+                   kind: SessionSnapshot.Kind = .session) -> SessionSnapshot {
+        var s = SessionSnapshot(kind: kind, tokens: tokens, mtpPosition: 0, mtpAligned: false,
+                                pagedBlobs: [SnapshotBlob(pages: pages + [SnapshotPage(data: Data(tokens.map { UInt8($0 & 0xff) }))]),
+                                             SnapshotBlob(data: Data([9, 9, 9]))])
+        s.owner = owner
+        return s
+    }
+
+    func testFullPagesAreWrittenOnceAndOutliveOlderTurns() throws {
+        let dir = try tempDiskDir("m5pages")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let pages = (1...3).map { SnapshotPage(data: Data(repeating: UInt8($0), count: 10_000), isShareable: true) }
+        let store = DiskSessionStore(directory: dir, maxBytes: 1 << 20)
+        let turn1 = pagedSnap(Array(0..<10), pages: [pages[0]]), turn2 = pagedSnap(Array(0..<20), pages: [pages[0], pages[1]])
+        let system = pagedSnap(Array(0..<5), pages: [pages[0]], kind: .checkpoint)
+        func check(_ s: DiskSessionStore, _ want: SessionSnapshot, _ msg: String) {
+            let got = s.bestMatch(for: want.tokens + [999], checksum: 7, requireMTP: false)
+            XCTAssertEqual(got?.tokens, want.tokens, msg)
+            XCTAssertEqual(got?.blobs, want.blobs, msg)
+        }
+        store.saveAsync(system, checksum: 7)
+        store.saveAsync(turn1, checksum: 7)
+        store.flush()
+        XCTAssertEqual(try files(dir, "m5pages").count, 1, "both use the same page")
+        store.saveAsync(turn2, checksum: 7)
+        store.flush()
+        XCTAssertEqual(try files(dir, "m5pages").count, 2)
+        XCTAssertLessThan(store.stats.bytes, 22_000)
+        XCTAssertEqual(store.stats.bytes, DiskSessionStore.currentUsage(directory: dir).bytes)
+        XCTAssertEqual(try tokensOnDisk(dir).map(\.count).sorted(), [5, 20], "turn 2 replaces turn 1, not the checkpoint")
+        check(store, turn2, "same store")
+
+        // A new process knows the pages once it has loaded them.
+        let later = DiskSessionStore(directory: dir, maxBytes: 1 << 20)
+        check(later, turn2, "reopened")
+        let loaded = try XCTUnwrap(later.bestMatch(for: turn2.tokens + [999], checksum: 7, requireMTP: false))
+        let turn3 = pagedSnap(Array(0..<30), pages: Array(loaded.pagedBlobs[0].pages.prefix(2)) + [pages[2]])
+        later.saveAsync(turn3, checksum: 7)
+        later.flush()
+        XCTAssertEqual(try files(dir, "m5pages").count, 3)
+        XCTAssertLessThan(later.stats.bytes, 32_000)
+        check(store, turn3, "seen by the other store")
+        check(store, system, "checkpoint")
+
+        // The limit counts pages. The checkpoint was used last, so turn 3 goes, with the pages only it needs.
+        store.flush()
+        later.setMaxBytes(15_000)
+        later.flush()
+        guard try tokensOnDisk(dir).map(\.count) == [5] else { return XCTFail("\(try tokensOnDisk(dir))") }
+        XCTAssertEqual(try files(dir, "m5pages").count, 1)
+        check(later, system, "still complete")
+
+        // A lost page file is a miss.
+        try FileManager.default.removeItem(at: dir.appendingPathComponent(files(dir, "m5pages")[0]))
+        XCTAssertNil(later.bestMatch(for: system.tokens + [999], checksum: 7, requireMTP: false))
+        later.flush()
+        XCTAssertEqual(try files(dir, "m5state"), [])
+    }
+
+    /// Another process may delete a page file after a save decided to refer to it.
+    func testPagesDeletedDuringASaveAreWrittenAgain() throws {
+        let dir = try tempDiskDir("m5race")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let page = SnapshotPage(data: Data(repeating: 7, count: 5_000), isShareable: true)
+        let store = DiskSessionStore(directory: dir, maxBytes: 1 << 20)
+        store.saveAsync(pagedSnap([1, 2, 3], pages: [page]), checksum: 7)
+        store.flush()
+        let attempts = Box<Int>()
+        store.testBeforePublish = {
+            // As if another store had evicted the only session using the page.
+            if attempts.all.isEmpty { try? FileManager.default.removeItem(at: dir.appendingPathComponent("manifest.json")) }
+            attempts.append(1)
+        }
+        let next = pagedSnap([1, 2, 3, 4, 5], pages: [page])
+        store.saveAsync(next, checksum: 7)
+        store.flush()
+        XCTAssertEqual(attempts.all.count, 2)
+        XCTAssertEqual(DiskSessionStore(directory: dir, maxBytes: 1 << 20)
+            .bestMatch(for: next.tokens + [9], checksum: 7, requireMTP: false)?.blobs, next.blobs)
+    }
+
+    func testForgettingAChatDeletesOnlyItsSessions() throws {
+        let dir = try tempDiskDir("m5forget")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let page = SnapshotPage(data: Data(repeating: 7, count: 5_000), isShareable: true)
+        let store = DiskSessionStore(directory: dir, maxBytes: 1 << 20), other = DiskSessionStore(directory: dir, maxBytes: 1 << 20)
+        store.saveAsync(pagedSnap([1, 2, 3], pages: [page], owner: "A"), checksum: 7)
+        store.saveAsync(pagedSnap([1, 2], pages: [page], owner: "A", kind: .checkpoint), checksum: 7)
+        store.saveAsync(pagedSnap([4, 5, 6], pages: [], owner: "B"), checksum: 7)
+        store.saveAsync(pagedSnap([7, 8, 9], pages: []), checksum: 7)   // an API client
+        store.flush()
+        store.saveAsync(pagedSnap([1, 2], pages: [page], owner: "B", kind: .checkpoint), checksum: 7)   // the same system prompt
+        store.flush()
+        store.forget(owner: "A")
+        XCTAssertNil(store.bestMatch(for: [1, 2, 3, 4], checksum: 7, requireMTP: false, longerThan: 2), "at once")
+        store.saveAsync(pagedSnap([1, 2, 3, 4], pages: [page], owner: "A"), checksum: 7)
+        store.flush()
+        XCTAssertEqual(Set(try tokensOnDisk(dir)), [[1, 2], [4, 5, 6], [7, 8, 9]])
+
+        // A save that is already being written.
+        store.testBeforePublish = { store.forget(owner: "C") }
+        store.saveAsync(pagedSnap([1, 1], pages: [], owner: "C"), checksum: 7)
+        store.flush()
+        store.testBeforePublish = nil
+        XCTAssertEqual(try tokensOnDisk(dir).count, 3)
+
+        // Without a loaded engine. Open stores notice.
+        DiskSessionStore.removeOwners(in: dir) { $0 == "B" }
+        XCTAssertEqual(try tokensOnDisk(dir), [[7, 8, 9]])
+        XCTAssertEqual(try files(dir, "m5pages"), [])
+        XCTAssertEqual(other.stats.entries, 1)
+        XCTAssertEqual(store.stats.entries, 1)
+    }
+
+    /// The same through the engine: small pages, so a short test conversation has full ones.
+    func testLongChatSavesOnlyItsNewPagesAcrossRestarts() throws {
+        for mtp in [false, true] {
+            let dir = try tempDiskDir("m5grow-\(mtp)")
+            defer { try? FileManager.default.removeItem(at: dir) }
+            func engine() throws -> MistralEngine { try makeEngine(slots: 2, mtp: mtp, kvPageRows: 16, diskCacheDir: dir.path) }
+            func pageBytes() throws -> Int {
+                try files(dir, "m5pages").reduce(0) {
+                    $0 + (try FileManager.default.attributesOfItem(atPath: dir.appendingPathComponent($1).path)[.size] as! Int)
+                }
+            }
+            var e = try engine()
+            _ = try gen(e, prompt(130, 160), 6, mtp: mtp)
+            var chat = e.liveTokens
+            _ = try gen(e, prompt(131, 18), 2, mtp: mtp)   // displaces it
+            e.diskSessionStore?.flush()
+            let first = try pageBytes()
+            for restart in [false, true] {
+                if restart { e = try engine() }
+                let before = try pageBytes()
+                let next = chat + prompt(132, 20)
+                let (got, tel) = try gen(e, next, 6, mtp: mtp)
+                XCTAssertEqual(tel.cachedPrefixTokens, chat.count, "MTP=\(mtp) restart=\(restart)")
+                XCTAssertEqual(tel.prefixCacheSource, restart ? "disk" : "pool")
+                XCTAssertEqual(got, try cold(next, 6, mtp: mtp), "MTP=\(mtp) restart=\(restart)")
+                if mtp { assertMTPCacheMatches(e, coldEngine, "restart=\(restart)") }
+                chat = e.liveTokens
+                _ = try gen(e, prompt(131, 18), 2, mtp: mtp)
+                e.diskSessionStore?.flush()
+                XCTAssertLessThan(try pageBytes() - before, first / 2, "MTP=\(mtp) restart=\(restart)")
+                XCTAssertTrue(try tokensOnDisk(dir).contains(chat))
+            }
+        }
+    }
+
+    func testDeletedChatIsForgottenByTheEngine() throws {
+        let dir = try tempDiskDir("m5deleted")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let e = try makeEngine(slots: 2, mtp: false, diskCacheDir: dir.path)
+        func ask(_ p: [Int], _ owner: String?, during: (() -> Void)? = nil) throws {
+            var o = opts(4, mtp: false)
+            o.sessionOwner = owner
+            _ = try e.generateTokens(prompt: p, options: o) { if case .token = $0 { during?() } }
+        }
+        let a = prompt(140, 20), b = prompt(141, 20), c = prompt(142, 20), d = prompt(143, 20)
+        try ask(a, "A")
+        try ask(b, "B")     // saves A
+        try ask(c, "C")     // saves B
+        e.diskSessionStore?.flush()
+        XCTAssertEqual(try tokensOnDisk(dir).count, 2)
+        e.forgetSessions(owner: "A")
+        e.forgetSessions(owner: "C")   // still the live chat
+        e.diskSessionStore?.flush()
+        XCTAssertFalse(e.sessionPool.slotTokens.contains { $0.starts(with: a) })
+        try ask(d, "D", during: { e.forgetSessions(owner: "D") })
+        try ask(b + [3], "B")
+        try ask(a + [3], nil)
+        e.diskSessionStore?.flush()
+        let saved = try tokensOnDisk(dir)
+        XCTAssertFalse(saved.isEmpty)
+        XCTAssertTrue(saved.allSatisfy { $0.starts(with: b) }, "\(saved.map { $0.prefix(3) })")
+    }
+
     func testAFolderBeingWrittenToIsNotCleanedUp() throws {
         let dir = try tempDiskDir("m5temp")
         defer { try? FileManager.default.removeItem(at: dir) }
-        let writing = dir.appendingPathComponent(".a.m5session.1.tmp"), abandoned = dir.appendingPathComponent(".b.m5session.2.tmp")
+        let writing = dir.appendingPathComponent(".a.m5state.1.tmp"), abandoned = dir.appendingPathComponent(".b.m5pages.2.tmp")
         try Data([1]).write(to: abandoned)
         let fd = open(writing.path, O_WRONLY | O_CREAT | O_EXLOCK, 0o600)
         XCTAssertGreaterThanOrEqual(fd, 0)

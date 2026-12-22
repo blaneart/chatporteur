@@ -338,6 +338,7 @@ public final class AppState {
         didSet {
             guard !restoring else { return }
             persist()
+            if oldValue && !diskSessionCacheEnabled { diskCacheDeleteQueued = true }
             syncDiskSessionCache()
         }
     }
@@ -428,6 +429,8 @@ public final class AppState {
     /// The last queued change to the disk session cache.
     @ObservationIgnored private(set) var diskCacheWork: Task<Void, Never>?
     @ObservationIgnored private var diskCacheSyncQueued = false
+    @ObservationIgnored private var diskCacheDeleteQueued = false
+    @ObservationIgnored private var didPruneDiskSessionCache = false
     private let makeBackend: @MainActor () -> any InferenceBackend
     private var statusGeneration = 0
     private var packCancel: PackCancelFlag?
@@ -825,6 +828,7 @@ public final class AppState {
         try? store.delete(id: id)
         conversations.removeAll { $0.id == id }
         if selectedConversationID == id { selectedConversationID = conversations.first?.id }
+        deleteSavedSessions(of: id)
     }
 
     private func save(_ rec: ConversationRecord) {
@@ -930,7 +934,7 @@ public final class AppState {
         let request = InferenceRequest(messages: promptMessages(for: conversations[i]), reasoningEffort: reasoningEffort,
                                        temperature: temperature, topP: topP, repetitionPenalty: repetitionPenalty,
                                        loopBreaker: loopBreaker, maxTokens: maxTokens, speculative: speculativeEnabled,
-                                       optimizations: optimizations)
+                                       optimizations: optimizations, conversationID: conversations[i].id)
         let msg = ChatMessage(role: .assistant, content: "", model: selectedModel)
         let convID = conversations[i].id
         conversations[i].append(msg)
@@ -1323,15 +1327,49 @@ public final class AppState {
         return t
     }
 
-    /// Apply the current settings. Slider moves made before a queued change starts are part of it.
+    /// Apply the current settings. Slider moves made before a queued change starts are part of it. Switching the cache
+    /// off deletes what it saved.
     private func syncDiskSessionCache() {
         guard !diskCacheSyncQueued else { return }
         diskCacheSyncQueued = true
         queueDiskCacheWork { s in
             s.diskCacheSyncQueued = false
             let engine = s.attachedEngine?.engine, enabled = s.diskSessionCacheEnabled
-            let maxBytes = s.diskSessionCacheMaxBytes, directory = s.diskSessionCacheDirectory.path
-            return { engine?.configureDiskSessionCache(enabled: enabled, maxBytes: maxBytes, directory: directory) }
+            let maxBytes = s.diskSessionCacheMaxBytes, directory = s.diskSessionCacheDirectory
+            let deleteFiles = s.diskCacheDeleteQueued
+            s.diskCacheDeleteQueued = false
+            return {
+                engine?.configureDiskSessionCache(enabled: enabled, maxBytes: maxBytes, directory: directory.path)
+                if deleteFiles { Self.clear(directory, engine) }
+            }
+        }
+    }
+
+    private nonisolated static func clear(_ directory: URL, _ engine: MistralEngine?) {
+        if let engine, engine.hotSessionStats.diskEnabled {
+            engine.clearDiskSessionCache()
+        } else {
+            DiskSessionStore.clearDirectory(directory)
+        }
+    }
+
+    /// Delete a chat's saved sessions from RAM and disk, including any that a running reply would still save.
+    private func deleteSavedSessions(of id: UUID) {
+        let owner = id.uuidString
+        attachedEngine?.engine.forgetSessions(owner: owner)
+        queueDiskCacheWork { s in
+            let directory = s.diskSessionCacheDirectory
+            return { DiskSessionStore.removeOwners(in: directory) { $0 == owner } }
+        }
+    }
+
+    /// Once per launch: delete sessions of chats that no longer exist, in case the app quit before finishing.
+    public func pruneDiskSessionCache() {
+        guard !didPruneDiskSessionCache else { return }
+        didPruneDiskSessionCache = true
+        queueDiskCacheWork { s in
+            let known = Set(s.conversations.map(\.id.uuidString)), directory = s.diskSessionCacheDirectory
+            return { DiskSessionStore.removeOwners(in: directory) { !known.contains($0) } }
         }
     }
 
@@ -1351,13 +1389,7 @@ public final class AppState {
     public func clearDiskSessionCache() -> Task<Void, Never> {
         queueDiskCacheWork { s in
             let engine = s.attachedEngine?.engine, directory = s.diskSessionCacheDirectory
-            return {
-                if let engine, engine.hotSessionStats.diskEnabled {
-                    engine.clearDiskSessionCache()
-                } else {
-                    DiskSessionStore.clearDirectory(directory)
-                }
-            }
+            return { Self.clear(directory, engine) }
         }
     }
 

@@ -472,6 +472,10 @@ public final class MistralEngine: @unchecked Sendable {
     private var _onDiskSessionCacheChange: (@Sendable () -> Void)?
     /// `_diskPeriod` when the request that made the live state began.
     private var liveDiskPeriod: UInt64 = 0
+    /// Chat the live state belongs to.
+    private var liveOwner: String?
+    /// Deleted chats: nothing made for them is kept or saved any more. Guarded by `diskStoreLock`.
+    private var _forgottenOwners = Set<String>()
     private var _diskCacheDirectory: URL
     private var _poolChecksum: UInt64?
     private let sessionChecksumBase: UInt64
@@ -1261,11 +1265,35 @@ public final class MistralEngine: @unchecked Sendable {
         return _diskPeriod
     }
 
-    /// Queue a snapshot for the disk cache, unless the cache was cleared or switched on after the request that made it
-    /// began. Holding the lock keeps a clear from slipping in between the check and the save.
+    private func isForgotten(_ owner: String?) -> Bool {
+        guard let owner else { return false }
+        diskStoreLock.lock(); defer { diskStoreLock.unlock() }
+        return _forgottenOwners.contains(owner)
+    }
+
+    /// Keep a snapshot in RAM unless its chat was deleted.
+    private func keepInPool(_ s: SessionSnapshot) {
+        guard !isForgotten(s.owner) else { return }
+        sessionPool.insert(s)
+        if let owner = s.owner, isForgotten(owner) { sessionPool.remove(owner: owner) }   // deleted just now
+    }
+
+    /// Delete everything kept for a chat, in RAM and on disk, and stop saving it. Returns without waiting for a running
+    /// reply or for the SSD.
+    public func forgetSessions(owner: String) {
+        diskStoreLock.lock()
+        _forgottenOwners.insert(owner)
+        let store = _diskSessionStore
+        diskStoreLock.unlock()
+        store?.forget(owner: owner)
+        sessionPool.remove(owner: owner)
+    }
+
+    /// Queue a snapshot for the disk cache, unless its chat was deleted, or the cache was cleared or switched on after the
+    /// request that made it began. Holding the lock keeps any of these from slipping in between the check and the save.
     private func saveToDisk(_ snapshot: SessionSnapshot, checksum: UInt64) {
         diskStoreLock.lock(); defer { diskStoreLock.unlock() }
-        guard snapshot.diskPeriod == _diskPeriod else { return }
+        guard snapshot.diskPeriod == _diskPeriod, snapshot.owner.map(_forgottenOwners.contains) != true else { return }
         _diskSessionStore?.saveAsync(snapshot, checksum: checksum)
     }
 
@@ -1295,7 +1323,11 @@ public final class MistralEngine: @unchecked Sendable {
         let old = currentDiskStore()
         var next: DiskSessionStore?
         if enabled && maxBytes > 0 {
-            if let old, old.directory.standardizedFileURL == targetDir.standardizedFileURL, old.maxBytes == maxBytes { return }
+            if let old, old.directory.standardizedFileURL == targetDir.standardizedFileURL {
+                // The same store still knows which pages are on disk already.
+                if old.maxBytes != maxBytes { old.setMaxBytes(maxBytes); old.flush() }
+                return
+            }
             old?.flush()
             let store = DiskSessionStore(directory: targetDir, maxBytes: maxBytes)
             observe(store)
@@ -1430,7 +1462,7 @@ public final class MistralEngine: @unchecked Sendable {
                         pages.append(dBlob.pages[p])
                     } else {
                         let ptr = base.advanced(by: rowStart * entry.rowBytes)
-                        pages.append(SnapshotPage(data: Data(bytes: ptr, count: pageLen)))
+                        pages.append(SnapshotPage(data: Data(bytes: ptr, count: pageLen), isShareable: isFull))
                     }
                 }
                 out.append(SnapshotBlob(pages: pages))
@@ -1440,6 +1472,7 @@ public final class MistralEngine: @unchecked Sendable {
         var snapshot = SessionSnapshot(kind: kind, tokens: tokens, mediaSpans: mediaSpans,
                                        mtpPosition: mtpRows, mtpAligned: aligned, pagedBlobs: pagedBlobs)
         snapshot.diskPeriod = liveDiskPeriod
+        snapshot.owner = liveOwner
         return snapshot
     }
 
@@ -1496,7 +1529,7 @@ public final class MistralEngine: @unchecked Sendable {
     /// the pool (and persisted to disk when enabled) first unless it contains `[THINK]` reasoning tokens (which would
     /// overwrite the retained pre-`[THINK]` anchor).
     private func resumeFromCache(_ prompt: [Int], mediaSpans: [MediaSpan] = [],
-                                 profile: PrefixStateProfile,
+                                 profile: PrefixStateProfile, owner: String?, diskPeriod: UInt64,
                                  requireMTP: Bool) throws -> (tokens: Int, source: String, snapshot: SessionSnapshot?) {
         let checksum = sessionChecksum(for: profile)
         if !liveTokens.isEmpty, liveTokens.count < prompt.count, !requireMTP || liveMTPAligned,
@@ -1505,19 +1538,24 @@ public final class MistralEngine: @unchecked Sendable {
             sessionPool.record(live: true, cached: liveTokens.count)
             return (liveTokens.count, "live", nil)
         }
-        if !liveTokens.isEmpty && !liveContainsThink {
+        if !liveTokens.isEmpty && !liveContainsThink && !isForgotten(liveOwner) {
             let displaced = try captureSnapshot(kind: .session, tokens: liveTokens,
                                                 mediaSpans: liveMediaSpans, mtpAligned: liveMTPAligned)
-            sessionPool.insert(displaced)
+            keepInPool(displaced)
             saveToDisk(displaced, checksum: checksum)
         }
         let pooled = sessionPool.bestMatch(for: prompt, mediaSpans: mediaSpans, requireMTP: requireMTP)
         // The pool may only have a short shared prefix left of a chat that is on disk in full.
         let atLeast = pooled.map { $0.tokens.count + Self.minDiskPrefixGain } ?? 0
         if let store = currentDiskStore(),
-           let s = store.bestMatch(for: prompt, mediaSpans: mediaSpans, checksum: checksum, requireMTP: requireMTP,
+           var s = store.bestMatch(for: prompt, mediaSpans: mediaSpans, checksum: checksum, requireMTP: requireMTP,
                                    longerThan: atLeast, accepts: canRestore) {
             try restoreSnapshot(s)
+            // Keep it at hand: the next snapshot shares its pages instead of copying and saving them again. They are
+            // mapped from the SSD, so the system can reclaim that memory.
+            s.owner = owner
+            s.diskPeriod = diskPeriod
+            keepInPool(s)
             sessionPool.record(disk: true, cached: s.tokens.count)
             return (s.tokens.count, "disk", s)
         }
@@ -1570,16 +1608,17 @@ public final class MistralEngine: @unchecked Sendable {
         if let prior = livePrefixStateProfile, prior != expectedProfile {
             // Never mix snapshots from different profiles inside `sessionPool` or persist them under the wrong checksum.
             sessionPool.removeAll()
-        } else if !liveTokens.isEmpty && !liveContainsThink {
+        } else if !liveTokens.isEmpty && !liveContainsThink && !isForgotten(liveOwner) {
             let displaced = try captureSnapshot(kind: .session, tokens: liveTokens,
                                                 mediaSpans: liveMediaSpans, mtpAligned: liveMTPAligned)
-            sessionPool.insert(displaced)
+            keepInPool(displaced)
             if let prior = livePrefixStateProfile {
                 saveToDisk(displaced, checksum: sessionChecksum(for: prior))
             }
         }
         try restoreSnapshot(s)
         liveDiskPeriod = currentDiskPeriod()
+        liveOwner = nil
         livePrefixStateProfile = expectedProfile
         setPoolChecksum(expectedChecksum)
         sessionPool.setLiveTokens(liveTokens.count)
@@ -3589,7 +3628,8 @@ public final class MistralEngine: @unchecked Sendable {
         if o.usePrefixCache && prompt.count > 1 {
             let tc = now()
             (resume, tel.prefixCacheSource, resumedSnapshot) = try resumeFromCache(
-                prompt, mediaSpans: mediaSpans, profile: requestedPrefixStateProfile, requireMTP: useMTP)
+                prompt, mediaSpans: mediaSpans, profile: requestedPrefixStateProfile, owner: o.sessionOwner,
+                diskPeriod: requestDiskPeriod, requireMTP: useMTP)
             cacheNs += now() - tc
         } else {
             reset()
@@ -3600,6 +3640,7 @@ public final class MistralEngine: @unchecked Sendable {
         try reserveContext(rows: prompt.count + contextMargin)
         invalidateLive()   // the state now diverges from any recorded token sequence until generation completes
         liveDiskPeriod = requestDiskPeriod
+        liveOwner = o.sessionOwner
 
         // Encode only images whose tokens are not already fully covered by the cached KV/GDP prefix.
         if !scheduledImages.isEmpty, let venc = visionEncoder {
@@ -3717,7 +3758,7 @@ public final class MistralEngine: @unchecked Sendable {
                     let snap = try captureSnapshot(kind: .rewind, tokens: Array(prompt[..<i]),
                                                    mediaSpans: prefixMedia, mtpAligned: useMTP)
                     mtpPosition = fed   // for this prompt the entry is right
-                    sessionPool.insert(snap)
+                    keepInPool(snap)
                     promptAnchorSnapshot = snap
                     cacheNs += now() - tc
                 } else {
@@ -3774,7 +3815,7 @@ public final class MistralEngine: @unchecked Sendable {
                 let cpMedia = mediaSpans.filter { $0.position + $0.count <= end }
                 let cp = try captureSnapshot(kind: .checkpoint, tokens: Array(prompt[..<end]),
                                              mediaSpans: cpMedia, mtpAligned: useMTP)
-                sessionPool.insert(cp)
+                keepInPool(cp)
                 saveToDisk(cp, checksum: requestedChecksum)
                 cacheNs += now() - tc
                 if useMTP {
@@ -4800,7 +4841,8 @@ public final class MistralEngine: @unchecked Sendable {
             var s = anchor
             s.kind = .session
             s.diskPeriod = requestDiskPeriod
-            sessionPool.insert(s)
+            s.owner = o.sessionOwner
+            keepInPool(s)
             saveToDisk(s, checksum: requestedChecksum)
         }
         if o.decodeRoutingDiffersFromPrompt && !committed.isEmpty {
