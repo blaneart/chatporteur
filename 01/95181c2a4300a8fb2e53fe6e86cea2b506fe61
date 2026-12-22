@@ -1,0 +1,46 @@
+README.md
+  h_ca21110fe80032 9,245-246,275-277
+docs/DESIGN.md
+  h_ca21110fe80032 233
+docs/SERVER.md
+  h_ca21110fe80032 83-87
+scripts/download_flash_vision.py
+  h_ca21110fe80032 1-407
+swift/Sources/Chatporteur/ChatporteurApp.swift
+  h_ca21110fe80032 76-79
+swift/Sources/Chatporteur/InspectorView.swift
+  h_ca21110fe80032 177
+swift/Sources/Chatporteur/PromptComposerView.swift
+  h_ca21110fe80032 9,13,27-29,31,33,43-56,59-76,79,81-87,92-95,106-108,110,112-125,133-153,155-159,168,213,224-225,228-230,239,258,264,267,326-523
+swift/Sources/Chatporteur/RootView.swift
+  h_ca21110fe80032 22-30,33-35,37,40,44,46-47,142-143,147,151-156
+swift/Sources/Chatporteur/Theme.swift
+  h_ca21110fe80032 18-23,147-156
+swift/Sources/ChatporteurAppCore/AppState.swift
+  h_ca21110fe80032 38-138,392,447-638,659,662-671,689,715-718,721,724,732-733,897,904-911,914-918,985,1123
+swift/Sources/ChatporteurCore/IO/SafetensorsReader.swift
+  h_ca21110fe80032 235-259
+swift/Sources/ChatporteurCore/Metal/MetalContext.swift
+  h_ca21110fe80032 1584-1585,1590
+swift/Sources/ChatporteurCore/Metal/MistralShaders.metal
+  h_ca21110fe80032 8975-8978,8986-8989,8993,8997-8998,9000-9013,9015,9017-9030,9033-9034,9037-9038,9042-9096,9102-9110
+swift/Sources/ChatporteurCore/Model/MistralModelConfig.swift
+  h_ca21110fe80032 405-406,421-422,433-439,446-454,456-465,470-476,485-495
+swift/Tests/ChatporteurAppTests/AppStateOffloadTests.swift
+  h_ca21110fe80032 1,4-5,308-476
+swift/Tests/ChatporteurAppTests/VisionAppTests.swift
+  h_ca21110fe80032 185-189,192-193,197-203,220
+swift/Tests/ChatporteurCoreTests/VisionTests.swift
+  h_ca21110fe80032 524-588
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "0195181c2a4300a8fb2e53fe6e86cea2b506fe61",
+  "prompts": {},
+  "humans": {
+    "h_ca21110fe80032": {
+      "author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
