@@ -660,6 +660,39 @@ final class FlashOqh2Tests: XCTestCase {
         XCTAssertEqual(stGen, refGen, "pruned + unpruned NVMe streamed oQh2 MTP generation must match resident!")
         XCTAssertGreaterThan(stTel.streamedBytes, 0)
 
+        // Pruned experts have offsets of their own in the manifest. Loading above verified the files; edited offsets have
+        // to be noticed all the same, even where they still add up.
+        do {
+            let good = try PackedManifest.load(directory: packDir), l2 = try XCTUnwrap(good.layer(2))
+            for edit in ["swapped", "more rows"] {
+                var bad = good
+                if edit == "swapped" {
+                    bad.layers["2"]!.expertOffsets!.swapAt(0, 1)
+                } else {
+                    // A valid layout for records with room for 16 more W1 rows.
+                    let rows = try XCTUnwrap(l2.packedHiddenDims) + 16
+                    bad.layers["2"]!.packedHiddenDims = rows
+                    var offset = l2.segments[2].offset
+                    for i in 2...4 {
+                        offset = PackedExperts.roundUp(offset, 16)
+                        bad.layers["2"]!.segments[i].shape[0] = rows
+                        bad.layers["2"]!.segments[i].nbytes = l2.segments[i].nbytes / (rows - 16) * rows
+                        bad.layers["2"]!.segments[i].offset = offset
+                        offset += bad.layers["2"]!.segments[i].nbytes
+                    }
+                    bad.layers["2"]!.payloadBytes = offset
+                    bad.layers["2"]!.recordBytes = PackedExperts.roundUp(offset)
+                    XCTAssertNil(bad.layer(2)!.problem(layer: 2, in: packDir), "only the records give it away")
+                }
+                try bad.save(directory: packDir)
+                XCTAssertThrowsError(try MistralEngine.load(modelDirectory: tmp.path, options: stOpts, context: ctx), edit) {
+                    XCTAssertTrue($0 is PackedExperts.DamagedPack, "\(edit): \($0)")
+                }
+            }
+            try good.save(directory: packDir)
+            XCTAssertTrue(try l2.prunedRecordsAreConsistent(in: packDir))
+        }
+
         // A read that fails while the GPU works on attention must not leave its experts marked as loaded.
         for overlap in [true, false] {
             let file = URL(fileURLWithPath: (packDir as NSString).appendingPathComponent("layer_03.bin"))

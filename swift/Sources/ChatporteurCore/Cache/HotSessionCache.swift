@@ -84,6 +84,14 @@ struct SnapshotBlob: Sendable {
     }
 }
 
+/// A stretch of time in which conversations may go to the disk cache.
+struct DiskPeriod: Equatable, Sendable {
+    /// Moves on when this engine clears its disk cache or switches it on.
+    var engine: UInt64 = 0
+    /// `DiskSessionStore.epoch`, which changes when any program clears the folder. Nil while the disk cache is off.
+    var folder: String?
+}
+
 /// CPU copy of the engine's complete decoding state after `tokens`: GDP conv + recurrent states, MQA / DSA-indexer
 /// KV rows `[0, tokens.count)`, the MTP layer's KV rows `[0, mtpPosition)`, and the final hidden rows of the tokens
 /// whose MTP feed is still pending (their MTP KV entry needs the *next* token, which only the next prompt knows).
@@ -106,7 +114,7 @@ public struct SessionSnapshot: Sendable {
     public var lastUsed: UInt64 = 0
     /// Which period of the disk cache this state was made in. Clearing the cache or switching it on starts a new one, and
     /// nothing from an earlier period is written to disk (see `MistralEngine.saveToDisk`).
-    var diskPeriod: UInt64 = 0
+    var diskPeriod = DiskPeriod()
     /// Chat it was made for (`GenerationOptions.sessionOwner`).
     var owner: String?
 

@@ -298,14 +298,21 @@ final class NVMeStreamingTests: XCTestCase {
     func edit(_ dir: String, layer: Int, expert: Int, segment: String, keepDates: Bool = false) throws {
         let path = dir + "/model.safetensors"
         let t = try SafetensorsReader(path: dir).info(PackedExperts.switchPrefix(layer: layer) + segment)
-        let date = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: path)[.modificationDate] as? Date)
+        var before = stat(), after = stat()
+        XCTAssertEqual(stat(path, &before), 0)
         let h = try FileHandle(forUpdating: URL(fileURLWithPath: path))
         try h.seek(toOffset: UInt64(t.fileOffset + expert * (t.byteCount / t.shape[0])))
         let old = try XCTUnwrap(h.read(upToCount: 64))
         try h.seek(toOffset: UInt64(t.fileOffset + expert * (t.byteCount / t.shape[0])))
         try h.write(contentsOf: Data(old.map { ~$0 }))
         try h.close()
-        if keepDates { try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: path) }
+        guard keepDates else { return }
+        // To the nanosecond, which `FileManager` can't do.
+        XCTAssertEqual(utimensat(AT_FDCWD, path, [before.st_atimespec, before.st_mtimespec], 0), 0)
+        XCTAssertEqual(stat(path, &after), 0)
+        XCTAssertEqual(after.st_size, before.st_size)
+        XCTAssertEqual(after.st_mtimespec.tv_sec, before.st_mtimespec.tv_sec)
+        XCTAssertEqual(after.st_mtimespec.tv_nsec, before.st_mtimespec.tv_nsec)
     }
 
     /// Samples can miss a change to a single expert, so a checkpoint that changed since packing is compared in full.
@@ -351,6 +358,179 @@ final class NVMeStreamingTests: XCTestCase {
             _ = try load(dir, packed: packed)
             XCTAssertTrue(try upToDate())
         }
+    }
+
+    /// The files are the ones that were verified, but the manifest describes them differently. Reading experts from other
+    /// offsets, or in another format, gives wrong answers without an error.
+    func testEditedManifestIsRefused() throws {
+        let dir = try makeCheckpoint(), packed = dir + "/packed"
+        let good = try PackedExpertsWriter.packCheckpoint(modelDirectory: dir, to: packed)
+        let key = String(moeLayers[1]), other = String(moeLayers[2])
+        _ = try load(dir, packed: packed)
+        let edits: [(String, (inout PackedManifest) -> Void)] = [
+            ("reversed experts", {
+                let l = $0.layers[key]!
+                $0.layers[key]!.expertOffsets = (0..<l.numExperts).reversed().map { $0 * l.recordBytes }
+                $0.layers[key]!.expertBytes = Array(repeating: l.recordBytes, count: l.numExperts)
+            }),
+            ("offsets without sizes", { m in
+                let l = m.layers[key]!
+                m.layers[key]!.expertOffsets = (0..<l.numExperts).map { $0 * l.recordBytes }
+            }),
+            ("swapped segments", {
+                let a = $0.layers[key]!.segments[1].offset
+                $0.layers[key]!.segments[1].offset = $0.layers[key]!.segments[2].offset
+                $0.layers[key]!.segments[2].offset = a
+            }),
+            ("segment name", { $0.layers[key]!.segments[1].name = "w1.biases"; $0.layers[key]!.segments[2].name = "w1.scales" }),
+            ("segment type", { $0.layers[key]!.segments[1].dtype = "float16" }),
+            ("segment shape", { $0.layers[key]!.segments[0].shape.reverse() }),
+            ("missing segment", { $0.layers[key]!.segments.removeLast() }),
+            ("record size", { $0.layers[key]!.recordBytes += 4096 }),
+            ("payload size", { $0.layers[key]!.payloadBytes -= 2 }),
+            ("format", { $0.layers[key]!.mode = "mxfp4" }),
+            ("bits", { $0.layers[key]!.bits = 4 }),
+            ("group size", { $0.layers[key]!.groupSize = 32 }),
+            ("fewer experts", { $0.layers[key]!.numExperts /= 2 }),
+            ("hidden size", { $0.layers[key]!.hiddenDims *= 2 }),
+            ("huge size", { $0.layers[key]!.inputDims = .max }),
+            ("negative size", { $0.layers[key]!.numExperts = -1 }),
+            ("pruned rows", { $0.layers[key]!.packedHiddenDims = 16 }),
+            ("another layer's file", { m in
+                let file = m.layers[key]!.file
+                m.layers[key]!.file = m.layers[other]!.file
+                m.layers[other]!.file = file
+            }),
+            ("another layer's number", { $0.layers[key]!.layerIdx = Int(other)! }),
+            ("bad key", { $0.layers["0" + key] = $0.layers.removeValue(forKey: key) }),
+            ("no layers", { $0.layers = [:] }),
+        ]
+        for (name, edit) in edits {
+            var m = good
+            edit(&m)
+            try m.save(directory: packed)
+            XCTAssertThrowsError(try load(dir, packed: packed), name) {
+                XCTAssertTrue($0 is PackedExperts.DamagedPack, "\(name): \($0)")
+            }
+        }
+        try good.save(directory: packed)
+        XCTAssertEqual(try greedy(load(dir, packed: packed)), try greedy(load(dir)))
+
+        // Repacking repairs a damaged manifest: the layer is not taken over as it is.
+        var m = good
+        m.layers[key]!.segments[1].offset += 2
+        try m.save(directory: packed)
+        let repaired = try PackedExpertsWriter.packCheckpoint(modelDirectory: dir, to: packed, layers: [moeLayers[1]])
+        XCTAssertEqual(repaired.layers, good.layers)
+        XCTAssertEqual(try greedy(load(dir, packed: packed)), try greedy(load(dir)))
+
+        // What was compared once is only trusted for the layout it was compared with.
+        let reader = try SafetensorsReader(path: dir), li = moeLayers[1]
+        var layer = try XCTUnwrap(good.layer(li))
+        XCTAssertEqual(PackRecord.load(directory: packed).layers[key], PackRecord.entry(for: layer, li, in: packed, tensors: reader))
+        layer.expertOffsets = [0]
+        XCTAssertNotEqual(PackRecord.load(directory: packed).layers[key], PackRecord.entry(for: layer, li, in: packed, tensors: reader))
+    }
+
+    /// Repacking for new weights deletes the old files first. Cancelled right then, there is no pack left.
+    func testRepackCancelledBeforeTheFirstLayerLeavesNoPack() throws {
+        let dir = try makeCheckpoint(), packed = dir + "/packed"
+        try PackedExpertsWriter.packCheckpoint(modelDirectory: dir, to: packed)
+        XCTAssertTrue(PackedExperts.hasPack(in: packed))
+        _ = try makeOtherCheckpoint(in: dir)
+        let polls = Box<Int>()
+        XCTAssertThrowsError(try PackedExpertsWriter.packCheckpoint(modelDirectory: dir, to: packed, isCancelled: {
+            polls.append(1)
+            return polls.all.count > 1   // the first poll comes before the old files are deleted
+        })) { XCTAssertTrue($0 is PackCancelled, "\($0)") }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: packed), [])
+        XCTAssertFalse(PackedExperts.hasPack(in: packed))
+
+        // Earlier versions left a manifest without layers behind.
+        try PackedManifest(layers: [:], source: dir).save(directory: packed)
+        XCTAssertFalse(PackedExperts.hasPack(in: packed))
+        XCTAssertThrowsError(try load(dir, packed: packed)) { XCTAssertTrue($0 is PackedExperts.DamagedPack, "\($0)") }
+        try PackedExpertsWriter.packCheckpoint(modelDirectory: dir, to: packed)
+        XCTAssertTrue(PackedExperts.hasPack(in: packed))
+        XCTAssertEqual(try greedy(load(dir, packed: packed)), try greedy(load(dir)))
+    }
+
+    /// A loaded model keeps the deleted files of its pack open, and they keep their space.
+    func testRepackingDoesNotCountSpaceALoadedModelHolds() throws {
+        for newWeights in [true, false] {
+            let dir = try makeCheckpoint(), packed = dir + "/packed"
+            let manifest = try PackedExpertsWriter.packCheckpoint(modelDirectory: dir, to: packed)
+            if newWeights { _ = try makeOtherCheckpoint(in: dir) }
+            let total = Int64(manifest.totalBytes), names = try FileManager.default.contentsOfDirectory(atPath: packed).sorted()
+            func repack(free: Int64) throws {
+                _ = try PackedExpertsWriter.packCheckpoint(modelDirectory: dir, to: packed, layers: nil, isCancelled: nil,
+                                                           onProgress: nil, freeBytes: { _ in free })
+            }
+            var model: PreadExpertStreamer? = try PreadExpertStreamer(directory: packed)
+            XCTAssertThrowsError(try repack(free: total - 1), "newWeights=\(newWeights)") {
+                XCTAssertTrue("\($0)".contains("unload the model"), "\($0)")
+            }
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: packed).sorted(), names, "nothing was deleted")
+            withExtendedLifetime(model) {}
+            model = nil
+            // Outdated files are deleted up front. Current ones are replaced one by one.
+            let layer = Int64(try XCTUnwrap(manifest.layer(moeLayers[0])).fileBytes)
+            if !newWeights { XCTAssertThrowsError(try repack(free: layer - 1)) { XCTAssertFalse("\($0)".contains("unload"), "\($0)") } }
+            try repack(free: newWeights ? 0 : layer)
+            // With room for a second copy, a loaded model is no obstacle.
+            model = try PreadExpertStreamer(directory: packed)
+            try repack(free: total)
+            withExtendedLifetime(model) {}
+        }
+
+        // Another hard link keeps the space too.
+        let dir = try makeCheckpoint()
+        try Data(count: 10).write(to: URL(fileURLWithPath: dir + "/a"))
+        XCTAssertEqual(PackedExpertsWriter.filesKeepingTheirSpace(["a", "missing"], in: dir), [])
+        try FileManager.default.linkItem(atPath: dir + "/a", toPath: dir + "/b")
+        XCTAssertEqual(PackedExpertsWriter.filesKeepingTheirSpace(["a", "missing"], in: dir), ["a"])
+    }
+
+    /// Weights edited in place, between the sampled windows, with the file's dates put back.
+    func testSavedSessionsEndWithTheirWeightsEvenIfDatesAreKept() throws {
+        let dir = try makeCheckpoint(), cache = dir + "/sessions"
+        func engine() throws -> MistralEngine {
+            var o = options()
+            o.sessionSlots = 1
+            o.diskSessionCacheEnabled = true
+            o.diskSessionCacheDirectory = cache
+            return try MistralEngine.load(reader: SafetensorsReader(path: dir), config: Self.cfg, options: o, context: TS.ctx)
+        }
+        func generate(_ e: MistralEngine, _ prompt: [Int], cache: Bool = true) throws -> ([Int], TelemetrySnapshot) {
+            var o = GenerationOptions(maxTokens: 6, useMTP: false)
+            o.stopOnEOS = false
+            o.usePrefixCache = cache
+            let r = try e.generateTokens(prompt: prompt, options: o)
+            return (r.tokens, r.telemetry)
+        }
+        let chat = (0..<30).map { ($0 * 31 + 5) % 512 }
+        let first = try engine()
+        _ = try generate(first, chat)
+        let next = first.liveTokens + [8, 9]
+        _ = try generate(first, [1, 2, 3])
+        first.diskSessionStore?.flush()
+        XCTAssertEqual(try generate(engine(), next).1.prefixCacheSource, "disk")
+
+        try edit(dir, layer: moeLayers[1], expert: 0, segment: "w2.weight", keepDates: true)
+        let changed = try engine()
+        XCTAssertNotEqual(changed.sessionChecksum, first.sessionChecksum)
+        let (tokens, tel) = try generate(changed, next)
+        XCTAssertEqual(tel.cachedPrefixTokens, 0)
+        XCTAssertEqual(tokens, try generate(changed, next, cache: false).0)
+
+        // Files replaced after they were opened don't lend their identity to the weights already read.
+        let reader = try SafetensorsReader(path: dir)
+        try FileManager.default.copyItem(atPath: dir + "/model.safetensors", toPath: dir + "/copy")
+        _ = try FileManager.default.replaceItemAt(URL(fileURLWithPath: dir + "/model.safetensors"),
+                                                  withItemAt: URL(fileURLWithPath: dir + "/copy"))
+        let opened = try MistralEngine.load(reader: reader, config: Self.cfg, options: options(), context: TS.ctx)
+        XCTAssertEqual(opened.sessionChecksum, changed.sessionChecksum)
+        XCTAssertNotEqual(try load(dir).sessionChecksum, changed.sessionChecksum)
     }
 
     func testRepackingCountsTheSpaceItFrees() {

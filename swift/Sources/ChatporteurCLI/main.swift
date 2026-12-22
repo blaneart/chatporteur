@@ -1112,7 +1112,7 @@ func generate(_ dir: String, _ args: [String]) throws {
         eo.packedExpertsDirectory = pd
     } else {
         let embedded = (dir as NSString).appendingPathComponent("packed_experts")
-        if FileManager.default.fileExists(atPath: (embedded as NSString).appendingPathComponent(PackedExperts.manifestName)) {
+        if PackedExperts.hasPack(in: embedded) {
             eo.packedExpertsDirectory = embedded
         }
     }
@@ -1357,7 +1357,7 @@ func evalFlash(_ dir: String, _ args: [String]) throws {
     var eo = EngineOptions()
     let embedded = (dir as NSString).appendingPathComponent("packed_experts")
     if let pd = flagValue(args, "--packed-experts") { eo.packedExpertsDirectory = pd }
-    else if FileManager.default.fileExists(atPath: (embedded as NSString).appendingPathComponent(PackedExperts.manifestName)) {
+    else if PackedExperts.hasPack(in: embedded) {
         eo.packedExpertsDirectory = embedded
     }
     eo.ramBudgetGB = flagValue(args, "--ram-budget").flatMap(Double.init) ?? 34
@@ -1624,8 +1624,9 @@ usage: chatporteur-swift <command>
         [--disk-cache-gb GiB] [--max-context N] [--effort low|high|max]
         [--greedy] [--default-max-tokens N] [--session-slots 3]
       --max-context: 65536 by default, or 32768 when experts stream from SSD.
-      --disk-session-cache: persist prefix KV state in ~/Library/Caches/Chatporteur/Sessions (off by default, 8 GiB cap).
-      --disk-cache-gb: disk session cache cap in GiB (enables cache unless --no-disk-session-cache is set).
+      --disk-session-cache: persist prefix KV state in ~/Library/Caches/Chatporteur/Sessions (off by default).
+      --disk-cache-gb: cap of that folder in GiB, also for the Mac app, which shares it (enables the cache unless
+      --no-disk-session-cache is set). Without it, the folder keeps the cap it has, or gets 8 GiB.
       OpenAI POST /v1/chat/completions, Anthropic POST /v1/messages (+ /count_tokens), GET /health, GET /v1/models.
 """
 guard let cmd = args.first else { print(usage); exit(0) }

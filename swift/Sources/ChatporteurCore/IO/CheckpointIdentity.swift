@@ -29,15 +29,20 @@ enum CheckpointIdentity {
         let count: Int
     }
 
-    /// Hex digest of the weights behind an engine: tensor names, shapes and sampled bytes, plus the size and modification
-    /// time of the files they come from. The times catch an edit that falls between two windows. `packOnly` are the packed
-    /// layers that `PackedExperts.verify` could not match with a copy in this checkpoint.
+    /// Hex digest of the weights behind an engine: tensor names, shapes and sampled bytes, plus the `FileStamp` of the files
+    /// they come from. The stamps catch an edit that falls between two windows, also one that put the modification time
+    /// back. `packOnly` are the packed layers that `PackedExperts.verify` could not match with a copy in this checkpoint.
+    /// On a volume that doesn't record changes reliably, every load gets its own fingerprint: sessions saved from it are
+    /// not reused after a restart, since nothing can show that the weights are still the same.
     static func fingerprint(weights: WeightStore, packDirectory: String?, packOnly: [PackedLayer]) throws -> String {
         var sha = SHA256()
         func feed(_ s: String) { sha.update(data: Data((s + "\n").utf8)) }
         var windows: [Window] = []
         if let reader = (weights as? SafetensorsWeightStore)?.reader {
-            for path in reader.files { feed(try fileStamp(path)) }
+            for (path, stamp) in reader.fileStamps.sorted(by: { $0.key < $1.key }) {
+                feed(stamp)
+                if !FileStamp.showsEveryChange(path: path) { feed(UUID().uuidString) }
+            }
             for (name, t) in reader.visionTensors.sorted(by: { $0.key < $1.key }) {
                 feed("\(name) \(t.dtype.rawValue) \(t.shape) \(t.fileOffset)")
             }
@@ -50,7 +55,11 @@ enum CheckpointIdentity {
         if let packDirectory {
             for layer in packOnly {
                 let path = (packDirectory as NSString).appendingPathComponent(layer.file)
-                feed("layer \(layer.layerIdx) \(layer.mode) \(layer.numExperts) \(try fileStamp(path))")
+                guard let stamp = FileStamp.of(path: path) else {
+                    throw SafetensorsError.io("stat \(path): \(String(cString: strerror(errno)))")
+                }
+                feed("layer \(layer.layerIdx) \(layer.layoutDigest) \(stamp)")
+                if !FileStamp.showsEveryChange(path: path) { feed(UUID().uuidString) }
                 windows += spread(.file(path), byteCount: layer.fileBytes)
             }
         }
@@ -68,16 +77,23 @@ enum CheckpointIdentity {
         })
     }
 
-    /// Compare a pack with the checkpoint's own copy of the same experts.
+    struct Comparison {
+        /// Layers holding other weights.
+        var foreign: [Int] = []
+        /// Layers the checkpoint has no copy of, so there is nothing to compare (Flash keeps its experts only in the pack).
+        var packOnly: [Int] = []
+        /// Pruned layers whose records contradict the manifest.
+        var damaged: [Int] = []
+    }
+
+    /// Compare a pack with the checkpoint's own copy of the same experts, and pruned records with the manifest.
     ///
     /// Samples find a pack of another model in milliseconds, but can miss a change to a few experts. So each layer in
     /// `complete` (default: all) is also compared byte for byte, unless `PackRecord` shows that this was done before and
-    /// neither side's files changed since. That reads both copies once, 5 to 10 seconds for all of Nano.
-    /// - `foreign`: layers holding other weights.
-    /// - `packOnly`: layers the checkpoint has no copy of, so there is nothing to compare (Flash keeps its experts only
-    ///   in the pack).
+    /// neither side's files nor the layer's layout changed since. That reads both copies once, 5 to 10 seconds for all of
+    /// Nano. `PackedLayer.problem` must have accepted the layouts.
     static func compare(_ manifest: PackedManifest, in directory: String, with tensors: TensorSource,
-                        complete: Set<Int>? = nil) throws -> (foreign: [Int], packOnly: [Int]) {
+                        complete: Set<Int>? = nil) throws -> Comparison {
         var foreign = Set<Int>()
         var packOnly: [Int] = []
         var windows: [Window] = []   // checkpoint, pack, checkpoint, pack, ...
@@ -89,7 +105,10 @@ enum CheckpointIdentity {
             guard !shared.isEmpty else { packOnly.append(li); continue }
             let sameLayout = shared.allSatisfy { seg in
                 guard let (dtype, shape) = tensors.tensorShape(prefix + seg.name) else { return false }
-                return shape == [experts] + seg.shape && shape.reduce(dtype.byteSize, *) == seg.nbytes * experts
+                return shape == [experts] + seg.shape && dtype.numpyName == seg.dtype
+            } && PackedExperts.allStreamedSegments.allSatisfy {
+                // The checkpoint's format decides which kernels are right, so the pack may not lack a part of it.
+                tensors.tensorShape(prefix + $0) == nil || layer.segment($0) != nil
             }
             guard sameLayout else { foreign.insert(li); continue }
             let path = (directory as NSString).appendingPathComponent(layer.file)
@@ -114,21 +133,28 @@ enum CheckpointIdentity {
             }
         }
         // A pack of another model needs no closer look.
-        if complete == nil && !foreign.isEmpty { return (foreign.sorted(), packOnly) }
+        if complete == nil && !foreign.isEmpty { return Comparison(foreign: foreign.sorted(), packOnly: packOnly) }
 
         var record = PackRecord.load(directory: directory)
-        var pending: [(li: Int, entry: PackRecord.Entry?)] = []
-        for li in manifest.layerIndices where !foreign.contains(li) && !packOnly.contains(li) {
+        var pending: [(layer: PackedLayer, entry: PackRecord.Entry?)] = []
+        for li in manifest.layerIndices where !foreign.contains(li) {
             guard complete?.contains(li) ?? true, let layer = manifest.layer(li) else { continue }
+            let hasCopy = !packOnly.contains(li)
+            guard hasCopy || layer.isPrunedW1 else { continue }
             // Taken before the comparison, so a change during it is noticed the next time.
-            let entry = PackRecord.entry(for: layer, li, in: directory, tensors: tensors)
-            if entry == nil || record.layers[String(li)] != entry { pending.append((li, entry)) }
+            let entry = PackRecord.entry(for: layer, li, in: directory, tensors: tensors, hasCopy: hasCopy)
+            if entry == nil || record.layers[String(li)] != entry { pending.append((layer, entry)) }
         }
-        guard !pending.isEmpty else { return (foreign.sorted(), packOnly) }
-        let different = try differing(pending.map(\.li), of: manifest, in: directory, from: tensors)
-        for (li, entry) in pending { record.layers[String(li)] = different.contains(li) ? nil : entry }
+        guard !pending.isEmpty else { return Comparison(foreign: foreign.sorted(), packOnly: packOnly) }
+        let damaged = Set(try pending.map(\.layer).filter { try !$0.prunedRecordsAreConsistent(in: directory) }.map(\.layerIdx))
+        let different = try differing(pending.map(\.layer.layerIdx).filter { !packOnly.contains($0) && !damaged.contains($0) },
+                                      of: manifest, in: directory, from: tensors)
+        for (layer, entry) in pending {
+            let li = layer.layerIdx
+            record.layers[String(li)] = different.contains(li) || damaged.contains(li) ? nil : entry
+        }
         record.save(directory: directory)
-        return (foreign.union(different).sorted(), packOnly)
+        return Comparison(foreign: foreign.union(different).sorted(), packOnly: packOnly, damaged: damaged.sorted())
     }
 
     /// The layers whose experts are not all byte-identical to the checkpoint's.
@@ -215,12 +241,6 @@ enum CheckpointIdentity {
         var all: Set<Int> { lock.lock(); defer { lock.unlock() }; return layers }
     }
 
-    private static func fileStamp(_ path: String) throws -> String {
-        var st = stat()
-        guard stat(path, &st) == 0 else { throw SafetensorsError.io("stat \(path): \(String(cString: strerror(errno)))") }
-        return "\((path as NSString).lastPathComponent) \(st.st_size) \(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec)"
-    }
-
     private final class FirstError: @unchecked Sendable {
         private let lock = NSLock()
         private var first: Error?
@@ -229,13 +249,15 @@ enum CheckpointIdentity {
     }
 }
 
-/// Which files a pack was last found, or made, byte-identical to. Kept next to the pack. Losing it or
-/// failing to write it only costs another full comparison.
+/// Which files a pack was last found, or made, byte-identical to, and how the manifest described it then. Kept next to the
+/// pack. Losing it or failing to write it only costs another full comparison.
 struct PackRecord: Codable, Equatable {
     struct Entry: Codable, Equatable {
         /// `FileStamp` of the layer's packed file.
         var packed: String
-        /// `FileStamp` of every checkpoint file the layer's experts come from.
+        /// `PackedLayer.layoutDigest`: the same file read at other offsets or shapes holds other experts.
+        var layout: String
+        /// `FileStamp` of every checkpoint file the layer's experts come from. Empty if only the pack has them.
         var checkpoint: [String]
     }
 
@@ -254,14 +276,17 @@ struct PackRecord: Codable, Equatable {
     }
 
     /// Nil if the weights don't come from files, so nothing can show later that they are still the same.
-    static func entry(for layer: PackedLayer, _ li: Int, in directory: String, tensors: TensorSource) -> Entry? {
+    /// `hasCopy`: the checkpoint holds these experts too, and they were compared with it.
+    static func entry(for layer: PackedLayer, _ li: Int, in directory: String, tensors: TensorSource,
+                      hasCopy: Bool = true) -> Entry? {
         guard let reader = (tensors as? SafetensorsReader) ?? (tensors as? SafetensorsWeightStore)?.reader,
               let packed = FileStamp.of(path: (directory as NSString).appendingPathComponent(layer.file)) else { return nil }
+        guard hasCopy else { return Entry(packed: packed, layout: layer.layoutDigest, checkpoint: []) }
         let prefix = PackedExperts.expertPrefix(reader: reader, layer: li)
         let shards = Set(layer.segments.compactMap { reader.tensors[prefix + $0.name]?.shard })
         let stamps = shards.compactMap { reader.shards[$0]?.stamp }
         guard !stamps.isEmpty, stamps.count == shards.count else { return nil }
-        return Entry(packed: packed, checkpoint: stamps.sorted())
+        return Entry(packed: packed, layout: layer.layoutDigest, checkpoint: stamps.sorted())
     }
 }
 
@@ -271,6 +296,14 @@ enum FileStamp {
     static func of(path: String) -> String? {
         var st = stat()
         return stat(path, &st) == 0 ? of(st, path: path) : nil
+    }
+
+    /// False on volumes like exFAT that have no status-change time and report the modification time in its place.
+    static func showsEveryChange(path: String) -> Bool {
+        var fs = statfs()
+        guard statfs(path, &fs) == 0 else { return false }
+        let type = withUnsafeBytes(of: &fs.f_fstypename) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        return type == "apfs" || type == "hfs"
     }
 
     static func of(_ st: stat, path: String) -> String {
@@ -320,13 +353,18 @@ extension PackedExperts {
 
     /// Check that a pack belongs to `weights` before its experts replace the checkpoint's. Returns the layers that are
     /// not proven to be a plain copy of the checkpoint's: those only the pack holds, and those with a pruned W1.
+    /// `checkLayouts` comes first.
     static func verify(_ manifest: PackedManifest, in directory: String, against weights: WeightStore) throws -> [PackedLayer] {
         let checkpoint = (weights as? SafetensorsWeightStore)?.reader.directory
-        let (foreign, packOnly) = try CheckpointIdentity.compare(manifest, in: directory, with: weights)
+        let result = try CheckpointIdentity.compare(manifest, in: directory, with: weights), packOnly = result.packOnly
         func refuse(_ layers: [Int]) -> WrongCheckpoint {
             WrongCheckpoint(packDirectory: directory, checkpointDirectory: checkpoint ?? "this checkpoint", layers: layers)
         }
-        guard foreign.isEmpty else { throw refuse(foreign) }
+        guard result.foreign.isEmpty else { throw refuse(result.foreign) }
+        guard result.damaged.isEmpty else {
+            throw DamagedPack(packDirectory: directory, reason: "the experts of layer "
+                + result.damaged.map(String.init).joined(separator: ", ") + " are not where the manifest says")
+        }
         if !packOnly.isEmpty {
             // Nothing to compare with, so the pack must be the one stored with, or made from, this very folder.
             func real(_ path: String) -> String {

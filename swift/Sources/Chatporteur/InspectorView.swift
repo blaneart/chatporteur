@@ -593,10 +593,11 @@ struct DiskSessionCacheControls: View {
                     HStack {
                         Text("Disk cache cap").font(.system(size: 12))
                         Spacer()
-                        Text("\(Int(state.diskSessionCacheGB)) GB")
+                        Text(state.diskSessionCacheGB.formatted(.number.precision(.fractionLength(0...1))) + " GB")
                             .font(.system(size: 11.5)).monospacedDigit().foregroundStyle(.secondary)
                     }
                     Slider(value: $state.diskSessionCacheGB, in: AppState.diskSessionCacheGBRange, step: 1)
+                        .help("Also applies to chatporteur-swift serve, which uses the same folder.")
                 }
 
                 HStack(spacing: 6) {

@@ -754,8 +754,7 @@ final class HotSessionTests: XCTestCase {
         XCTAssertEqual(e.hotSessionStats.diskBytes, 0)
         XCTAssertEqual(DiskSessionStore.currentUsage(directory: dir).entries, 0)
         XCTAssertEqual(DiskSessionStore.currentUsage(directory: dir).bytes, 0)
-        let remaining = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
-        XCTAssertEqual(remaining, [])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path), ["manifest.json"], "holds no sessions")
 
         // Disable live without reloading weights.
         e.configureDiskSessionCache(enabled: false, maxBytes: maxBytes, directory: dir.path)
@@ -846,7 +845,7 @@ final class HotSessionTests: XCTestCase {
         // Version 1 checksums ignored the weights, so those files can't be trusted. Files of any older version go.
         try Data([1]).write(to: dir.appendingPathComponent("old.m5session"))
         let url = dir.appendingPathComponent("manifest.json")
-        let v1 = try String(contentsOf: url, encoding: .utf8).replacingOccurrences(of: "\"version\":3", with: "\"version\":1")
+        let v1 = try String(contentsOf: url, encoding: .utf8).replacingOccurrences(of: "\"version\":4", with: "\"version\":1")
         XCTAssertTrue(v1.contains("\"version\":1"))
         try Data(v1.utf8).write(to: url)
         XCTAssertEqual(DiskSessionStore(directory: dir, maxBytes: 1 << 20).stats.entries, 0)
@@ -914,6 +913,62 @@ final class HotSessionTests: XCTestCase {
             XCTAssertTrue(try tokensOnDisk(dir).contains { $0.starts(with: b + [9, 8, 7]) }, "optIn=\(optIn)")
             XCTAssertFalse(try tokensOnDisk(dir).contains { $0.starts(with: a) }, "optIn=\(optIn)")
         }
+    }
+
+    /// The same, when another program on the folder clears it, or someone deletes the folder.
+    func testEarlierChatsStayOffDiskAfterAnotherProgramClears() throws {
+        for how in ["engine", "app without a model", "folder deleted"] {
+            let dir = try tempDiskDir("m5foreign")
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let serve = try makeEngine(slots: 1, mtp: false, diskCacheDir: dir.path)
+            let app = try makeEngine(slots: 1, mtp: false, diskCacheDir: dir.path)
+            let a = prompt(60, 23), b = prompt(61, 20), c = prompt(62, 20), d = prompt(63, 20)
+            _ = try gen(serve, a, 6, mtp: false)
+            _ = try gen(serve, b, 6, mtp: false)
+            serve.diskSessionStore?.flush()
+            XCTAssertEqual(try tokensOnDisk(dir).count, 1, how)
+            switch how {
+            case "engine": app.clearDiskSessionCache()
+            case "folder deleted": try FileManager.default.removeItem(at: dir)
+            default: DiskSessionStore.clearDirectory(dir)
+            }
+
+            // C displaces B from the GPU and A from RAM. Both are from before.
+            _ = try gen(serve, c, 6, mtp: false)
+            serve.diskSessionStore?.flush()
+            XCTAssertEqual(try tokensOnDisk(dir), [], how)
+            XCTAssertEqual(app.hotSessionStats.diskEntries, 0, how)
+            XCTAssertEqual(try gen(app, a + [1, 2, 3], 6, mtp: false).1.cachedPrefixTokens, 0, how)
+            // Chats started or continued since then are saved again.
+            _ = try gen(serve, d, 6, mtp: false)
+            _ = try gen(serve, b + [9, 8, 7], 6, mtp: false)
+            _ = try gen(serve, d + [5], 6, mtp: false)
+            serve.diskSessionStore?.flush()
+            let saved = try tokensOnDisk(dir)
+            for current in [c, d, b + [9, 8, 7]] { XCTAssertTrue(saved.contains { $0.starts(with: current) }, how) }
+            XCTAssertFalse(saved.contains { $0.starts(with: a) && !$0.starts(with: a + [1, 2, 3]) }, how)
+        }
+    }
+
+    /// A save that is almost done when another program clears the folder.
+    func testAClearDuringASaveWins() throws {
+        let dir = try tempDiskDir("m5inflight")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = DiskSessionStore(directory: dir, maxBytes: 1 << 20)
+        let before = store.epoch
+        store.testBeforePublish = { DiskSessionStore.clearDirectory(dir) }
+        store.saveAsync(snap([1, 2, 3], mtp: false), checksum: 7)
+        store.flush()
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path), ["manifest.json"])
+        XCTAssertEqual(store.stats.entries, 0)
+        store.testBeforePublish = nil
+        XCTAssertNotEqual(store.epoch, before)
+        store.saveAsync(snap([1, 2, 3], mtp: false), checksum: 7, epoch: before)
+        store.flush()
+        XCTAssertEqual(store.stats.entries, 0)
+        store.saveAsync(snap([1, 2, 3], mtp: false), checksum: 7, epoch: store.epoch)
+        store.flush()
+        XCTAssertEqual(store.stats.entries, 1)
     }
 
     /// A session can hold more undrafted rows than a smaller engine has room for. That is a miss, not an error.
@@ -1019,6 +1074,59 @@ final class HotSessionTests: XCTestCase {
         XCTAssertEqual(try filesOnDisk(), 41)
     }
 
+    /// With a limit of its own, each program would undo what the other one was told to keep or to delete.
+    func testStoresSharingAFolderHaveOneLimit() throws {
+        let dir = try tempDiskDir("m5limit")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        func snapshot(_ first: Int) -> SessionSnapshot {
+            SessionSnapshot(kind: .session, tokens: [first, 2, 3], mtpPosition: 0, mtpAligned: false,
+                            blobs: [Data(repeating: UInt8(first), count: 200)])
+        }
+        let size = try diskSize(of: snapshot(1))
+        func limit(_ n: Int) -> Int { n * size + 10 }
+        let app = DiskSessionStore(directory: dir, maxBytes: limit(3))
+        // `serve` without a limit of its own, started later with a much higher default.
+        let serve = DiskSessionStore(directory: dir, maxBytes: limit(100), keepsSharedLimit: true)
+        XCTAssertEqual(serve.maxBytes, limit(3))
+        for i in 1...6 { serve.saveAsync(snapshot(i), checksum: 7); serve.flush() }
+        XCTAssertEqual(try files(dir, "m5state").count, 3)
+
+        // The limit set last holds for both, whoever set it and whoever saves next.
+        serve.setMaxBytes(limit(5))
+        serve.flush()
+        XCTAssertEqual(app.maxBytes, limit(5))
+        for i in 11...16 { app.saveAsync(snapshot(i), checksum: 7); app.flush() }
+        XCTAssertEqual(try files(dir, "m5state").count, 5)
+        XCTAssertEqual(DiskSessionStore(directory: dir, maxBytes: limit(2)).stats.entries, 2)
+        XCTAssertEqual(app.maxBytes, limit(2))
+        XCTAssertEqual(app.stats.entries, 2)
+        for i in 21...24 { app.saveAsync(snapshot(i), checksum: 7); app.flush() }
+        XCTAssertEqual(try files(dir, "m5state").count, 2)
+
+        // Clearing deletes sessions, not the setting.
+        app.clear()
+        XCTAssertEqual(serve.maxBytes, limit(2))
+        XCTAssertEqual(DiskSessionStore.sharedLimit(in: dir), limit(2))
+        DiskSessionStore.setSharedLimit(limit(4), in: dir)
+        XCTAssertEqual([app.maxBytes, serve.maxBytes], [limit(4), limit(4)])
+
+        // A limit set while another program writes the manifest is not lost.
+        DispatchQueue.concurrentPerform(iterations: 20) { i in
+            if i == 7 { app.setMaxBytes(limit(6)) } else { serve.saveAsync(snapshot(30 + i), checksum: 7) }
+        }
+        app.flush(); serve.flush()
+        XCTAssertEqual([app.maxBytes, serve.maxBytes], [limit(6), limit(6)])
+        XCTAssertLessThanOrEqual(try files(dir, "m5state").count, 6)
+
+        // An engine passes the choice on.
+        let e = try makeEngine(diskCacheDir: dir.path, diskCacheMaxBytes: limit(7))
+        XCTAssertEqual(serve.maxBytes, limit(7))
+        e.configureDiskSessionCache(enabled: true, maxBytes: limit(9), directory: dir.path, keepsSharedLimit: true)
+        XCTAssertEqual(e.hotSessionStats.diskMaxBytes, limit(7))
+        e.configureDiskSessionCache(enabled: true, maxBytes: limit(9), directory: dir.path)
+        XCTAssertEqual(serve.maxBytes, limit(9))
+    }
+
     /// A snapshot of `count` tokens whose first pages come from `shared`, as a longer turn of the same chat has them.
     func pagedSnap(_ tokens: [Int], pages: [SnapshotPage], owner: String? = nil,
                    kind: SessionSnapshot.Kind = .session) -> SessionSnapshot {
@@ -1091,7 +1199,10 @@ final class HotSessionTests: XCTestCase {
         let attempts = Box<Int>()
         store.testBeforePublish = {
             // As if another store had evicted the only session using the page.
-            if attempts.all.isEmpty { try? FileManager.default.removeItem(at: dir.appendingPathComponent("manifest.json")) }
+            if attempts.all.isEmpty {
+                DiskSessionStore.setSharedLimit(0, in: dir)
+                DiskSessionStore.setSharedLimit(1 << 20, in: dir)
+            }
             attempts.append(1)
         }
         let next = pagedSnap([1, 2, 3, 4, 5], pages: [page])
@@ -1283,6 +1394,59 @@ final class HotSessionTests: XCTestCase {
                 }
             }
         }
+    }
+
+    /// A reply can end in the middle of an accepted batch. The rest of the batch was never delivered, so it must not stay in
+    /// the state, where the next turn would miss it and the disk cache would save it.
+    func testUndeliveredDraftsLeaveTheState() throws {
+        let p = prompt(43, 30), reply = try cold(p, 40, mtp: false), follow = [17, 400, 23]
+        typealias Mode = (name: String, mtp: Bool, change: (inout GenerationOptions) -> Void)
+        let modes: [Mode] = [
+            ("drafts", false, { $0.usePLD = true }),
+            ("drafts and MTP", true, { $0.usePLD = true }),
+            ("chain", true, { $0.usePLD = false; $0.adaptiveMTP = false; $0.mtpDepthOverride = 5 }),
+            ("tree", true, { $0.usePLD = false; $0.adaptiveMTP = false; $0.treeMTP = true; $0.treeMTPBranchB = 2; $0.mtpDepthOverride = 4 }),
+            ("sampled", false, { $0.usePLD = true; $0.temperature = 0.01 }),
+        ]
+        var cutInsideABatch = Set<String>()
+        for history in [0, 4, 32] {
+            var eo = try makeEngine().options
+            eo.historyRows = history
+            let e = try MistralEngine(config: Self.cfg, weights: Self.store, options: eo, context: TS.ctx)
+            for (name, mtp, change) in modes {
+                // Right drafts, and drafts that turn wrong, so that the batch is cut twice.
+                for good in name.hasPrefix("drafts") || name == "sampled" ? [31, 6] : [0] {
+                    for stop in [1, 2, 3, 5, 8] {
+                        for byLimit in history == 0 ? [false, true] : [false] {
+                            let label = "\(name) history=\(history) good=\(good) stop=\(stop) limit=\(byLimit)"
+                            e.sessionPool.removeAll()
+                            e.reset()
+                            e.testDraftProvider = good == 0 ? nil : { n, limit in
+                                reply.dropFirst(n).prefix(limit).enumerated().map { $0 < good ? $1 : ($1 + 1) % 512 }
+                            }
+                            var o = opts(byLimit ? stop : 30, mtp: mtp)
+                            change(&o)
+                            var seen = 0
+                            let r = try e.generateTokens(prompt: p, options: o, isCancelled: { !byLimit && seen >= stop }) {
+                                if case .token = $0 { seen += 1 }
+                            }
+                            XCTAssertEqual(r.tokens, Array(reply.prefix(stop)), label)
+                            XCTAssertTrue((p + r.tokens).starts(with: e.liveTokens), "undelivered tokens kept: \(label)")
+                            XCTAssertGreaterThanOrEqual(e.liveTokens.count, p.count + stop - 1, label)
+                            XCTAssertEqual(e.position, e.liveTokens.count, label)
+                            if e.liveTokens.count == p.count + stop { cutInsideABatch.insert(name) }
+                            e.testDraftProvider = nil
+                            let next = p + r.tokens + follow
+                            let (got, tel) = try gen(e, next, 6, mtp: mtp)
+                            XCTAssertEqual(tel.prefixCacheSource, "live", label)
+                            XCTAssertEqual(got, try cold(next, 6, mtp: mtp), label)
+                            if mtp { assertMTPCacheMatches(e, coldEngine, label) }
+                        }
+                    }
+                }
+            }
+        }
+        for name in ["drafts", "drafts and MTP", "sampled"] { XCTAssertTrue(cutInsideABatch.contains(name), name) }
     }
 
     // MARK: context limit

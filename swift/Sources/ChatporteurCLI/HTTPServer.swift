@@ -40,7 +40,7 @@ func serve(_ dir: String, _ args: [String]) throws {
         eo.packedExpertsDirectory = p
     } else {
         let embedded = (dir as NSString).appendingPathComponent("packed_experts")
-        if FileManager.default.fileExists(atPath: (embedded as NSString).appendingPathComponent(PackedExperts.manifestName)) {
+        if PackedExperts.hasPack(in: embedded) {
             eo.packedExpertsDirectory = embedded
         }
     }
@@ -76,6 +76,7 @@ func serve(_ dir: String, _ args: [String]) throws {
         eo.diskSessionCacheEnabled = false
     }
     eo.diskSessionCacheMaxBytes = Int(diskCacheGB * 1_073_741_824)
+    eo.diskSessionCacheKeepsSharedLimit = !hasDiskCacheGB
 
     let flashTurbo = args.contains("--flash-turbo")
     if flashTurbo {
@@ -102,6 +103,7 @@ func serve(_ dir: String, _ args: [String]) throws {
     if flashTurbo { extras.append("Flash Turbo on") }
     let diskNote: String
     if eo.diskSessionCacheEnabled {
+        diskCacheGB = Double(engine.hotSessionStats.diskMaxBytes) / 1_073_741_824   // the folder may have had a limit already
         diskNote = diskCacheGB.truncatingRemainder(dividingBy: 1) == 0
             ? "\(Int(diskCacheGB)) GB"
             : String(format: "%.1f GB", diskCacheGB)

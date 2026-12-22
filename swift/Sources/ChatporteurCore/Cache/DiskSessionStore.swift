@@ -12,7 +12,8 @@ import Foundation
 ///
 /// Several stores can share a folder, in one process or in several: the app and the command line use the same one by
 /// default. The manifest on disk is the common truth. Every change is applied to its current content while holding a lock
-/// on the folder, so stores see each other's sessions and the size limit covers all of them.
+/// on the folder, so stores see each other's sessions. The size limit is part of it: a folder has one limit, the one set
+/// last, whichever program set it. So is its `epoch`, which lets every program notice that another one cleared the cache.
 public final class DiskSessionStore: @unchecked Sendable {
     struct Entry: Codable, Equatable {
         let id: String
@@ -33,6 +34,10 @@ public final class DiskSessionStore: @unchecked Sendable {
 
     private struct Manifest: Codable {
         var version: Int = DiskSessionStore.manifestVersion
+        /// Names the time since the folder was last cleared. A lost or deleted manifest counts as cleared too.
+        var epoch = UUID().uuidString
+        /// Size limit for all stores on the folder.
+        var maxBytes: Int?
         var clock: UInt64 = 0
         var entries: [Entry] = []
         /// Byte size of every `.m5pages` file in use.
@@ -95,8 +100,9 @@ public final class DiskSessionStore: @unchecked Sendable {
         let offset: Int
     }
 
-    /// 2: checksums cover the learned weights. 3: shared page files. Other versions are deleted when a store opens.
-    private static let manifestVersion = 3
+    /// 2: checksums cover the learned weights. 3: shared page files. 4: epoch and shared size limit; checksums cover the
+    /// files' change times. Other versions are deleted when a store opens.
+    private static let manifestVersion = 4
     private static let manifestFilename = "manifest.json"
     private static let stateExtension = "m5state"
     private static let pagesExtension = "m5pages"
@@ -115,7 +121,10 @@ public final class DiskSessionStore: @unchecked Sendable {
     private let lock = NSLock()
     let writeQueue = DispatchQueue(label: "chatporteur.disk-session-store", qos: .utility)
     // Guarded by `lock`.
+    /// The folder's limit as last seen, or this store's own while the folder has none.
     private var capBytes: Int
+    /// A limit set here that is not in the manifest yet.
+    private var newLimit: Int?
     /// The manifest as last read or written, and the file it was read from.
     private var manifest = Manifest()
     private var manifestStamp: String?
@@ -138,11 +147,12 @@ public final class DiskSessionStore: @unchecked Sendable {
     /// Called before each attempt to publish a session, with its files written.
     var testBeforePublish: (() -> Void)?
 
-    public init(directory: URL = DiskSessionStore.defaultDirectory, maxBytes: Int) {
+    /// `maxBytes` becomes the limit for every store on the folder, unless `keepsSharedLimit` is set and the folder has one.
+    public init(directory: URL = DiskSessionStore.defaultDirectory, maxBytes: Int, keepsSharedLimit: Bool = false) {
         self.directory = directory
         self.capBytes = max(0, maxBytes)
         Self.ensurePrivateDirectory(directory)
-        loadAndRepairManifest()
+        loadAndRepairManifest(keepsSharedLimit: keepsSharedLimit)
     }
 
     private func locked<T>(_ body: () throws -> T) rethrows -> T {
@@ -150,14 +160,25 @@ public final class DiskSessionStore: @unchecked Sendable {
         return try body()
     }
 
-    public var maxBytes: Int { locked { capBytes } }
+    /// The folder's size limit.
+    public var maxBytes: Int {
+        adoptManifest()
+        return locked { capBytes }
+    }
 
-    /// Change the size limit. A lower one takes effect on disk in the background.
+    /// Change the size limit for every store on the folder. It takes effect on disk in the background.
     public func setMaxBytes(_ bytes: Int) {
         locked {
             capBytes = max(0, bytes)
+            newLimit = capBytes
             scheduleManifestWriteLocked()
         }
+    }
+
+    /// Changes when any program clears the folder. What was made under another epoch is not saved.
+    var epoch: String {
+        adoptManifest()
+        return locked { manifest.epoch }
     }
 
     /// Called on a background queue after the saved sessions changed.
@@ -180,27 +201,29 @@ public final class DiskSessionStore: @unchecked Sendable {
     // MARK: Saving
 
     /// Persist a `.session` or `.checkpoint` snapshot asynchronously.
-    /// Skips `.rewind`, empty token sequences, deleted chats and snapshots exceeding `maxBytes`.
-    public func saveAsync(_ snapshot: SessionSnapshot, checksum: UInt64) {
+    /// Skips `.rewind`, empty token sequences, deleted chats, snapshots exceeding `maxBytes`, and those from before the
+    /// folder was last cleared: `epoch` is the store's when the conversation was last used (nil: now).
+    public func saveAsync(_ snapshot: SessionSnapshot, checksum: UInt64, epoch: String? = nil) {
         guard snapshot.kind != .rewind, !snapshot.tokens.isEmpty else { return }
         let key = EntryKey(checksum: checksum,
                            prefixDigest: Self.prefixDigest(tokens: snapshot.tokens[...], mediaSpans: snapshot.mediaSpans),
                            tokenCount: snapshot.tokens.count, mtpAligned: snapshot.mtpAligned)
         adoptManifest()
-        let generation: UInt64? = locked {
-            guard capBytes > 0, snapshot.byteCount <= capBytes, !isForgottenLocked(snapshot.owner) else { return nil }
+        let started: (generation: UInt64, epoch: String)? = locked {
+            guard capBytes > 0, snapshot.byteCount <= capBytes, !isForgottenLocked(snapshot.owner),
+                  epoch == nil || epoch == manifest.epoch else { return nil }
             if let saved = manifest.entries.first(where: { Self.key(for: $0) == key }) {
                 markUsedLocked(saved.id, owner: snapshot.owner)
                 return nil
             }
-            return inFlightKeys.insert(key).inserted ? clearGeneration : nil
+            return inFlightKeys.insert(key).inserted ? (clearGeneration, manifest.epoch) : nil
         }
-        guard let generation else { return }
+        guard let started else { return }
         writeQueue.async { [self] in
             // Another store can delete a page file this session refers to while it is being written. The second attempt
             // then writes those pages again.
-            if write(snapshot, key: key, generation: generation) == .pagesGone {
-                _ = write(snapshot, key: key, generation: generation)
+            if write(snapshot, key: key, generation: started.generation, epoch: started.epoch) == .pagesGone {
+                _ = write(snapshot, key: key, generation: started.generation, epoch: started.epoch)
             }
             locked { _ = inFlightKeys.remove(key) }
         }
@@ -210,7 +233,7 @@ public final class DiskSessionStore: @unchecked Sendable {
 
     private func isForgottenLocked(_ owner: String?) -> Bool { owner.map(forgottenOwners.contains) ?? false }
 
-    private func write(_ snapshot: SessionSnapshot, key: EntryKey, generation: UInt64) -> WriteResult {
+    private func write(_ snapshot: SessionSnapshot, key: EntryKey, generation: UInt64, epoch: String) -> WriteResult {
         let owner = snapshot.owner
         let isCancelled = { [self] in locked { clearGeneration != generation || isForgottenLocked(owner) } }
         guard !isCancelled() else { return .finished }
@@ -266,7 +289,8 @@ public final class DiskSessionStore: @unchecked Sendable {
 
         var result = WriteResult.finished
         let written = updateManifest { m in
-            guard !isCancelled() else { return }
+            // The folder is locked now, so another program can't clear it between this check and the publishing.
+            guard !isCancelled(), m.epoch == epoch else { return }
             if let i = m.entries.firstIndex(where: { Self.key(for: $0) == key }) { m.use(i, for: owner); return }
             guard segmentNames.allSatisfy({ $0 == newSegment || m.segments[$0] != nil }) else { result = .pagesGone; return }
             guard (try? pagesFile?.publish()) != nil || pagesFile == nil, (try? stateFile?.publish()) != nil else {
@@ -420,7 +444,8 @@ public final class DiskSessionStore: @unchecked Sendable {
         }
     }
 
-    /// Wait for pending writes, remove all cached session files and manifest, and reset in-memory state.
+    /// Wait for pending writes, remove all cached session files, and reset in-memory state. The other stores on the folder,
+    /// in any program, stop saving what they made before.
     public func clear() {
         locked { clearGeneration &+= 1 }
         writeQueue.sync {}
@@ -434,6 +459,7 @@ public final class DiskSessionStore: @unchecked Sendable {
             unsuitable = []
             hits = 0
         }
+        adoptManifest()
         onChange?()
     }
 
@@ -455,9 +481,33 @@ public final class DiskSessionStore: @unchecked Sendable {
         return (files.filter { $0.pathExtension != pagesExtension }.count, bytes)
     }
 
-    /// Remove every file this cache wrote to `directory`, the manifest and temp files included.
+    /// Remove every file this cache wrote to `directory`, temp files included. All that stays is a manifest without
+    /// sessions. Its new epoch keeps programs that still have earlier conversations in RAM from saving them again.
     public static func clearDirectory(_ directory: URL = defaultDirectory) {
-        withDirectoryLock(directory) { removeFiles(in: directory) }
+        guard FileManager.default.fileExists(atPath: directory.path) else { return }
+        withDirectoryLock(directory) {
+            var m = Manifest()
+            m.maxBytes = readManifest(in: directory)?.maxBytes
+            // Delete first: on a full disk there is no room for the new manifest until then, and a missing one also
+            // counts as a new epoch.
+            removeFiles(in: directory)
+            _ = replace([], with: m, in: directory)
+        }
+    }
+
+    /// The size limit all stores on `directory` keep to. Nil if none was set yet.
+    public static func sharedLimit(in directory: URL = defaultDirectory) -> Int? { readManifest(in: directory)?.maxBytes }
+
+    /// Change the size limit of an existing cache folder. Stores that are open on it notice.
+    public static func setSharedLimit(_ maxBytes: Int, in directory: URL = defaultDirectory) {
+        guard FileManager.default.fileExists(atPath: directory.path) else { return }
+        withDirectoryLock(directory) {
+            var m = readManifest(in: directory) ?? Manifest()
+            let files = m.fileNames
+            m.maxBytes = max(0, maxBytes)
+            m.evict(toFit: max(0, maxBytes))
+            _ = replace(files, with: m, in: directory)
+        }
     }
 
     /// Delete what was saved for chats that `isDeleted`. Stores that are open on the folder notice.
@@ -561,6 +611,7 @@ public final class DiskSessionStore: @unchecked Sendable {
 
     private func adoptLocked(_ m: Manifest, stamp: String?) {
         manifest = m
+        if let shared = m.maxBytes, newLimit == nil { capBytes = shared }
         manifest.entries = usableLocked(m.entries)
         manifestStamp = stamp
         pageLocations = pageLocations.filter { m.segments[$0.value.segment] != nil }
@@ -570,16 +621,27 @@ public final class DiskSessionStore: @unchecked Sendable {
     private func adoptManifest() {
         let stamp = FileStamp.of(path: Self.manifestURL(in: directory).path)   // before reading, so a later change is noticed
         guard locked({ stamp != manifestStamp }) else { return }
-        let current = Self.readManifest(in: directory) ?? Manifest()
-        locked { adoptLocked(current, stamp: stamp) }
+        if let current = Self.readManifest(in: directory) {
+            locked { adoptLocked(current, stamp: stamp) }
+        } else if !writeManifest() {
+            // Someone deleted the manifest, and no new epoch could be written for the other stores to see.
+            locked { adoptLocked(Manifest(), stamp: stamp) }
+        }
     }
 
     /// Apply `change` and everything noted since the last write to the current manifest, then enforce the size limit.
     /// False if the manifest could not be written, which leaves the old one in place.
     @discardableResult
     private func updateManifest(_ change: (inout Manifest) -> Void = { _ in }) -> Bool {
+        let written = writeManifest(change)
+        onChange?()
+        return written
+    }
+
+    /// `updateManifest` without telling `onChange`, for callers that may hold locks its handler needs.
+    private func writeManifest(_ change: (inout Manifest) -> Void = { _ in }) -> Bool {
         Self.ensurePrivateDirectory(directory)
-        let written = Self.withDirectoryLock(directory) { () -> Bool in
+        return Self.withDirectoryLock(directory) { () -> Bool in
             var m = Self.readManifest(in: directory) ?? Manifest()
             var files = m.fileNames
             locked {
@@ -588,17 +650,19 @@ public final class DiskSessionStore: @unchecked Sendable {
                     if let i = m.entries.firstIndex(where: { $0.id == id }) { m.use(i, for: owner) }
                 }
                 used = []
+                if newLimit != nil || m.maxBytes == nil { m.maxBytes = capBytes }
             }
             change(&m)
             files.formUnion(m.fileNames)
-            m.evict(toFit: maxBytes)
+            m.evict(toFit: m.maxBytes ?? 0)
             guard Self.replace(files, with: m, in: directory) else { return false }
             let stamp = FileStamp.of(path: Self.manifestURL(in: directory).path)
-            locked { adoptLocked(m, stamp: stamp) }
+            locked {
+                if newLimit == m.maxBytes { newLimit = nil }
+                adoptLocked(m, stamp: stamp)
+            }
             return true
         }
-        onChange?()
-        return written
     }
 
     /// Note a use of `id`, to be written with the next manifest.
@@ -611,31 +675,30 @@ public final class DiskSessionStore: @unchecked Sendable {
     private func scheduleManifestWriteLocked() {
         guard !manifestWriteScheduled else { return }
         manifestWriteScheduled = true
-        let generation = clearGeneration
         writeQueue.async { [self] in
-            let current = locked { () -> Bool in
-                manifestWriteScheduled = false
-                return clearGeneration == generation
-            }
-            if current { updateManifest() }
+            locked { manifestWriteScheduled = false }
+            updateManifest()
         }
     }
 
-    private func loadAndRepairManifest() {
+    private func loadAndRepairManifest(keepsSharedLimit: Bool) {
         Self.withDirectoryLock(directory) {
             let manifestPath = Self.manifestURL(in: directory).path
             var m = Manifest()
-            var dirty = false
-            if FileManager.default.fileExists(atPath: manifestPath) {
-                if let loaded = Self.readManifest(in: directory) {
-                    m = loaded
-                } else {
-                    // Corrupt or unsupported manifest: wipe everything in the cache directory cleanly.
-                    Self.removeFiles(in: directory)
-                    dirty = true
-                }
+            var dirty = true
+            if let loaded = Self.readManifest(in: directory) {
+                m = loaded
+                dirty = false
+            } else if FileManager.default.fileExists(atPath: manifestPath) {
+                // Corrupt or unsupported manifest: wipe everything in the cache directory cleanly.
+                Self.removeFiles(in: directory)
             }
             let old = m
+            let limit = locked { () -> Int in
+                if keepsSharedLimit, let shared = m.maxBytes, shared > 0 { capBytes = shared }
+                return capBytes
+            }
+            m.maxBytes = limit
             func size(_ url: URL) -> Int? {
                 guard let v = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]), v.isRegularFile == true else { return nil }
                 return v.fileSize
@@ -648,8 +711,8 @@ public final class DiskSessionStore: @unchecked Sendable {
                     && e.segments.allSatisfy { m.segments[$0] != nil } && seen.insert(e.id).inserted
             }
             m.clock = m.entries.reduce(m.clock) { max($0, $1.lastUsed) }
-            m.evict(toFit: maxBytes)
-            if dirty || m.entries != old.entries || m.segments != old.segments || m.clock != old.clock {
+            m.evict(toFit: limit)
+            if dirty || m.entries != old.entries || m.segments != old.segments || m.clock != old.clock || m.maxBytes != old.maxBytes {
                 _ = Self.replace([], with: m, in: directory)
             }
 

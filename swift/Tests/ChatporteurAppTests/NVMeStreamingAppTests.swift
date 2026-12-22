@@ -66,8 +66,11 @@ final class NVMeStreamingAppTests: XCTestCase {
         s.useNVMeStreaming = true
         XCTAssertNil(s.backendConfiguration.packedExpertsPath, "no manifest yet")
         XCTAssertNotNil(s.nvmeLoadBlocker)
-        try FileManager.default.createDirectory(atPath: tmp + "/packed", withIntermediateDirectories: true)
         try PackedManifest(layers: [:]).save(directory: tmp + "/packed")
+        XCTAssertNil(s.backendConfiguration.packedExpertsPath, "a cancelled repack is not a pack")
+        XCTAssertFalse(s.nvmeStreamingReady)
+        XCTAssertNotNil(s.nvmeLoadBlocker)
+        try writeStubPack(to: tmp + "/packed")
         XCTAssertEqual(s.backendConfiguration.packedExpertsPath, tmp + "/packed")
         XCTAssertEqual(s.backendConfiguration.ramBudgetGB, 18)
         XCTAssertNil(s.nvmeLoadBlocker)
@@ -284,11 +287,65 @@ final class NVMeStreamingAppTests: XCTestCase {
         await s.diskCacheWork?.value
         XCTAssertFalse(engine.hotSessionStats.diskEnabled)
         XCTAssertEqual(s.diskSessionCacheEntries, 0, "switching it off deletes the files")
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: cache.path), [])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: cache.path), ["manifest.json"])
         release.signal()
         await wait(for: done)
         XCTAssertEqual(try files(), [])
         await s.unload().value
+    }
+
+    /// The slider shows and sets the limit of the folder, which `serve` can change too.
+    func testDiskLimitIsTheFoldersLimit() async throws {
+        _ = try writeModel()
+        let cache = URL(fileURLWithPath: tmp + "/sessions", isDirectory: true), gib = 1_073_741_824
+        let suite = "NVMeStreamingAppTests.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let backend = NativeMetalInferenceClient()
+        func makeState() -> AppState {
+            let s = AppState(store: ConversationStore(directory: URL(fileURLWithPath: tmp + "/conv")),
+                             defaults: UserDefaults(suiteName: suite)!, sampleMemory: false,
+                             diskSessionCacheDirectory: cache) { backend }
+            s.nativeDemoMode = false
+            s.modelPath = tmp + "/model"
+            return s
+        }
+        // A folder without a limit gets the app's.
+        let s = makeState()
+        s.diskSessionCacheGB = 6
+        await s.diskCacheWork?.value
+        s.diskSessionCacheEnabled = true
+        try await loadAndWait(s)
+        await s.diskCacheWork?.value
+        XCTAssertEqual(DiskSessionStore.sharedLimit(in: cache), 6 * gib)
+
+        let serve = DiskSessionStore(directory: cache, maxBytes: 8 * gib, keepsSharedLimit: true)
+        XCTAssertEqual(serve.maxBytes, 6 * gib)
+        for other in [20.0, 64, 0.5] {   // also outside the slider's range
+            serve.setMaxBytes(Int(other * Double(gib)))
+            serve.flush()
+            s.refreshDiskSessionCacheUsage()
+            XCTAssertEqual(s.diskSessionCacheGB, other)
+            await s.diskCacheWork?.value
+            XCTAssertEqual(serve.maxBytes, Int(other * Double(gib)), "showing a limit doesn't change it")
+        }
+        s.diskSessionCacheGB = 5
+        XCTAssertEqual(s.diskSessionCacheGB, 5)
+        s.refreshDiskSessionCacheUsage()
+        XCTAssertEqual(s.diskSessionCacheGB, 5, "a change on its way is not taken back")
+        await s.diskCacheWork?.value
+        XCTAssertEqual(serve.maxBytes, 5 * gib)
+        await s.unload().value
+
+        // Without a model, with the cache off, and at the next launch.
+        s.diskSessionCacheGB = 9
+        await s.diskCacheWork?.value
+        XCTAssertEqual(serve.maxBytes, 9 * gib)
+        s.diskSessionCacheEnabled = false
+        await s.diskCacheWork?.value
+        XCTAssertEqual(serve.maxBytes, 9 * gib)
+        serve.setMaxBytes(12 * gib)
+        serve.flush()
+        XCTAssertEqual(makeState().diskSessionCacheGB, 12)
     }
 
     /// Deleting a chat deletes its sessions, with a model loaded or not, and a launch cleans up after an early quit.
@@ -360,7 +417,7 @@ final class NVMeStreamingAppTests: XCTestCase {
         XCTAssertEqual(s.diskSessionCacheBytes, 4096)
         await s.clearDiskSessionCache().value
         XCTAssertEqual(s.diskSessionCacheBytes, 0)
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: cache.path), [])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: cache.path), ["manifest.json"])
         await s.unload().value
     }
 }

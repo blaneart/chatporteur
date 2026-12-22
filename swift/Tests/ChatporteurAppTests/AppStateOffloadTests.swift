@@ -124,7 +124,7 @@ final class AppStateOffloadTests: XCTestCase {
         let tmp = NSTemporaryDirectory() + "mfapp-ram-\(UUID().uuidString)"
         try FileManager.default.createDirectory(atPath: tmp, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(atPath: tmp) }
-        try Data(#"{"version":1,"layers":{}}"#.utf8).write(to: URL(fileURLWithPath: tmp + "/manifest.json"))
+        try writeStubPack(to: tmp)
 
         let s = makeState()
         s.nativeDemoMode = false
