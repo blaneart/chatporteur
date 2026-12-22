@@ -186,7 +186,7 @@ final class ModelDownloadTests: XCTestCase {
             let packed = item.destination.appendingPathComponent("packed_experts")
             try FileManager.default.createDirectory(at: packed, withIntermediateDirectories: true)
             try Data("{}".utf8).write(to: item.destination.appendingPathComponent("model.safetensors.index.json"))
-            if model == .flash { try PackedManifest(layers: [:]).save(directory: packed.path) }
+            if model == .flash { try writeStubPack(to: packed.path) }
             downloads.isPresented = true
             state.loadDownloadedModel(model)
             for _ in 0..<100 where state.loadState.isLoading { try await Task.sleep(for: .milliseconds(5)) }
@@ -295,7 +295,7 @@ final class ModelDownloadTests: XCTestCase {
         let packed = item.destination.appendingPathComponent("packed_experts")
         try FileManager.default.createDirectory(at: packed, withIntermediateDirectories: true)
         try Data("{}".utf8).write(to: item.destination.appendingPathComponent("model.safetensors.index.json"))
-        try PackedManifest(layers: [:]).save(directory: packed.path)
+        try writeStubPack(to: packed.path)
 
         let suite24 = UUID().uuidString
         defer { UserDefaults(suiteName: suite24)?.removePersistentDomain(forName: suite24) }

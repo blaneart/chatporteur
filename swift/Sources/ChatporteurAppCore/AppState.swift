@@ -342,8 +342,10 @@ public final class AppState {
             syncDiskSessionCache()
         }
     }
+    /// Limit of the cache folder. `serve` can use the same folder and change it too, so this follows what the folder says.
     public var diskSessionCacheGB: Double = 8 {
         didSet {
+            guard !adoptingDiskLimit else { persist(); return }
             let clamped = min(max(diskSessionCacheGB, Self.diskSessionCacheGBRange.lowerBound),
                               Self.diskSessionCacheGBRange.upperBound)
             if diskSessionCacheGB != clamped {
@@ -352,9 +354,15 @@ public final class AppState {
             }
             guard !restoring else { return }
             persist()
+            diskLimitEdits += 1
             syncDiskSessionCache()
         }
     }
+    @ObservationIgnored private var adoptingDiskLimit = false
+    /// Changes of the limit made in this app, and how many of them the cache folder has been told about.
+    @ObservationIgnored private var diskLimitEdits = 0
+    @ObservationIgnored private var diskLimitEditsInWork = 0
+    @ObservationIgnored private var diskLimitEditsApplied = 0
     public private(set) var diskSessionCacheBytes: Int = 0
     public private(set) var diskSessionCacheEntries: Int = 0
     public var diskSessionCacheDirectory: URL
@@ -1110,14 +1118,14 @@ public final class AppState {
 
     /// Streaming is requested *and* usable (a packed manifest exists); only then are packed experts passed on.
     public var nvmeStreamingReady: Bool {
-        useNVMeStreaming && !nativeDemoMode && Self.hasManifest(resolvedPackedExpertsPath)
+        useNVMeStreaming && !nativeDemoMode && PackedExperts.hasPack(in: resolvedPackedExpertsPath)
     }
 
     /// Why Load is blocked by the streaming settings (nil = not blocked).
     public var nvmeLoadBlocker: String? {
         guard useNVMeStreaming, !nativeDemoMode else { return nil }
         if isPacking { return "Packing experts… Load becomes available when packing finishes." }
-        if !Self.hasManifest(resolvedPackedExpertsPath) {
+        if !PackedExperts.hasPack(in: resolvedPackedExpertsPath) {
             return "NVMe streaming is on, but no experts are packed yet. Click Pack Experts first (or turn streaming off)."
         }
         return nil
@@ -1193,10 +1201,9 @@ public final class AppState {
                 engine?.engine.onDiskSessionCacheChange = { [weak self] in
                     Task { @MainActor [weak self] in self?.refreshDiskSessionCacheUsage() }
                 }
-                if self.diskSessionCacheEnabled != cfg.diskSessionCacheEnabled ||
-                    self.diskSessionCacheMaxBytes != cfg.diskSessionCacheMaxBytes {
-                    self.syncDiskSessionCache()
-                }
+                let limitMoved = self.diskSessionCacheMaxBytes != cfg.diskSessionCacheMaxBytes
+                if limitMoved { self.diskLimitEdits += 1 }
+                if limitMoved || self.diskSessionCacheEnabled != cfg.diskSessionCacheEnabled { self.syncDiskSessionCache() }
                 self.refreshDiskSessionCacheUsage()
                 self.syncAPIServer()
             } catch {
@@ -1321,7 +1328,9 @@ public final class AppState {
             await previous?.value
             guard let job = self.map({ work($0) }) else { return }
             await Task.detached(priority: .userInitiated, operation: job).value
-            self?.refreshDiskSessionCacheUsage()
+            guard let self else { return }
+            self.diskLimitEditsApplied = self.diskLimitEditsInWork
+            self.refreshDiskSessionCacheUsage()
         }
         diskCacheWork = t
         return t
@@ -1338,8 +1347,12 @@ public final class AppState {
             let maxBytes = s.diskSessionCacheMaxBytes, directory = s.diskSessionCacheDirectory
             let deleteFiles = s.diskCacheDeleteQueued
             s.diskCacheDeleteQueued = false
+            let limitMoved = s.diskLimitEdits != s.diskLimitEditsApplied
+            s.diskLimitEditsInWork = s.diskLimitEdits
             return {
-                engine?.configureDiskSessionCache(enabled: enabled, maxBytes: maxBytes, directory: directory.path)
+                engine?.configureDiskSessionCache(enabled: enabled, maxBytes: maxBytes, directory: directory.path,
+                                                  keepsSharedLimit: !limitMoved)
+                if limitMoved && (engine == nil || !enabled) { DiskSessionStore.setSharedLimit(maxBytes, in: directory) }
                 if deleteFiles { Self.clear(directory, engine) }
             }
         }
@@ -1375,13 +1388,22 @@ public final class AppState {
 
     public func refreshDiskSessionCacheUsage() {
         // While the cache is off the engine has no store, but earlier sessions can still be on disk.
+        let limit: Int?
         if let stats = attachedEngine?.engine.hotSessionStats, stats.diskEnabled {
             diskSessionCacheEntries = stats.diskEntries
             diskSessionCacheBytes = stats.diskBytes
+            limit = stats.diskMaxBytes
         } else {
             let usage = DiskSessionStore.currentUsage(directory: diskSessionCacheDirectory)
             diskSessionCacheEntries = usage.entries
             diskSessionCacheBytes = usage.bytes
+            limit = DiskSessionStore.sharedLimit(in: diskSessionCacheDirectory)
+        }
+        // Another program may have changed the folder's limit. A change made here that is still on its way wins.
+        if let limit, limit > 0, limit != diskSessionCacheMaxBytes, diskLimitEdits == diskLimitEditsApplied {
+            adoptingDiskLimit = true
+            diskSessionCacheGB = Double(limit) / 1_073_741_824
+            adoptingDiskLimit = false
         }
     }
 
@@ -1406,12 +1428,8 @@ public final class AppState {
         let p = packedExpertsPath.trimmingCharacters(in: .whitespaces)
         if !p.isEmpty { return (p as NSString).expandingTildeInPath }
         let embedded = (modelPath as NSString).appendingPathComponent("packed_experts")
-        if !modelPath.isEmpty && Self.hasManifest(embedded) { return embedded }
+        if !modelPath.isEmpty && PackedExperts.hasPack(in: embedded) { return embedded }
         return Self.defaultPackedDirectory(forModel: modelPath)
-    }
-
-    nonisolated static func hasManifest(_ dir: String) -> Bool {
-        FileManager.default.fileExists(atPath: (dir as NSString).appendingPathComponent(PackedExperts.manifestName))
     }
 
     private func packedInputsChanged(_ changed: Bool) {
@@ -1453,7 +1471,7 @@ public final class AppState {
             for li in m.layerIndices {
                 guard let l = m.layer(li) else { continue }
                 let p = (directory as NSString).appendingPathComponent(l.file)
-                guard let size = (try? fm.attributesOfItem(atPath: p))?[.size] as? Int, size > 0 else { continue }
+                guard let size = (try? fm.attributesOfItem(atPath: p))?[.size] as? Int, size > 0, size == l.fileBytes else { continue }
                 packedLayers.append(li)
                 packedBytes += Int64(size)
             }

@@ -147,6 +147,9 @@ public final class SafetensorsReader: TensorSource, @unchecked Sendable {
     /// `PixtralVisionEncoder` can stream them on demand via `pread` without pinning 3.11 GiB in unified RAM).
     public private(set) var visionTensors: [String: TensorInfo] = [:]
     private var visionShardPaths: [String: String] = [:]
+    /// Path and `FileStamp` of every file this checkpoint reads tensors from, vision weights included, as they were when
+    /// this reader opened them. A file replaced since then doesn't lend its identity to the weights read here.
+    private(set) var fileStamps: [String: String] = [:]
     private let visionFDLock = NSLock()
     private var visionFDs: [String: Int32] = [:]
     public private(set) var shards: [String: MappedShard] = [:]
@@ -208,6 +211,7 @@ public final class SafetensorsReader: TensorSource, @unchecked Sendable {
                     if vInfo.fileOffset + vInfo.byteCount <= shard.fileLength {
                         visionTensors[rawName] = vInfo
                         visionShardPaths[shardName] = file
+                        fileStamps[file] = shard.stamp
                     }
                     continue
                 }
@@ -223,7 +227,10 @@ public final class SafetensorsReader: TensorSource, @unchecked Sendable {
                 tensors[name] = info
                 used = true
             }
-            if used { shards[shardName] = shard }
+            if used {
+                shards[shardName] = shard
+                fileStamps[file] = shard.stamp
+            }
         }
         // Optional sidecar `vision.safetensors` (e.g. official Flash 422B vision weights attached alongside
         // a text-only quantized checkpoint). Parsed for header offsets only and unmapped immediately (zero idle RAM).
@@ -246,6 +253,7 @@ public final class SafetensorsReader: TensorSource, @unchecked Sendable {
                         skippedBytes += vInfo.byteCount
                         visionTensors[rawName] = vInfo
                         visionShardPaths[shardName] = sidecar
+                        fileStamps[sidecar] = shard.stamp
                     }
                 }
             }
@@ -254,8 +262,6 @@ public final class SafetensorsReader: TensorSource, @unchecked Sendable {
     }
 
     public var tensorNames: [String] { tensors.keys.sorted() }
-    /// Every file this checkpoint reads tensors from, vision weights included.
-    public var files: [String] { Set(shards.values.map(\.path) + visionShardPaths.values).sorted() }
     public var totalBytes: Int { tensors.values.reduce(0) { $0 + $1.byteCount } }
 
     public func info(_ name: String) throws -> TensorInfo {

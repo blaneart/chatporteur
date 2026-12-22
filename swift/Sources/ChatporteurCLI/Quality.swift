@@ -38,7 +38,7 @@ func quality(_ directory: String, _ args: [String]) throws {
     var eo = EngineOptions()
     eo.maxContext = 16_384
     let packed = (directory as NSString).appendingPathComponent("packed_experts")
-    if FileManager.default.fileExists(atPath: packed + "/manifest.json") {
+    if PackedExperts.hasPack(in: packed) {
         eo.packedExpertsDirectory = packed
         eo.ramBudgetGB = 32
         eo.earlyLayerBoost = 1.5

@@ -51,8 +51,10 @@ public struct EngineOptions: Sendable {
     public var kvPageRows: Int = 2_048
     /// Persist evicted / promoted session snapshots on disk for cross-restart prefix reuse.
     public var diskSessionCacheEnabled: Bool = false
-    /// Maximum total bytes retained by `DiskSessionStore` (LRU eviction).
+    /// Maximum total bytes retained by `DiskSessionStore` (LRU eviction). Applies to every program using the folder.
     public var diskSessionCacheMaxBytes: Int = 8 * 1024 * 1024 * 1024
+    /// Keep the limit another program or an earlier run already set for the folder, if there is one.
+    public var diskSessionCacheKeepsSharedLimit: Bool = false
     /// Optional override directory for `DiskSessionStore` (defaults to `~/Library/Caches/Chatporteur/Sessions`).
     public var diskSessionCacheDirectory: String? = nil
 
@@ -472,8 +474,8 @@ public final class MistralEngine: @unchecked Sendable {
     /// Moves on when the disk cache is cleared or switched on. State made before then stays in RAM.
     private var _diskPeriod: UInt64 = 0
     private var _onDiskSessionCacheChange: (@Sendable () -> Void)?
-    /// `_diskPeriod` when the request that made the live state began.
-    private var liveDiskPeriod: UInt64 = 0
+    /// `currentDiskPeriod()` when the request that made the live state began.
+    private var liveDiskPeriod = DiskPeriod()
     /// Chat the live state belongs to.
     private var liveOwner: String?
     /// Deleted chats: nothing made for them is kept or saved any more. Guarded by `diskStoreLock`.
@@ -557,7 +559,8 @@ public final class MistralEngine: @unchecked Sendable {
             ?? DiskSessionStore.defaultDirectory
         self._diskCacheDirectory = diskDir
         if options.diskSessionCacheEnabled && options.diskSessionCacheMaxBytes > 0 {
-            self._diskSessionStore = DiskSessionStore(directory: diskDir, maxBytes: options.diskSessionCacheMaxBytes)
+            self._diskSessionStore = DiskSessionStore(directory: diskDir, maxBytes: options.diskSessionCacheMaxBytes,
+                                                      keepsSharedLimit: options.diskSessionCacheKeepsSharedLimit)
         }
         let ctx = context
         let w = weights
@@ -589,7 +592,9 @@ public final class MistralEngine: @unchecked Sendable {
 
         var streamer: PreadExpertStreamer?
         if let dir = options.packedExpertsDirectory {
-            streamer = try PreadExpertStreamer(directory: dir, noCache: options.noCacheStreaming)
+            let st = try PreadExpertStreamer(directory: dir, noCache: options.noCacheStreaming)
+            try PackedExperts.checkLayouts(st.manifest, in: dir, config: config)
+            streamer = st
         }
         self.streamer = streamer
         let allOqh2 = streamer.map { !$0.manifest.layers.isEmpty && $0.manifest.layers.values.allSatisfy { $0.mode == "oqh2" } } ?? false
@@ -1262,9 +1267,11 @@ public final class MistralEngine: @unchecked Sendable {
         diskStoreLock.unlock()
     }
 
-    private func currentDiskPeriod() -> UInt64 {
-        diskStoreLock.lock(); defer { diskStoreLock.unlock() }
-        return _diskPeriod
+    private func currentDiskPeriod() -> DiskPeriod {
+        diskStoreLock.lock()
+        let period = _diskPeriod, store = _diskSessionStore
+        diskStoreLock.unlock()
+        return DiskPeriod(engine: period, folder: store?.epoch)
     }
 
     private func isForgotten(_ owner: String?) -> Bool {
@@ -1293,10 +1300,12 @@ public final class MistralEngine: @unchecked Sendable {
 
     /// Queue a snapshot for the disk cache, unless its chat was deleted, or the cache was cleared or switched on after the
     /// request that made it began. Holding the lock keeps any of these from slipping in between the check and the save.
+    /// The store itself checks for programs that clear the folder.
     private func saveToDisk(_ snapshot: SessionSnapshot, checksum: UInt64) {
         diskStoreLock.lock(); defer { diskStoreLock.unlock() }
-        guard snapshot.diskPeriod == _diskPeriod, snapshot.owner.map(_forgottenOwners.contains) != true else { return }
-        _diskSessionStore?.saveAsync(snapshot, checksum: checksum)
+        guard snapshot.diskPeriod.engine == _diskPeriod, let epoch = snapshot.diskPeriod.folder,
+              snapshot.owner.map(_forgottenOwners.contains) != true else { return }
+        _diskSessionStore?.saveAsync(snapshot, checksum: checksum, epoch: epoch)
     }
 
     private func wireDiskEvictionHook() {
@@ -1318,8 +1327,9 @@ public final class MistralEngine: @unchecked Sendable {
     }
 
     /// Reconfigure the bounded on-disk session cache live without reloading weights. Chats from before it was switched on
-    /// are not saved until they are continued. Can wait for session files being written, so call it off the main thread.
-    public func configureDiskSessionCache(enabled: Bool, maxBytes: Int, directory: String? = nil) {
+    /// are not saved until they are continued. `maxBytes` becomes the limit for every program using the folder, unless
+    /// `keepsSharedLimit` is set and it has one. Can wait for session files being written, so call it off the main thread.
+    public func configureDiskSessionCache(enabled: Bool, maxBytes: Int, directory: String? = nil, keepsSharedLimit: Bool = false) {
         diskConfigLock.lock(); defer { diskConfigLock.unlock() }
         let targetDir = directory.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? DiskSessionStore.defaultDirectory
         let old = currentDiskStore()
@@ -1327,11 +1337,11 @@ public final class MistralEngine: @unchecked Sendable {
         if enabled && maxBytes > 0 {
             if let old, old.directory.standardizedFileURL == targetDir.standardizedFileURL {
                 // The same store still knows which pages are on disk already.
-                if old.maxBytes != maxBytes { old.setMaxBytes(maxBytes); old.flush() }
+                if !keepsSharedLimit, old.maxBytes != maxBytes { old.setMaxBytes(maxBytes); old.flush() }
                 return
             }
             old?.flush()
-            let store = DiskSessionStore(directory: targetDir, maxBytes: maxBytes)
+            let store = DiskSessionStore(directory: targetDir, maxBytes: maxBytes, keepsSharedLimit: keepsSharedLimit)
             observe(store)
             next = store
         }
@@ -1531,7 +1541,7 @@ public final class MistralEngine: @unchecked Sendable {
     /// the pool (and persisted to disk when enabled) first unless it contains `[THINK]` reasoning tokens (which would
     /// overwrite the retained pre-`[THINK]` anchor).
     private func resumeFromCache(_ prompt: [Int], mediaSpans: [MediaSpan] = [],
-                                 profile: PrefixStateProfile, owner: String?, diskPeriod: UInt64,
+                                 profile: PrefixStateProfile, owner: String?, diskPeriod: DiskPeriod,
                                  requireMTP: Bool) throws -> (tokens: Int, source: String, snapshot: SessionSnapshot?) {
         let checksum = sessionChecksum(for: profile)
         if !liveTokens.isEmpty, liveTokens.count < prompt.count, !requireMTP || liveMTPAligned,
@@ -3888,7 +3898,7 @@ public final class MistralEngine: @unchecked Sendable {
             && mtpDepth <= 7 && o.minContinueProb <= 0.25 && o.minFirstProb <= 0.15
         let effectiveAdaptive = adaptive && !fuseResidentLowThresh && !effectiveTreeMTP
         let maxFullLogitsDrafts = max(0, min(maxRows, Self.verifyLogitsMaxRows) - 1)
-        var committed: [Int] = []   // decode tokens written into the KV / recurrent state
+        var committed: [Int] = []   // decode tokens written into the KV / recurrent state; all of them were delivered
         var loopEscapeRemaining = 0
         var loopConsecutiveBreaks = 0
         var tokensSinceLastLoop = 0
@@ -4787,8 +4797,6 @@ public final class MistralEngine: @unchecked Sendable {
                                  layerCnt > 0 ? sumMass / Double(layerCnt) : 0, globalMinMass, starvedCnt, layerCnt, wStr), stderr)
                 }
             }
-            committed.append(next)
-            committed += acceptedDrafts
             if let d = drafter { d.extend([next] + acceptedDrafts) }
             if useMTP {
                 // queue the (hidden_j, next_j) pairs of the kept rows for the MTP layer (exact committed tokens!)
@@ -4800,8 +4808,25 @@ public final class MistralEngine: @unchecked Sendable {
                 pendingFeedStartPos = nil
                 lastFeedRows = k + 1
             }
-            for j in 0..<k where running { running = emitToken(acceptedDrafts[j]) }
+            var delivered = 0
+            while running && delivered < k {
+                running = emitToken(acceptedDrafts[delivered])
+                delivered += 1
+            }
             if running { running = emitToken(newNext) }
+            if delivered < k {
+                // The reply ended inside the accepted drafts. Take the rest back out of the state, or it would be kept and
+                // saved as part of a conversation nobody has seen. Nothing ran since the rollback above, which only noted
+                // what the next command buffer has to do, so it can be redone with fewer rows.
+                position = roundBasePos + T
+                if treeSplit > 0 && !useFullLogits {
+                    rollbackTree(keepDrafts: delivered, branchStart: committedBranchStart, of: T, treeSplit: treeSplit)
+                } else {
+                    rollback(keep: delivered + 1, of: T)
+                }
+            }
+            committed.append(next)
+            committed += acceptedDrafts.prefix(delivered)
             if o.loopBreaker && !escaping {
                 tokensSinceLastLoop += 1 + k
                 // A returning loop is only seen again after up to `window` tokens, so forget the last one later than that.
@@ -4834,8 +4859,8 @@ public final class MistralEngine: @unchecked Sendable {
         }
         updateStreamingTelemetry()
         tel.gpuAllocatedBytes = context.device.currentAllocatedSize
-        // The live state now holds exactly prompt + committed (the final emitted token is the next anchor, not yet in
-        // the state); MTP stays aligned only if this request fed it.
+        // The live state now holds exactly prompt + committed. The final emitted token is usually not part of it: it would
+        // have been the next anchor. MTP stays aligned only if this request fed it.
         precondition(prompt.count + committed.count == position,
                      "live tokens \(prompt.count + committed.count) != position \(position)")
         if o.usePrefixCache && (emittedThink || (o.decodeRoutingDiffersFromPrompt && !committed.isEmpty)),

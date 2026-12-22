@@ -72,10 +72,17 @@ can reuse a matching token prefix. With the optional
 [disk cache](../swift/Sources/ChatporteurCore/Cache/DiskSessionStore.swift) on,
 it takes whichever saved prefix is longer, in memory or on the SSD. Saved
 sessions are filed under a fingerprint of the learned weights, so another
-revision of the same model never picks them up. Clearing the disk cache or
-switching it on also covers chats still held in memory: they are saved only if
-you continue them. The app and `serve` can share the folder. They lock it while
-updating its manifest, and the size limit applies to the total.
+revision of the same model never picks them up. The fingerprint includes the
+change time of each weight file, which can't be set back like its modification
+date. exFAT volumes don't record one, so sessions of a model stored there are not
+reused after a restart. Clearing the disk cache or switching it on also covers
+chats still held in memory: they are saved only if you continue them.
+
+The app and `serve` can share the folder. They lock it while updating its
+manifest. When either one clears the cache, the manifest gets a new epoch, so the
+other one doesn't save its earlier chats again either. The size limit is stored
+in the manifest and applies to the total. The last one set counts, whether it
+comes from the app's slider or from `--disk-cache-gb`.
 
 On disk, full pages of the attention cache go into page files that later turns of
 the same chat refer to, so each save writes only the new part. The latest turn
@@ -162,14 +169,22 @@ Before a pack replaces the checkpoint's own experts, the engine
 and refuses a pack made from other weights. Samples of up to 64 experts per layer
 find a pack of another model at once. They can miss a change to a few experts, so
 `verified.json` in the pack folder records the size and times of the files that
-matched. If any of them changed, or the pack is older than this record, the
-affected layers are compared byte for byte at the next load. Flash
+matched, and a digest of what the manifest said about them. If any of these
+changed, or the pack is older than this record, the affected layers are compared
+byte for byte at the next load. The manifest itself is
+[checked first](../swift/Sources/ChatporteurCore/IO/PackValidation.swift), every
+time: dimensions must be the model's, and segments, record sizes and expert
+offsets must be exactly what the packers write. Pruned Flash records also state
+which rows they hold, which has to agree with their size in the manifest. Flash
 has no second copy to compare with, so its pack must be the `packed_experts/`
 folder inside the model folder (a symbolic link works) or name that model folder
 as its source. The samples and the fingerprint add 0.1 to 0.2 seconds to loading.
 
 Packing again after the checkpoint changed first deletes the outdated layer
-files, so the new pack fits where the old one was.
+files, so the new pack fits where the old one was. If it is cancelled before the
+first new layer is done, no pack is left, and the app asks for one again. A loaded
+model keeps the files it reads from open, and macOS frees their space only when
+it is unloaded. The packer doesn't count on that space, and says so if it is short.
 
 A lower memory budget can mean more reads and lower throughput. Measure the
 cache hit rate and I/O time in the inspector before comparing settings.

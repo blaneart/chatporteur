@@ -481,6 +481,7 @@ public actor NativeMetalInferenceClient: InferenceBackend {
         o.maxContext = max(1024, c.maxContext)
         o.diskSessionCacheEnabled = c.diskSessionCacheEnabled
         o.diskSessionCacheMaxBytes = c.diskSessionCacheMaxBytes
+        o.diskSessionCacheKeepsSharedLimit = true   // `AppState` sets the limit when the user moves the slider
         o.diskSessionCacheDirectory = c.diskSessionCacheDirectory
         if let p = c.packedExpertsPath, !p.isEmpty {
             o.packedExpertsDirectory = p
