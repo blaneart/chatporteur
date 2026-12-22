@@ -1,0 +1,27 @@
+swift/Sources/ChatporteurCLI/main.swift
+  s_35d07a36d1ed56::t_724142bae2996e 441-473
+swift/Sources/ChatporteurCore/Metal/MetalContext.swift
+  s_35d07a36d1ed56::t_48c02e1909b79b 400,1478-1488
+swift/Sources/ChatporteurCore/Metal/MistralShaders.metal
+  s_35d07a36d1ed56::t_0bb9ea72419509 5773-5902
+swift/Sources/ChatporteurCore/Model/MistralEngine.swift
+  s_35d07a36d1ed56::t_5a713833b10e42 2198-2200
+swift/Tests/ChatporteurCoreTests/Metal3PrefillTests.swift
+  s_35d07a36d1ed56::t_e90011a79d07b9 71-116
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "794c7474c5a6b695aa28eb96f22e22502fd73f9c",
+  "prompts": {},
+  "sessions": {
+    "s_35d07a36d1ed56": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29ad3-f9f7-72d2-ae19-1464253dcf69",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
