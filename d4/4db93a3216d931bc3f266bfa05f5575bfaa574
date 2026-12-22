@@ -1,0 +1,26 @@
+swift/Sources/ChatporteurAppCore/InferenceClient.swift
+  h_ca21110fe80032 593-602
+swift/Sources/ChatporteurCore/Cache/HotSessionCache.swift
+  h_ca21110fe80032 28-88,95,102,105-107,113-115,118-126,129-137,150-151,168-169,173-174,178,182-189,191,193,197-204,206-207,209-212,221,227-259,262-266,269-284,286-288,291-292,296-302,306-316,321-347,353-358,365,374-375,418,424,429,431
+swift/Sources/ChatporteurCore/Model/Generation.swift
+  h_ca21110fe80032 49-51
+swift/Sources/ChatporteurCore/Model/MistralEngine.swift
+  h_ca21110fe80032 48-51,425-426,1182,1189-1199,1201-1207,1210-1214,1216-1217,1232,1240-1287,1289,1298,1312-1321,1329,1333-1334,1336,1341,1343,1350,1354,1380,3259,3278-3280,3306,3372-3373,3376,3434-3452,3473,3482-3494,3498-3502,3512-3517,3530-3552,4556-4563,4572
+swift/Sources/ChatporteurCore/Model/TekkenTokenizer.swift
+  h_ca21110fe80032 496-524
+swift/Sources/ChatporteurCore/Server/LocalHTTPServer.swift
+  h_ca21110fe80032 616-617,650-655
+swift/Tests/ChatporteurCoreTests/HotSessionTests.swift
+  h_ca21110fe80032 11-14,22-55,332-573
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d44db93a3216d931bc3f266bfa05f5575bfaa574",
+  "prompts": {},
+  "humans": {
+    "h_ca21110fe80032": {
+      "author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
