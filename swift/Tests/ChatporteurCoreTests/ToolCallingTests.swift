@@ -81,20 +81,25 @@ final class ToolCallingTests: XCTestCase {
 
     // MARK: parser
 
-    func collect(_ chunks: [String], startInThink: Bool = false) -> (reasoning: String, content: String, calls: [ToolCall]) {
+    struct Cut: Equatable { var name: String, arguments: String }
+
+    func collect(_ chunks: [String], startInThink: Bool = false,
+                 turnEnded: Bool = true) -> (reasoning: String, content: String, calls: [ToolCall], cut: [Cut]) {
         var p = MistralOutputParser(startInThink: startInThink, makeID: { "call_fixed" })
         var pieces: [MistralOutputParser.Piece] = []
         for c in chunks { pieces += p.push(c) }
-        pieces += p.finish()
-        var r = "", c = "", calls: [ToolCall] = []
+        pieces += p.finish(turnEnded: turnEnded)
+        var r = "", c = "", calls: [ToolCall] = [], cut: [Cut] = []
         for x in pieces {
             switch x {
             case .reasoning(let s): r += s
             case .content(let s): c += s
             case .toolCall(let t): calls.append(t)
+            case .incompleteToolCall(let name, let arguments): cut.append(Cut(name: name, arguments: arguments))
             }
         }
-        return (r, c, calls)
+        XCTAssertEqual(p.toolCallCount, calls.count, "only real calls make the reply end with a tool-call reason")
+        return (r, c, calls, cut)
     }
 
     /// Every split point of the same stream gives identical results.
@@ -130,26 +135,81 @@ final class ToolCallingTests: XCTestCase {
                         reasoning: "plan", content: "", calls: [call("search", a1), call("read_file", a2)])
     }
 
-    func testParserCallIdTruncatedAndMalformedFallback() {
+    func testParserCallIdAndMalformedFallback() {
         // [CALL_ID] variant keeps the model's id
         let r = collect(["[TOOL_CALLS]f[CALL_ID]abc123XYZ[ARGS]{\"a\": 1}"])
         XCTAssertEqual(r.calls, [ToolCall(id: "abc123XYZ", name: "f", argumentsJSON: "{\"a\": 1}")])
-        // truncated by max_tokens -> repaired JSON
+        // the model ended its turn without closing the JSON -> repaired
         XCTAssertEqual(collect(["[TOOL_CALLS]f[ARGS]{\"a\": [1, {\"b\": \"x"]).calls, [call("f", "{\"a\": [1, {\"b\": \"x\"}]}")])
         // non-JSON args, then a second call
         let m = collect(["[TOOL_CALLS]f[ARGS]oops[TOOL_CALLS]g[ARGS]{}"])
         XCTAssertEqual(m.calls.map(\.name), ["f", "g"])
         XCTAssertEqual(m.calls[0].argumentsObject["_raw_arguments"] as? String, "oops")
         XCTAssertEqual(m.calls[1].argumentsJSON, "{}")
-        // name only (cut off before [ARGS])
-        XCTAssertEqual(collect(["[TOOL_CALLS]get_wea"]).calls, [call("get_wea", "{}")])
+        // the model ended its turn after the name or the call ID -> a call without arguments
+        XCTAssertEqual(collect(["[TOOL_CALLS]get_time"]).calls, [call("get_time", "{}")])
+        XCTAssertEqual(collect(["[TOOL_CALLS]f[CALL_ID]abc1"]).calls, [call("f", "{}")])
+        XCTAssertEqual(collect(["[TOOL_CALLS]f[CALL_ID]abc1[ARGS]{\"a\": 1"]).calls,
+                       [ToolCall(id: "abc1", name: "f", argumentsJSON: "{\"a\": 1}")])
         // legacy JSON-array payload
         XCTAssertEqual(collect(["[TOOL_CALLS][{\"name\": \"f\", \"arguments\": {\"a\": 1}}]"]).calls, [call("f", "{\"a\": 1}")])
+        XCTAssertEqual(collect(["[TOOL_CALLS][{\"name\": \"f\", \"arguments\": {\"a\": 1"]).calls, [call("f", "{\"a\": 1}")])
         // text after a call stays content; plain text untouched; partial tag flushed at the end
         let t = collect(["[TOOL_CALLS]f[ARGS]{} done", " [TOOL"])
         XCTAssertEqual(t.calls.count, 1)
         XCTAssertEqual(t.content, " done [TOOL")
         XCTAssertEqual(collect(["a [b] {c}"]).content, "a [b] {c}")
+    }
+
+    func testCallTheReplyWasCutOffInIsReportedButNeverEmitted() {
+        let cuts: [(String, Cut)] = [
+            ("", Cut(name: "", arguments: "")),
+            ("get_wea", Cut(name: "get_wea", arguments: "")),
+            ("f[CALL_ID]abc1", Cut(name: "f", arguments: "")),
+            ("f[CALL_ID]abc123XYZ[ARGS]", Cut(name: "f", arguments: "")),
+            (#"f[ARGS]{"a": [1, {"b": "x"#, Cut(name: "f", arguments: #"{"a": [1, {"b": "x"#)),
+            // closing this one would run `rm` on the wrong path
+            (#"rm[ARGS]{"path": "/tmp"#, Cut(name: "rm", arguments: #"{"path": "/tmp"#)),
+            ("f[ARGS]oops", Cut(name: "f", arguments: "oops")),
+        ]
+        for (text, cut) in cuts {
+            let r = collect(["[TOOL_CALLS]" + text], turnEnded: false)
+            XCTAssertEqual(r.calls, [], text)
+            XCTAssertEqual(r.cut, [cut], text)
+            XCTAssertEqual(collect(["[TOOL_CALLS]" + text]).cut, [], "a normal end is never a cutoff: \(text)")
+        }
+        // text and reasoning at the cut are untouched
+        XCTAssertEqual(collect(["[THINK]hm"], turnEnded: false).reasoning, "hm")
+        XCTAssertEqual(collect(["half a sent"], turnEnded: false).content, "half a sent")
+    }
+
+    /// Cut the same reply at every character: only calls that closed before the cut are emitted.
+    func testCutOffAtEveryPositionKeepsOnlyFinishedCalls() {
+        let first = "[TOOL_CALLS]f[ARGS]{\"a\": 1}", start = "[TOOL_CALLS]"
+        let second = "g[CALL_ID]id9[ARGS]{\"b\": {\"c\": \"}]\"}}"
+        let done = [call("f", "{\"a\": 1}"), ToolCall(id: "id9", name: "g", argumentsJSON: "{\"b\": {\"c\": \"}]\"}}")]
+        for n in 0...second.count {
+            let r = collect([first + start + second.prefix(n)], turnEnded: false)
+            XCTAssertEqual(r.calls, n == second.count ? done : [done[0]], "cut after \(second.prefix(n))")
+            XCTAssertEqual(r.cut.count, n == second.count ? 0 : 1, "cut after \(second.prefix(n))")
+        }
+        // JSON-array style, which is only resolved in `finish`
+        let items = [#"{"name": "f", "arguments": {"a": 1}}"#, #"{"name": "g", "arguments": {"b": "}]"}}"#]
+        let array = "[" + items.joined(separator: ", ") + "]"
+        let calls = [call("f", "{\"a\": 1}"), call("g", "{\"b\": \"}]\"}")]
+        for n in 1...array.count {
+            let cut = array.prefix(n)
+            let r = collect([start + cut], turnEnded: false)
+            let closed = n >= array.count - 1 ? 2 : n >= 1 + items[0].count ? 1 : 0
+            XCTAssertEqual(r.calls, Array(calls.prefix(closed)), "cut after \(cut)")
+            // Nothing is unfinished right after an item or its comma. (`collect` trims the space that ends a prefix.)
+            let rest = cut.dropFirst(closed == 0 ? 0 : 1 + items[0].count).drop { $0 == "," || $0 == " " }
+                .trimmingCharacters(in: .whitespaces)
+            XCTAssertEqual(r.cut, closed == 2 || rest.isEmpty ? [] : [Cut(name: "", arguments: rest)], "cut after \(cut)")
+        }
+        let object = #"{"name": "f", "arguments": {"a": 1}}"#
+        XCTAssertEqual(collect([start + object], turnEnded: false).calls, [calls[0]])
+        XCTAssertEqual(collect([start + object.dropLast()], turnEnded: false).calls, [])
     }
 
     /// Token-level path used by `MistralEngine.emitToken`: special ids are skipped by `StreamDecoder`, yet the parser
@@ -168,7 +228,7 @@ final class ToolCallingTests: XCTestCase {
             visible += text
             pieces += p.push(token: id, text: text, tokenizer: t)
         }
-        pieces += p.finish()
+        pieces += p.finish(turnEnded: true)
         XCTAssertFalse(visible.contains("[TOOL_CALLS]"), "decoder skips specials")
         var merged: [MistralOutputParser.Piece] = []
         for x in pieces {
