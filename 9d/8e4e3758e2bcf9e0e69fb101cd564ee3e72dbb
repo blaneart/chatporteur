@@ -1,0 +1,26 @@
+swift/Sources/Chatporteur/InspectorView.swift
+  h_ca21110fe80032 182,218-223,262,574-619
+swift/Sources/ChatporteurAppCore/AppState.swift
+  h_ca21110fe80032 322-348,427-431,440,444,455,1002,1122-1124,1170-1177,1287-1317,1583-1584,1630-1631,1663-1664
+swift/Sources/ChatporteurAppCore/ConversationStore.swift
+  h_ca21110fe80032 25-26
+swift/Sources/ChatporteurAppCore/InferenceClient.swift
+  h_ca21110fe80032 265-268,271-273,276-277,463-464,510
+swift/Sources/ChatporteurCLI/HTTPServer.swift
+  h_ca21110fe80032 62-79,103-110,112,115
+swift/Sources/ChatporteurCLI/main.swift
+  h_ca21110fe80032 1268-1270,1272,1590-1591,1594-1595
+swift/Tests/ChatporteurAppTests/AppStateOffloadTests.swift
+  h_ca21110fe80032 479-583
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "9d8e4e3758e2bcf9e0e69fb101cd564ee3e72dbb",
+  "prompts": {},
+  "humans": {
+    "h_ca21110fe80032": {
+      "author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
