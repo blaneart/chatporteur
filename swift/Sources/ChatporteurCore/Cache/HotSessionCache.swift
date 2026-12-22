@@ -155,12 +155,17 @@ public struct HotSessionStats: Sendable, Equatable {
     public var liveTokens = 0
     public var liveHits = 0
     public var poolHits = 0
+    public var diskHits = 0
     public var misses = 0
-    /// Prompt tokens served from cache (live + pool) since load.
+    /// Prompt tokens served from cache (live + pool + disk) since load.
     public var cachedTokens = 0
     public var snapshots = 0
+    public var diskEnabled = false
+    public var diskEntries = 0
+    public var diskBytes = 0
+    public var diskMaxBytes = 0
 
-    public var hits: Int { liveHits + poolHits }
+    public var hits: Int { liveHits + poolHits + diskHits }
     public var hitRate: Double { hits + misses > 0 ? Double(hits) / Double(hits + misses) : 0 }
 }
 
@@ -378,9 +383,12 @@ public final class HotSessionPool: @unchecked Sendable {
         return s
     }
 
-    func record(live: Bool = false, pool: Bool = false, cached: Int) {
+    func record(live: Bool = false, pool: Bool = false, disk: Bool = false, cached: Int) {
         lock.lock(); defer { lock.unlock() }
-        if live { counters.liveHits += 1 } else if pool { counters.poolHits += 1 } else { counters.misses += 1 }
+        if live { counters.liveHits += 1 }
+        else if pool { counters.poolHits += 1 }
+        else if disk { counters.diskHits += 1 }
+        else { counters.misses += 1 }
         counters.cachedTokens += cached
     }
 

@@ -616,8 +616,10 @@ public final class LocalHTTPServer: @unchecked Sendable {
                 "max_session_slots": h.maxSessionSlots, "checkpoint_slots": h.checkpointSlots,
                 "rewind_slot": h.hasRewindSlot,
                 "bytes": h.bytes, "live_tokens": h.liveTokens, "live_hits": h.liveHits,
-                "pool_hits": h.poolHits, "misses": h.misses, "hit_rate": h.hitRate,
+                "pool_hits": h.poolHits, "disk_hits": h.diskHits, "misses": h.misses, "hit_rate": h.hitRate,
                 "cached_tokens": h.cachedTokens, "snapshots": h.snapshots,
+                "disk_cache_enabled": h.diskEnabled, "disk_entries": h.diskEntries,
+                "disk_bytes": h.diskBytes, "disk_max_bytes": h.diskMaxBytes,
             ] as [String: Any],
         ]
         if e.streamedLayerCount > 0 {
