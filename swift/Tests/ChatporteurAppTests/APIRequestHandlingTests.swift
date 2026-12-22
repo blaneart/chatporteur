@@ -442,4 +442,57 @@ final class APIRequestHandlingTests: XCTestCase {
         wait(for: [finished], timeout: 10)
         XCTAssertLessThan(generated, 20)
     }
+
+    /// Stream a reply of about 10 MB to a client that never reads. The socket buffers take about 1.3 MB of it.
+    /// Returns the client's socket once the model has finished, or nil if the model got stuck on the client.
+    private func openIdleClient(_ text: String) async throws -> Int32? {
+        server.attach(engine, name: String(repeating: "x", count: 100_000))   // the name is in every event
+        script(text, ended: true)
+        let finished = expectation(description: "the model finishes")
+        server.onRequestCompleted = { _, _ in finished.fulfill() }
+        let fd = try open(chatPath, body("hi", ["stream": true, "max_tokens": 200]))
+        let result = await XCTWaiter().fulfillment(of: [finished], timeout: 10)
+        server.onRequestCompleted = nil
+        if result == .completed { return fd }
+        close(fd)
+        return nil
+    }
+
+    func testClientThatStopsReadingDoesNotHoldUpOthers() async throws {
+        let text = String(repeating: "word ", count: 20)
+        let idle = try await openIdleClient(text)
+        let fd = try XCTUnwrap(idle, "the reply is stuck on a client that isn't reading")
+        defer { close(fd) }
+        engine.testReply = []
+        let other = try await post(chatPath, body("hi", ["max_tokens": 4]))
+        XCTAssertEqual(other.status, 200)
+
+        // The idle client still gets its whole reply, in order, when it reads again.
+        var received = Data()
+        var buffer = [UInt8](repeating: 0, count: 1 << 20)
+        while case let n = Darwin.read(fd, &buffer, buffer.count), n > 0 { received.append(contentsOf: buffer[..<n]) }
+        let events = String(decoding: received, as: UTF8.self).components(separatedBy: "\n\n")
+        let content = events.compactMap { event -> String? in
+            guard let start = event.range(of: "data: {") else { return nil }
+            let json = try? JSONSerialization.jsonObject(with: Data(("{" + event[start.upperBound...]).utf8)) as? [String: Any]
+            let choice = (json?["choices"] as? [[String: Any]])?.first
+            let delta = choice?["delta"] as? [String: Any]
+            return (delta?["content"] as? String) ?? (delta?["reasoning_content"] as? String)
+        }.joined()
+        XCTAssertEqual(content.trimmingCharacters(in: .whitespaces), text.trimmingCharacters(in: .whitespaces))
+        XCTAssertGreaterThan(received.count, 5_000_000, "more than the socket buffers hold")
+        XCTAssertEqual(events.last { !$0.isEmpty }, "data: [DONE]")
+    }
+
+    func testUnsentOutputIsDroppedWhenTheClientLeavesOrTheServerStops() async throws {
+        for stopServer in [false, true] {
+            let idle = try await openIdleClient(String(repeating: "word ", count: 20))
+            let fd = try XCTUnwrap(idle)
+            XCTAssertEqual(server.openConnections, 1, "still delivering")
+            if stopServer { server.stop() } else { close(fd) }
+            for _ in 0..<200 where server.openConnections > 0 { usleep(10_000) }
+            XCTAssertEqual(server.openConnections, 0, stopServer ? "server stopped" : "client left")
+            if stopServer { close(fd) }
+        }
+    }
 }

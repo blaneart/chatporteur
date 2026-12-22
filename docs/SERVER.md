@@ -118,5 +118,7 @@ These apply to the local API server.
 - **Disconnects.** When a client disconnects, its request stops, even while the
   prompt is still being read. The next request with the same prompt continues
   from the part already read.
+- **Paused clients.** A client that stops reading doesn't hold up other requests.
+  The rest of its reply waits in memory until it reads again or disconnects.
 - **Control tokens.** Text such as `[INST]` or `</s>` in a message, file or tool
   result is passed to the model as plain text.

@@ -65,17 +65,23 @@ private enum HTTPReadError: Error, CustomStringConvertible {
     }
 }
 
-/// One accepted TCP connection. Writes report (and remember) a vanished client so generation stops early;
-/// `cancel()` unblocks any blocked `read()`/`write()` via `shutdown()` without double-closing `fd`.
+/// One accepted TCP connection. `write` only queues output: the engine generates one reply at a time, so waiting for a
+/// client that has stopped reading would hold up every other request. The queue can't outgrow the reply, which the
+/// context window limits. Writes report (and remember) a vanished client so generation stops early; `cancel()` unblocks
+/// any blocked `read()` or send via `shutdown()` without double-closing `fd`.
 private final class HTTPConnection: @unchecked Sendable {
     let fd: Int32
-    private let lock = NSLock()
+    /// Guards everything below. Signalled when `sending` ends.
+    private let lock = NSCondition()
     private var _closed = false
     private var _fdClosed = false
     private var _corsOrigin: String?
-    /// Held for each whole write, so a ping can't land inside another event or on a closed descriptor.
-    private let writeLock = NSLock()
-    private var lastWrite = DispatchTime.now()
+    /// Output not handed to the socket yet. Each `write` is added whole, so a ping can't land inside another event.
+    private var unsent = Data()
+    /// True while `sendQueue` is sending. `close()` waits for it, so nothing is sent on a closed descriptor.
+    private var sending = false
+    private let sendQueue = DispatchQueue(label: "chatporteur.http.send", qos: .userInitiated)
+    private var lastSend = DispatchTime.now()
     private var pings: DispatchSourceTimer?
 
     var isClosed: Bool { lock.lock(); defer { lock.unlock() }; return _closed }
@@ -89,11 +95,9 @@ private final class HTTPConnection: @unchecked Sendable {
 
     /// Cooperative cancellation from `LocalHTTPServer.stop()` / `detach()`. Safe from any thread.
     func cancel() {
-        lock.lock()
+        lock.lock(); defer { lock.unlock() }
         _closed = true
-        let open = !_fdClosed
-        lock.unlock()
-        if open { _ = Darwin.shutdown(fd, SHUT_RDWR) }
+        if !_fdClosed { _ = Darwin.shutdown(fd, SHUT_RDWR) }
     }
 
     /// True once the client has hung up. This checks the socket, so a request that isn't writing anything yet (its
@@ -113,18 +117,20 @@ private final class HTTPConnection: @unchecked Sendable {
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "chatporteur.http.ping"))
         timer.schedule(deadline: .now() + interval, repeating: interval)
         timer.setEventHandler { [weak self] in
-            guard let self, self.writeLock.try() else { return }   // busy writing: not quiet
-            defer { self.writeLock.unlock() }
-            if .now() >= self.lastWrite + interval / 2 { self.writeLocked(Data(ping.utf8)) }
+            guard let self else { return }
+            self.lock.lock(); defer { self.lock.unlock() }
+            // Still sending: not quiet, or the client isn't reading and pings would only pile up.
+            if !self.sending && .now() >= self.lastSend + interval / 2 { self.queue(Data(ping.utf8)) }
         }
         pings = timer
         timer.resume()
     }
 
+    /// Close once everything written has been sent, or the client is gone. Not for a thread that holds the engine.
     func close() {
         pings?.cancel()
-        writeLock.lock(); defer { writeLock.unlock() }
         lock.lock()
+        while sending { lock.wait() }
         _closed = true
         let shouldClose = !_fdClosed
         _fdClosed = true
@@ -171,17 +177,45 @@ private final class HTTPConnection: @unchecked Sendable {
         return HTTPRequest(method: String(parts[0]).uppercased(), path: path, headers: headers, body: body)
     }
 
+    /// Queue `data` to be sent, without waiting for the client. False if the client is gone.
     @discardableResult
     func write(_ data: Data) -> Bool {
-        writeLock.lock(); defer { writeLock.unlock() }
-        return writeLocked(data)
+        lock.lock(); defer { lock.unlock() }
+        return queue(data)
     }
 
+    /// Call with `lock` held.
     @discardableResult
-    private func writeLocked(_ data: Data) -> Bool {
-        if isClosed { return false }
-        defer { lastWrite = .now() }
-        let ok = data.withUnsafeBytes { raw -> Bool in
+    private func queue(_ data: Data) -> Bool {
+        if _closed { return false }
+        unsent.append(data)
+        if !sending {
+            sending = true
+            sendQueue.async { [self] in sendAll() }
+        }
+        return true
+    }
+
+    /// Runs on `sendQueue` until nothing is left to send or the client is gone.
+    private func sendAll() {
+        lock.lock(); defer { lock.unlock() }
+        while !_closed && !unsent.isEmpty {
+            let batch = unsent
+            unsent = Data()
+            lock.unlock()
+            let ok = send(batch)
+            lock.lock()
+            if !ok { _closed = true }
+            lastSend = .now()
+        }
+        unsent = Data()
+        sending = false
+        lock.broadcast()
+    }
+
+    /// Blocks until the socket has taken all of `data`. False if the client is gone.
+    private func send(_ data: Data) -> Bool {
+        data.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return true }
             var off = 0
             while off < raw.count {
@@ -191,8 +225,6 @@ private final class HTTPConnection: @unchecked Sendable {
             }
             return true
         }
-        if !ok { lock.lock(); _closed = true; lock.unlock() }
-        return ok
     }
 
     @discardableResult func write(_ s: String) -> Bool { write(Data(s.utf8)) }
@@ -446,6 +478,8 @@ public final class LocalHTTPServer: @unchecked Sendable {
     }
 
     public var requestCount: Int { stateLock.withLock { _requestCount } }
+    /// Connections still being answered, including those whose reply is finished but not fully sent.
+    var openConnections: Int { stateLock.withLock { _active.count } }
 
     public func attach(_ engine: MistralEngine, name: String) {
         stateLock.withLock {
@@ -549,8 +583,8 @@ public final class LocalHTTPServer: @unchecked Sendable {
             if stillStopped { conn.close(); break }
             workerQueue.async { [self] in
                 defer {
+                    conn.close()   // may wait for a slow client, so `stop()` must still find the connection
                     _ = stateLock.withLock { _active.removeValue(forKey: key) }
-                    conn.close()
                 }
                 do {
                     let req = try conn.readRequest()
