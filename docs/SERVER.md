@@ -101,6 +101,8 @@ These apply to the local API server.
   a tool call, so the model skips reasoning. Naming a tool that isn't in the
   request returns HTTP 400. So does requiring one of Anthropic's own server
   tools, such as `web_search`, which can't run here.
+- **Context window.** `serve` defaults to 65,536 tokens for resident Nano and
+  32,768 when experts stream from the SSD. Change it with `--max-context`.
 - **Long prompts.** A prompt that doesn't fit the context window returns HTTP
   400 with `prompt is too long`. While a prompt is being read, a streaming
   response sends a ping about every 10 seconds.

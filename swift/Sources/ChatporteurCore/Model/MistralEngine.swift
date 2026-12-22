@@ -2,8 +2,10 @@ import Foundation
 import Metal
 
 public struct EngineOptions: Sendable {
-    /// KV-cache capacity in tokens.
+    /// Longest conversation in tokens. The KV / indexer caches start at `contextGrowthStep` rows and grow towards this.
     public var maxContext: Int = 32_768
+    /// Context caches are sized in multiples of this many tokens (`>= maxContext` allocates everything at load).
+    public var contextGrowthStep: Int = 8_192
     /// Scratch rows = widest verify block (anchor + up to 31 PLD drafts). Activation scratch is tiny
     /// (32 x 3072 x 4 B per buffer); GDP rollback for blocks wider than `historyRows` uses snapshot + replay,
     /// so this does not scale the 786 KB-per-row GDP history.
@@ -60,6 +62,8 @@ final class GPUSession {
     private var inFlight: [MTLCommandBuffer] = []
     private(set) var ke: KernelEncoder
     private var encodingActive = true
+    /// True once `end()` has waited for all of this session's GPU work.
+    private(set) var ended = false
     private(set) var gpuSeconds = 0.0
 
     init(_ ctx: MetalContext, lowLatency: Bool = false, qmvMaxRows: Int = 8, fastQMV: Bool = false,
@@ -123,10 +127,16 @@ final class GPUSession {
         encodingActive = true
     }
 
-    func end() throws { try flush(midSync: false) }
+    func end() throws {
+        try flush(midSync: false)
+        ended = true
+    }
 
     deinit {
         if encodingActive { ke.encoder.endEncoding() }
+        // A session abandoned by an error may still have committed work. Buffers are unretained, so let it finish
+        // before anything reallocates them.
+        for b in inFlight { b.waitUntilCompleted() }
     }
 }
 
@@ -226,14 +236,17 @@ public final class MistralEngine: @unchecked Sendable {
         let wk: Linear?, wProj: Linear?
         let heads, dim, topK: Int
         let eps: Float
-        let keyCache: MTLBuffer
+        let keyRows: ContextRowBuffer
+        var keyCache: MTLBuffer { keyRows.buffer }
     }
 
     struct MQALayer {
         let qkv: Linear, o: Linear
         let indexer: Indexer?
         let useSparse: Bool
-        let kCache, vCache: MTLBuffer
+        let kRows, vRows: ContextRowBuffer
+        var kCache: MTLBuffer { kRows.buffer }
+        var vCache: MTLBuffer { vRows.buffer }
     }
 
     enum Experts {
@@ -301,6 +314,9 @@ public final class MistralEngine: @unchecked Sendable {
     public let plannedColdSlots: Int
     /// Buffers added to the shared residency set by this engine; removed again in `deinit`.
     private var pinnedBuffers: [MTLBuffer] = []
+    /// Rows currently allocated in every KV / indexer cache (`<= options.maxContext`); see `reserveContext`.
+    public private(set) var contextCapacity: Int
+    private weak var lastSession: GPUSession?
 
     let specs: [LayerSpec]
     let layers: [DecoderLayer]
@@ -474,12 +490,21 @@ public final class MistralEngine: @unchecked Sendable {
         self.maxRows = max(1, min(32, options.maxBatchRows))
         self.historyRows = max(0, min(options.historyRows, maxRows))
         self.eps = config.rmsNormEps
-        self.sessionPool = HotSessionPool(maxSessionSlots: options.sessionSlots)
+        // Snapshots hold a copy of the context caches in RAM. Whatever `maxContext` is, together they may use no more
+        // than full slots would at 32k tokens; past that, the least recently used conversation is dropped.
+        let gdpFloats = config.gdpOutDim * config.linearKeyHeadDim
+            + max(1, config.linearConvKernelDim - 1) * config.gdpConvDim
+        let snapshotBytes = config.kvCacheBytes(maxContext: 32_768, maxRows: 0)
+            + config.layerSpecs.filter(\.isLinear).count * gdpFloats * 4 + 32_768 * 8 + maxRows * config.hiddenSize * 4
+        self.sessionPool = HotSessionPool(maxSessionSlots: options.sessionSlots,
+                                          maxBytes: (max(0, options.sessionSlots) + 1) * snapshotBytes)
         let ctx = context
         let w = weights
         let S = config.numResidualStreams
         let D = config.hiddenSize
         let maxCtx = options.maxContext
+        let startRows = Self.contextRows(for: 1, options: options)
+        self.contextCapacity = startRows
 
         func f32(_ name: String, transform: ((Float) -> Float)? = nil) throws -> BufferRef {
             let vals = try w.floats(name)
@@ -576,11 +601,15 @@ public final class MistralEngine: @unchecked Sendable {
                              wk: hasFused ? nil : try lin("\(q).wk"),
                              wProj: hasFused ? nil : try lin("\(q).weights_proj"),
                              heads: heads, dim: dim, topK: k, eps: ieps,
-                             keyCache: try zeros(maxCtx * dim, "\(p).indexer.kcache"))
+                             keyRows: try ContextRowBuffer(context: ctx, rows: startRows, rowFloats: dim,
+                                                           label: "\(p).indexer.kcache"))
             }
             return MQALayer(qkv: try lin("\(p).self_attn.qkv_proj"), o: try lin("\(p).self_attn.o_proj"), indexer: ix,
-                            useSparse: sparse, kCache: try zeros(maxCtx * config.headDim, "\(p).kcache"),
-                            vCache: try zeros(maxCtx * config.vHeadDim, "\(p).vcache"))
+                            useSparse: sparse,
+                            kRows: try ContextRowBuffer(context: ctx, rows: startRows, rowFloats: config.headDim,
+                                                        label: "\(p).kcache"),
+                            vRows: try ContextRowBuffer(context: ctx, rows: startRows, rowFloats: config.vHeadDim,
+                                                        label: "\(p).vcache"))
         }
 
         func moe(_ p: String, layerIdx: Int?, wideShortcut: Bool) throws -> MoELayer {
@@ -1101,6 +1130,43 @@ public final class MistralEngine: @unchecked Sendable {
         }
     }
 
+    // MARK: Context cache size
+
+    /// `rows` rounded up to the growth step, at least one step and at most `maxContext`.
+    private static func contextRows(for rows: Int, options: EngineOptions) -> Int {
+        let step = max(1, options.contextGrowthStep)
+        return min(options.maxContext, (max(1, rows) + step - 1) / step * step)
+    }
+
+    /// Rows one session can write past the committed position: a verify block plus the drafts and MTP feeds around it.
+    private var contextMargin: Int { 2 * maxRows + 16 }
+
+    /// Make room for `rows` tokens (clamped to `maxContext`). Only grows. GPU must be idle.
+    private func reserveContext(rows: Int) throws {
+        let target = Self.contextRows(for: rows, options: options)
+        if target > contextCapacity { try resizeContext(to: target) }
+    }
+
+    /// Give memory back when a much shorter conversation starts. Keeps every row the current state can still read.
+    private func trimContext(for rows: Int) throws {
+        let target = Self.contextRows(for: max(rows, position, mtpPosition) + contextMargin, options: options)
+        if contextCapacity > 2 * target { try resizeContext(to: target) }
+    }
+
+    private func resizeContext(to rows: Int) throws {
+        guard lastSession?.ended ?? true else {
+            throw MetalError.commandBuffer("context cache resized while GPU work is open")
+        }
+        // Buffers are never smaller than `contextCapacity`, even if an allocation fails part-way.
+        contextCapacity = min(contextCapacity, rows)
+        for a in layers.compactMap(\.mqa) + (mtp.map { [$0.mqa] } ?? []) {
+            try a.kRows.resize(context: context, rows: rows)
+            try a.vRows.resize(context: context, rows: rows)
+            try a.indexer?.keyRows.resize(context: context, rows: rows)
+        }
+        contextCapacity = rows
+    }
+
     // MARK: HotSession prefix cache
 
     private func invalidateLive() {
@@ -1150,7 +1216,7 @@ public final class MistralEngine: @unchecked Sendable {
         let aligned = mtpAligned && mtp != nil
         let mtpRows = aligned ? mtpPosition : 0
         let layout = snapshotLayout(rows: position, mtpRows: mtpRows, pendingRows: aligned ? position - mtpPosition : 0)
-        let blobs = layout.map { Data(bytes: $0.0.contents(), count: $0.1) }
+        let blobs = autoreleasepool { layout.map { Data(bytes: $0.0.contents(), count: $0.1) } }
         return SessionSnapshot(kind: kind, tokens: tokens, mediaSpans: mediaSpans,
                                mtpPosition: mtpRows, mtpAligned: aligned, blobs: blobs)
     }
@@ -1172,9 +1238,12 @@ public final class MistralEngine: @unchecked Sendable {
         pendingConvKeep = nil
         pendingConvBranchStart = 1
         pendingMQATreeCopy = nil
+        try reserveContext(rows: s.tokens.count + contextMargin)
         let targetLayout = snapshotLayout(rows: s.tokens.count, mtpRows: s.mtpPosition, pendingRows: s.pendingMTPRows)
-        for ((buf, n), blob) in zip(targetLayout, s.blobs) where n > 0 {
-            blob.withUnsafeBytes { _ = memcpy(buf.contents(), $0.baseAddress!, n) }
+        autoreleasepool {
+            for ((buf, n), blob) in zip(targetLayout, s.blobs) where n > 0 {
+                blob.withUnsafeBytes { _ = memcpy(buf.contents(), $0.baseAddress!, n) }
+            }
         }
         position = s.tokens.count
         mtpPosition = s.mtpPosition
@@ -1273,9 +1342,13 @@ public final class MistralEngine: @unchecked Sendable {
     // MARK: Encoding helpers
 
     /// Command-buffer session configured for the current per-request kernel selection.
+    /// Every GPU pass starts here, with the previous one finished, so this is where the context caches may grow.
     func makeSession() throws -> GPUSession {
-        try GPUSession(context, lowLatency: lowLatency, qmvMaxRows: fastMoEKernel ? 4 : 8,
-                       fastQMV: fastMoEKernel, useTiledQMM: fastMoEKernel, halfQ4Math: fastHalfMath)
+        try reserveContext(rows: max(position, mtpPosition) + contextMargin)
+        let s = try GPUSession(context, lowLatency: lowLatency, qmvMaxRows: fastMoEKernel ? 4 : 8,
+                               fastQMV: fastMoEKernel, useTiledQMM: fastMoEKernel, halfQ4Math: fastHalfMath)
+        lastSession = s
+        return s
     }
 
     @inline(__always) func ref(_ b: MTLBuffer, floats: Int = 0) -> BufferRef { BufferRef(b, offset: floats * 4) }
@@ -1844,7 +1917,7 @@ public final class MistralEngine: @unchecked Sendable {
         let sc = scratch
         let HD = c.headDim, VD = c.vHeadDim, QS = c.mqaQKVSize, H = c.numAttentionHeads
         let kvLen = base + T
-        guard kvLen <= options.maxContext else { throw MetalError.unsupported("context overflow (\(kvLen) > \(options.maxContext))") }
+        guard kvLen <= contextCapacity else { throw MetalError.unsupported("context overflow (\(kvLen) > \(contextCapacity))") }
         try a.qkv.encode(s.ke, x: x, out: ref(sc.mqaQKV), rows: T)
         try s.ke.copyRows(src: ref(sc.mqaQKV, floats: c.mqaQSize), dst: ref(a.kCache, floats: base * HD), rows: T, cols: HD,
                           srcStride: QS, dstStride: HD)
@@ -3222,6 +3295,9 @@ public final class MistralEngine: @unchecked Sendable {
             reset()
         }
         tel.cachedPrefixTokens = resume
+        // Size the caches for this prompt once instead of growing step by step while reading it.
+        try trimContext(for: prompt.count)
+        try reserveContext(rows: prompt.count + contextMargin)
         invalidateLive()   // the state now diverges from any recorded token sequence until generation completes
 
         // Encode only images whose tokens are not already fully covered by the cached KV/GDP prefix.

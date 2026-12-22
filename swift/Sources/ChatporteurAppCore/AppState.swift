@@ -990,6 +990,12 @@ public final class AppState {
     /// True when this Mac has enough unified memory to load Nano 95B resident (~36.9 GiB).
     public var nanoFitsResident: Bool { systemMemoryGiB >= 44 }
 
+    /// Context window for a model whose setting was never saved. Resident Nano only pays for the context it uses, so it
+    /// can start at 64k. Streamed models reserve the full context out of their RAM budget, so they stay at 32k.
+    func defaultContext(for model: ChatModel) -> Int {
+        model == .nano && nanoFitsResident ? 65_536 : 32_768
+    }
+
     /// Hardware memory guidance shown before downloading or loading a model (`nil` when no caveat applies).
     public func memoryGuidance(for model: ChatModel) -> (message: String, isWarning: Bool)? {
         let totalGB = Int(systemMemoryGiB.rounded())
@@ -1061,7 +1067,8 @@ public final class AppState {
         return nil
     }
 
-    /// Estimated FP32 KV + DSA-indexer cache bytes for the configured `maxContext`.
+    /// Estimated FP32 KV + DSA-indexer cache bytes once a conversation fills the configured `maxContext`.
+    /// The engine starts with 8k tokens and grows on demand.
     public var estimatedKVCacheBytes: Int {
         if let e = attachedEngine?.engine {
             return e.config.kvCacheBytes(maxContext: maxContext, includeMTP: e.hasMTP)
@@ -1515,7 +1522,7 @@ public final class AppState {
         nvmePackScope = d.string(forKey: modelKey(Key.packScope)).flatMap(NVMePackScope.init) ?? .quick4
         let savedRam = d.object(forKey: modelKey(Key.ram)) as? Double ?? 16
         ramBudgetGB = min(savedRam, gpuSafeBudgetGiB)
-        let savedCtx = d.object(forKey: modelKey(Key.maxContext)) as? Int ?? 32_768
+        let savedCtx = d.object(forKey: modelKey(Key.maxContext)) as? Int ?? defaultContext(for: selectedModel)
         maxContext = max(1024, savedCtx)
     }
 

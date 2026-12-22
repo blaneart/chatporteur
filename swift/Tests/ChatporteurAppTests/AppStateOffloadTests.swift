@@ -29,10 +29,10 @@ final class MockBackend: InferenceBackend, @unchecked Sendable {
 final class AppStateOffloadTests: XCTestCase {
     var created: [MockBackend] = []
 
-    func makeState(suite: String = "AppStateOffloadTests.\(UUID().uuidString)") -> AppState {
+    func makeState(suite: String = "AppStateOffloadTests.\(UUID().uuidString)", memoryGiB: Double = 48) -> AppState {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
         let s = AppState(store: ConversationStore(directory: dir), defaults: UserDefaults(suiteName: suite)!,
-                         sampleMemory: false) { [unowned self] in
+                         sampleMemory: false, systemMemoryGiB: memoryGiB) { [unowned self] in
             let b = MockBackend(); self.created.append(b); return b
         }
         s.nativeDemoMode = true
@@ -247,7 +247,9 @@ final class AppStateOffloadTests: XCTestCase {
         let suite = "AppStateOffloadTests.ctx.\(UUID().uuidString)"
         defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
         let s = makeState(suite: suite)
-        XCTAssertEqual(s.maxContext, 32_768)
+        XCTAssertEqual(s.maxContext, 65_536, "resident Nano only pays for the context it uses")
+        XCTAssertEqual(makeState(memoryGiB: 32).maxContext, 32_768, "streamed Nano reserves its context up front")
+        s.maxContext = 32_768
         XCTAssertEqual(s.backendConfiguration.maxContext, 32_768)
         try await loadAndWait(s)
         let b = try XCTUnwrap(created.last)

@@ -433,7 +433,7 @@ struct ContextWindowControl: View {
             HStack {
                 Text("Context window").font(.system(size: 12))
                 Spacer()
-                Text("~\(Format.mem(state.estimatedKVCacheBytes)) KV")
+                Text("up to ~\(Format.mem(state.estimatedKVCacheBytes)) KV")
                     .font(.system(size: 10.5)).monospacedDigit().foregroundStyle(.secondary)
             }
             Picker("Context window", selection: $state.maxContext) {

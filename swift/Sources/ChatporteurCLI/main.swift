@@ -1584,8 +1584,9 @@ usage: chatporteur-swift <command>
       optimizations (minus --no-* flags). Prints token parity of every mode vs the first.
       --turn2: two-turn chat benchmark (turn-2 TTFT with the HotSession prefix cache vs cold, + token parity).
   serve <model_dir> [--host 127.0.0.1] [--port 8766] [--packed-experts DIR] [--ram-budget GB] [--early-boost F]
-        [--flash-turbo] [--no-mtp] [--no-prefix-cache] [--max-context 32768] [--effort low|medium|high]
+        [--flash-turbo] [--no-mtp] [--no-prefix-cache] [--max-context N] [--effort low|medium|high]
         [--greedy] [--default-max-tokens N] [--session-slots 3]
+      --max-context: 65536 by default, or 32768 when experts stream from SSD.
       OpenAI POST /v1/chat/completions, Anthropic POST /v1/messages (+ /count_tokens), GET /health, GET /v1/models.
 """
 guard let cmd = args.first else { print(usage); exit(0) }

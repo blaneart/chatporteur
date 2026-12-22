@@ -35,7 +35,6 @@ func serve(_ dir: String, _ args: [String]) throws {
     defer { signalSources.forEach { $0.cancel() } }
 
     var eo = EngineOptions()
-    eo.maxContext = flagValue(args, "--max-context").flatMap(Int.init) ?? 32768
     eo.loadMTP = cfg.useMTP
     if let p = flagValue(args, "--packed-experts") {
         eo.packedExpertsDirectory = p
@@ -45,6 +44,9 @@ func serve(_ dir: String, _ args: [String]) throws {
             eo.packedExpertsDirectory = embedded
         }
     }
+    // A resident model only pays for the context it uses. Streaming reserves the full context out of its RAM budget.
+    eo.maxContext = flagValue(args, "--max-context").flatMap(Int.init)
+        ?? (eo.packedExpertsDirectory == nil ? 65_536 : 32_768)
     if let rb = flagValue(args, "--ram-budget").flatMap(Double.init) {
         eo.ramBudgetGB = rb
     } else if eo.packedExpertsDirectory != nil {

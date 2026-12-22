@@ -43,6 +43,26 @@ final class HotSessionTests: XCTestCase {
         SessionSnapshot(kind: kind, tokens: t, mtpPosition: mtp ? t.count : 0, mtpAligned: mtp, blobs: [Data(count: 4)])
     }
 
+    func testPoolByteLimitDropsOldestSessionsFirst() {
+        func big(_ t: [Int], _ kind: SessionSnapshot.Kind = .session) -> SessionSnapshot {
+            SessionSnapshot(kind: kind, tokens: t, mtpPosition: 0, mtpAligned: false, blobs: [Data(count: 1000 - t.count * 8)])
+        }
+        let p = HotSessionPool(maxSessionSlots: 3, maxBytes: 2_500)
+        p.insert(big([1])); p.insert(big([2])); p.insert(big([3]))
+        XCTAssertEqual(p.slotTokens, [[3], [2]], "three would be 3,000 bytes")
+        p.insert(big([4, 4], .rewind))
+        XCTAssertEqual(p.slotTokens, [[3]])
+        XCTAssertEqual(p.rewindTokens, [4, 4])
+        XCTAssertEqual(p.stats.bytes, 2_000)
+
+        let tiny = HotSessionPool(maxSessionSlots: 3, maxBytes: 10)
+        tiny.insert(big([4, 4], .rewind))
+        XCTAssertEqual(tiny.rewindTokens, [4, 4], "the newest snapshot is kept even when it alone is over the limit")
+        tiny.insert(big([5]))
+        XCTAssertEqual(tiny.slotTokens, [[5]])
+        XCTAssertNil(tiny.rewindTokens)
+    }
+
     func testPoolExactStrictPrefixLRUAndSupersede() {
         let p = HotSessionPool(maxSessionSlots: 3)
         p.insert(snap([1, 2, 3]))

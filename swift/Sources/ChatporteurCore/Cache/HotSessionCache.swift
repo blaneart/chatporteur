@@ -85,14 +85,17 @@ public struct HotSessionStats: Sendable, Equatable {
 /// Retry / Stop + resend re-prefill at most one chunk. Thread-safe (stats are read from server threads).
 public final class HotSessionPool: @unchecked Sendable {
     public let maxSessionSlots: Int
+    /// RAM ceiling for all snapshots together. The snapshot just inserted is always kept.
+    public let maxBytes: Int
     private let lock = NSLock()
     private var sessions: [SessionSnapshot] = []
     private var rewind: SessionSnapshot?
     private var clock: UInt64 = 0
     private var counters = HotSessionStats()
 
-    public init(maxSessionSlots: Int = 3) {
+    public init(maxSessionSlots: Int = 3, maxBytes: Int = .max) {
         self.maxSessionSlots = max(0, maxSessionSlots)
+        self.maxBytes = maxBytes
     }
 
     /// Insert a snapshot. A new rewind snapshot replaces the old one; a new session snapshot evicts sessions it
@@ -113,11 +116,17 @@ public final class HotSessionPool: @unchecked Sendable {
                     && MediaSpan.prefixMatches($0.mediaSpans, length: $0.tokens.count, in: s.mediaSpans)
             }
             sessions.append(s)
-            while sessions.count > maxSessionSlots {
-                let i = sessions.indices.min { sessions[$0].lastUsed < sessions[$1].lastUsed }!
-                sessions.remove(at: i)
-            }
+            while sessions.count > maxSessionSlots { dropOldestSession() }
         }
+        while totalBytes > maxBytes, sessions.contains(where: { $0.lastUsed != clock }) { dropOldestSession() }
+        // Only the new snapshot and the rewind slot are left: a rewind point only saves re-reading, so it goes first.
+        if totalBytes > maxBytes, s.kind == .session { rewind = nil }
+    }
+
+    private var totalBytes: Int { sessions.reduce(rewind?.byteCount ?? 0) { $0 + $1.byteCount } }
+
+    private func dropOldestSession() {
+        if let i = sessions.indices.min(by: { sessions[$0].lastUsed < sessions[$1].lastUsed }) { sessions.remove(at: i) }
     }
 
     /// The longest snapshot that is an exact strict prefix of `prompt` (ties prefer conversation snapshots). Marks it
@@ -158,7 +167,7 @@ public final class HotSessionPool: @unchecked Sendable {
         s.sessionSlots = sessions.count
         s.maxSessionSlots = maxSessionSlots
         s.hasRewindSlot = rewind != nil
-        s.bytes = sessions.reduce(0) { $0 + $1.byteCount } + (rewind?.byteCount ?? 0)
+        s.bytes = totalBytes
         return s
     }
 

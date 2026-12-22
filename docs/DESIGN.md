@@ -128,6 +128,15 @@ those allocations before copying checkpoint weights. The budget is a planning
 target. Other apps, system services and additional Metal allocations also need
 memory.
 
+The [context cache](../swift/Sources/ChatporteurCore/Cache/ContextRowBuffer.swift)
+starts at 8,192 tokens and grows in steps of 8,192 up to the context window, so
+a large window costs memory only in long conversations. A much shorter
+conversation shrinks it again. Growing copies the stored values unchanged and
+happens between GPU passes. Resident Nano therefore defaults to a 65,536-token
+window. Streamed models still reserve the whole window out of their RAM budget
+and default to 32,768. Saved conversation snapshots share a fixed memory limit,
+so a larger window doesn't multiply their size.
+
 For Nano, packing all 28 layers writes about 26.25 GiB alongside the original
 checkpoint. The writer checks the target volume first. Only the original Nano
 checkpoint can regenerate its cache. Flash stores the experts themselves in
