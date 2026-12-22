@@ -1,0 +1,217 @@
+README.md
+  s_7a03de4088adbc::t_90eaef12389053 2,9,13-18,21-25,27-30,32-33,35,37-39,41,43-97,99-101,103-125,127,129,131-136,138-141,145,147-149,151-153,156-157,161-167,171-174,176-179,183-187,191-192,201-203,227,234-238,254,258,261-263,270,272-273,275-277,295-297
+benchmarks/longform_cases.py
+  s_7a03de4088adbc::t_847477d6a0b5d1 1-104
+benchmarks/quality.py
+  s_7a03de4088adbc::t_473429950db996 1,4,6-7,9,11-107,109-120,124-132,135-172,174-180,182,185-192,194,198-199,202-219,221-225,227-230,232-233,235-237,239-294,298
+benchmarks/quality_cases.py
+  s_fa6a985b862b46::t_ddddd599912ff4 1-133
+benchmarks/results/decode-turbo.txt
+  s_7a03de4088adbc::t_712b05e7a2674d 1-56
+benchmarks/results/flash-longform.jsonl
+  s_7a03de4088adbc::t_a86f60ee73c8da 1-12
+benchmarks/results/flash-transfer.jsonl
+  s_fa6a985b862b46::t_619e37013ef45e 1-20
+benchmarks/results/flash-validation.jsonl
+  s_fa6a985b862b46::t_a96adb930383dc 1-20
+benchmarks/results/nano-fresh-json-01.jsonl
+  s_fa6a985b862b46::t_88cfa8b220c7f7 1-3
+benchmarks/results/previous-fresh-json-01.jsonl
+  s_fa6a985b862b46::t_e0b3e8829512c4 1-3
+benchmarks/results/previous-transfer.jsonl
+  s_fa6a985b862b46::t_b1c26fdaf42019 1-20
+benchmarks/results/previous.jsonl
+  s_fa6a985b862b46::t_f11a3594cfee24 1-50
+benchmarks/results/prior-fresh-json-01.jsonl
+  s_fa6a985b862b46::t_c9571b020caec7 1-3
+benchmarks/results/prior-transfer.jsonl
+  s_fa6a985b862b46::t_8936675acf8708 1-20
+benchmarks/results/prior-validation.jsonl
+  s_fa6a985b862b46::t_59a643fc0236ec 1-20
+benchmarks/results/prior.jsonl
+  s_fa6a985b862b46::t_86ba44a4755e32 1-50
+benchmarks/results/prompt-routing.csv
+  s_fa6a985b862b46::t_4b25b100884342 1-5
+benchmarks/results/resident-fresh-json-01.jsonl
+  s_7a03de4088adbc::t_212f2525d3ef00 1-3
+benchmarks/results/resident-longform-reverse.jsonl
+  s_7a03de4088adbc::t_f2f8f2870e8683 1-12
+benchmarks/results/resident-longform.jsonl
+  s_7a03de4088adbc::t_e7dc78a9f8c91d 1-12
+benchmarks/results/resident-transfer.jsonl
+  s_7a03de4088adbc::t_b5942133160ccf 1-20
+benchmarks/results/resident-validation.jsonl
+  s_7a03de4088adbc::t_ed634340faaec4 1-20
+benchmarks/results/resident.jsonl
+  s_7a03de4088adbc::t_fb31000312f4c4 1-50
+benchmarks/results/routing.csv
+  s_fa6a985b862b46::t_6d8ddf5fc0e5c2 1-121
+benchmarks/results/turbo-fresh-json-01.jsonl
+  s_7a03de4088adbc::t_acda35aae06ef9 1-3
+benchmarks/results/turbo-longform-reverse.jsonl
+  s_7a03de4088adbc::t_1c67c71b4ae181 1-12
+benchmarks/results/turbo-longform.jsonl
+  s_7a03de4088adbc::t_71982dc36f65a2 1-12
+benchmarks/results/turbo-reverse.jsonl
+  s_7a03de4088adbc::t_94b89053ad8425 1-50
+benchmarks/results/turbo-transfer.jsonl
+  s_7a03de4088adbc::t_1beb85455cef9e 1-20
+benchmarks/results/turbo-validation.jsonl
+  s_7a03de4088adbc::t_d8cab28ee64cb3 1-20
+benchmarks/results/turbo.jsonl
+  s_7a03de4088adbc::t_f628b29d5c6c1a 1-50
+benchmarks/transfer_cases.py
+  s_fa6a985b862b46::t_64a91759b9c87e 1-78
+benchmarks/validation_cases.py
+  s_fa6a985b862b46::t_da61b0bc17cca0 1-92
+docs/BENCHMARKS.md
+  s_7a03de4088adbc::t_093ec79cd4aa70 3-414,432,442-453,455,458-467,470-482,484-487,501
+docs/DESIGN.md
+  s_7a03de4088adbc::t_d375df321de666 28-52,73-94,122-135,139-212,222-252,263-264,266
+docs/SERVER.md
+  s_e860f4d56bce51::t_39b229fc1d01af 3,7-18,31-34,38,42-45,83-88,91-109
+scripts/stream_pack_flash_oqh2.py
+  s_fa6a985b862b46::t_312d6f759c85a0 32-33,179,186,191-192,197,434-455,467
+swift/Scripts/build_app.sh
+  s_fa6a985b862b46::t_01c19fb4ecbe36 15,38
+swift/Sources/Chatporteur/InspectorView.swift
+  s_7a03de4088adbc::t_cf6f4524f1b9bb 177,179,183-188,229-235,253,421-451,473,504-506,519-522,557,620-641,646,651-661,663,668,697,724
+swift/Sources/Chatporteur/ModelDownloadsView.swift
+  s_fa6a985b862b46::t_f3174183998c5a 62-65,67-72
+swift/Sources/Chatporteur/PromptComposerView.swift
+  s_3ca28c817403d7::t_61a4080f3f4f2d 1,4-92,97,103-108,139,141,159-191,196-198,249-296
+swift/Sources/ChatporteurAppCore/AppState.swift
+  s_7a03de4088adbc::t_8993d49c8319fb 26-37,87,90-91,96,114-115,117-118,122-123,131-132,138,140-141,177-178,182-188,193,203-206,225,230,244-245,249,305-306,308-309,365-370,372-438,492-493,495-498,500-501,508,510-524,527,552,554-567,573-574,666,677-706,714-729,751-760,766,862-863,960,963-964,973,997,1002-1003,1005-1007,1009-1018,1024,1026,1035-1036,1044-1051,1094,1099-1100,1103-1134,1177,1179-1181,1186-1188,1205-1206,1219-1221,1232,1245,1250-1252
+swift/Sources/ChatporteurAppCore/Downloads/CheckpointInstaller.swift
+  s_fa6a985b862b46::t_97631d6f647cb0 5-15
+swift/Sources/ChatporteurAppCore/InferenceClient.swift
+  s_7a03de4088adbc::t_7548683cb3b0fc 262,267,269,294,300-302,309-312,335,338,347,353,360-362,370-372,378,381,454,470,472-473,476,500-503,512,514-520,522-523,589
+swift/Sources/ChatporteurCLI/HTTPServer.swift
+  s_8988736ba7f6ef::t_d7f46590b94105 40-57,60-66,75-87
+swift/Sources/ChatporteurCLI/Quality.swift
+  s_7a03de4088adbc::t_c1862b1c7d8796 1-89
+swift/Sources/ChatporteurCLI/main.swift
+  s_7a03de4088adbc::t_ff332e6c8914c3 14-21,79-80,959,961,968-970,977,987,989-1004,1015,1017-1018,1023-1027,1031,1037-1038,1049-1063,1104-1106,1109-1114,1127,1129,1131-1135,1137,1142-1146,1148-1150,1152,1157,1160-1163,1167,1169,1171-1184,1194-1196,1248,1332,1352,1396,1401-1403,1412,1416-1417,1425-1434,1544,1550-1553,1573,1575,1579,1581-1582,1586-1588,1616-1618
+swift/Sources/ChatporteurCore/Cache/LFRUExpertCache.swift
+  s_e860f4d56bce51::t_7b66c81051cabd 26-33,94-116,183-185,209-232,254-255,272-273,278-279,282-301,321-327,330-331,333-342,344-345,347-348,350-356,359-360,362-363,367-378,380-384,386,389,392-393,399-406,413-414,416-417,429-568
+swift/Sources/ChatporteurCore/Cache/SelfSpecPrefetcher.swift
+  s_e860f4d56bce51::t_3e9248dec1a18a 1-24,26-36,38-42,44-93,95-97,99-102,104-107,109-111,113-116,118-120,123-126,128-140,142-154,157-169,171-177,180-209,212-218,221-227,229-243,245-253,255-258,260-279,282-284,286-305,307-309,311-319,322-396,398-414,416-417,420
+swift/Sources/ChatporteurCore/IO/PackedExpertsLayout.swift
+  s_e860f4d56bce51::t_37b8377b9224fb 13-18,137-141,154-160,240-271,500-504,525-531,540-558
+swift/Sources/ChatporteurCore/Model/Generation.swift
+  s_7a03de4088adbc::t_4d8dbfa3cba240 5,8-15,20-22,32-34,57-59,73-75,99-135,140-141,144-175,178,180-183,218-231,246-247,253-255,263-265,269-270,272-273,277,309-359,361-392,395-400,403-405,408,418-427,435-463
+swift/Sources/ChatporteurCore/Model/MistralEngine.swift
+  s_7a03de4088adbc::t_bbb263d2bbd84a 6,109,114,121,126,153-207,280,284,286,327,333,339-341,344-360,368-372,383-390,393-396,403-410,413-414,422,484-489,497,499-501,510-511,517,527-530,541-544,547-549,554-563,633,663-665,684,709-713,724-725,740,743-744,746-750,785-787,797,799-811,817-884,937-998,1079-1082,1087-1089,1099,1108,1127,1137-1138,1146-1147,1154-1155,1168-1170,1175-1176,1182,1188-1192,1197-1198,1200,1222,1234-1235,1298-1315,1318-1319,1321-1322,1327-1338,1340,1348,1352,1364,1366-1369,1375,1377,1384-1386,1391,1393-1397,1400-1401,1411,1416-1418,1422,1428,1442,1444-1448,1451,1455,1458-1459,1466-1471,1489,1491-1494,1500,1502,1505-1506,1510,1512,1519,1526-1530,1535-1654,1660,1668,1671,1674-1677,1683,1690-1699,1707,1717-1718,1721-1724,1727-1734,1737-1739,1741-1747,1749-1751,1757-1758,1764-1765,1768-1784,1787-1792,1823,1827-1831,1834-1837,1895-1901,1916,1920-1927,1954,1956-1966,1969,1971-1990,1996,2001-2006,2041-2045,2052,2059-2061,2065,2068-2069,2079-2080,2104-2105,2188-2196,2199-2208,2214,2230-2231,2237-2276,2287-2290,2295-2299,2301,2367-2369,2375-2377,2388-2389,2394,2425-2426,2428-2429,2432,2434,2436-2442,2457-2463,2552,2557-2558,2571,2678,2680,2683,2724,2730-2736,2763,2766,2775-2777,2793,2796,2807-2808,2846,2851,2854-2855,2859,2868-2869,2875,2929,2932-2934,2938-2947,2950-2951,2955-2975,2985,2988-3008,3011,3014-3016,3025-3028,3030,3033-3059,3090,3138-3142,3159-3195,3201,3204-3205,3208,3213-3214,3219,3226-3251,3258-3259,3269-3273,3276-3277,3279-3302,3305-3306,3310,3315,3317,3321-3322,3326-3334,3337-3345,3351,3364-3366,3377-3391,3393-3437,3443-3458,3465,3468-3473,3481,3483,3486,3489,3491,3496-3857,3859-3864,3872-3873,3876-3877,3921,3923,4005-4008,4011-4012,4023-4025,4028-4031,4034-4038,4048-4050,4053,4060-4079,4083-4102,4104-4107,4109,4118-4139,4143-4157,4159-4199,4204-4206,4213,4220-4287,4298,4303-4307,4322-4332,4337-4348,4355-4359,4365-4366,4380,4385-4390
+swift/Sources/ChatporteurCore/Model/PromptSegment.swift
+  s_3ca28c817403d7::t_a408cbfcc3e93e 1-17
+swift/Sources/ChatporteurCore/Model/TekkenTokenizer.swift
+  s_3ca28c817403d7::t_33f85b7af0c1d2 15-46,56-71,74,76,79-85,89-91,102-111,132-135,268-270,281-282,308-325,432,435-442,447,450-453,456,458-465,467,473-485,493-531
+swift/Sources/ChatporteurCore/Model/ToolCalling.swift
+  s_3ca28c817403d7::t_3e7cdf3e2aa76d 407,416-417,420-440,467-474
+swift/Sources/ChatporteurCore/Model/VisionImage.swift
+  s_e860f4d56bce51::t_d1da95024ff92e 1-33,35,37-42,44-55,57-58,61-64,67,69-78,82-85,87-94,96,98-100,102-104,108-112,114-122,124-125,127-128,131-132,135-137,139,141-225,227-230,233-319,321-324,326-329,332,335-339,341,343-346,348,352-366,368-388,391,394-397,399-403,406,408-419,421-429,431,433,435-456,458-533,536-566,569-678,680-711,715-741,743
+swift/Sources/ChatporteurCore/Server/APIProtocol.swift
+  s_3ca28c817403d7::t_8c24ad320ab7c1 12-45,53-54,61-63,65-73,76-77,79-87,89-93,97,125-134,169,182-243,285-299,303-320,324,355-362,366-380,403-404,411,419-421,503-504,511-512,522-581,592-596,598,613-615,624-625,627-632,636-652,679-690,727-728,730-733
+swift/Sources/ChatporteurCore/Server/LocalHTTPServer.swift
+  s_3ca28c817403d7::t_89b93799f31c10 21-22,26,30,75-79,99-123,125-126,176-181,183,205,215-232,237,242,247,284-342,565-577,610-611,639,641,649-656,678-684,687-689,693-698,701-703,717,719,744,747-755,757,760-765,768-770,776,778,781,783,786,802-803
+swift/Sources/ChatporteurCore/Server/StopSequenceFilter.swift
+  s_3ca28c817403d7::t_b19d99f48c618a 1-48
+swift/Tests/ChatporteurAppTests/APIRequestHandlingTests.swift
+  s_3ca28c817403d7::t_e0b64e556fe650 1-18,21-25,27,29-31,34-40,42-52,54-58,61-70,72-74,77,79-85,87-94,97-121,124-157,160-165,167-179,182-193,195-197,199-202,204-213,215-217,219-230
+swift/Tests/ChatporteurAppTests/AppStateOffloadTests.swift
+  s_7a03de4088adbc::t_2c45146851c26e 2,182,191-202,242-304
+swift/Tests/ChatporteurAppTests/LocalHTTPServerTests.swift
+  s_3ca28c817403d7::t_9889b24396be0e 9,59,139-280
+swift/Tests/ChatporteurAppTests/ModelDownloadTests.swift
+  s_fa6a985b862b46::t_9ce7bcdeb38c44 90-92,115,178-179,201-328
+swift/Tests/ChatporteurAppTests/NVMeStreamingAppTests.swift
+  s_e860f4d56bce51::t_4436a195ea7261 94-111,143-146,149,170,174-195
+swift/Tests/ChatporteurAppTests/PromptSegmentTests.swift
+  s_3ca28c817403d7::t_6e6f3528260ec3 1-3,5-9,11-13,16,18-19,21-24,27-32,34-44,46-51,54-61,63-78
+swift/Tests/ChatporteurAppTests/ServerProtocolTests.swift
+  s_fa6a985b862b46::t_6f47f27671dbd6 185-186,193-213
+swift/Tests/ChatporteurAppTests/ToolCallProtocolTests.swift
+  s_fa6a985b862b46::t_80f9490afdeaef 168,174,178
+swift/Tests/ChatporteurAppTests/VisionAppTests.swift
+  s_e860f4d56bce51::t_cfadb2f7fbc4a2 1-44,46-47,49-52,54-57,60-62,64-87,89-100,102-109,111-113,115-133,136-140,142-144,146-149,151-152,154-156,159-190,193-210,213-235,237-239,242-298
+swift/Tests/ChatporteurCoreTests/CancellationTests.swift
+  s_3ca28c817403d7::t_1d2d531a12f6da 1-55
+swift/Tests/ChatporteurCoreTests/FlashOqh2Tests.swift
+  s_7a03de4088adbc::t_c4203d68a9900c 233-263,279,285-286,290-291,668-718,786-917
+swift/Tests/ChatporteurCoreTests/FlashRoutingTests.swift
+  s_7a03de4088adbc::t_bfab8526d223a1 1-29,31-40,42-51,54-60,62-63,66-100,102-141,143-180
+swift/Tests/ChatporteurCoreTests/HotSessionTests.swift
+  s_7a03de4088adbc::t_6f074d97efa972 221-257
+swift/Tests/ChatporteurCoreTests/IOTests.swift
+  s_e860f4d56bce51::t_6569dc608de3c1 347-502
+swift/Tests/ChatporteurCoreTests/ModelTests.swift
+  s_e860f4d56bce51::t_fd8e86c70d460a 323,328-434
+swift/Tests/ChatporteurCoreTests/NVMeStreamingTests.swift
+  s_fa6a985b862b46::t_6370f6861d7d18 149-157,215-219,230-241
+swift/Tests/ChatporteurCoreTests/PrefixStateProfileTests.swift
+  s_fa6a985b862b46::t_f41aba858431bd 1-37
+swift/Tests/ChatporteurCoreTests/TelemetryMetricsTests.swift
+  s_fa6a985b862b46::t_ec4c031365e6b9 1-36
+swift/Tests/ChatporteurCoreTests/TestSupport.swift
+  s_7a03de4088adbc::t_b9a2fbf37f16e7 106-123
+swift/Tests/ChatporteurCoreTests/ToolCallingTests.swift
+  s_3ca28c817403d7::t_4d1a71a0c0411d 54
+swift/Tests/ChatporteurCoreTests/VisionTests.swift
+  s_e860f4d56bce51::t_67c37bd1b64397 1-29,31-32,34-60,62-120,122-151,153-189,191-195,197-239,241-349,352-376,378-475,478-522,525-569
+tests/test_longform_cases.py
+  s_7a03de4088adbc::t_f555c86c5afc72 1-5,7,9-18,20-109,111-122
+tests/test_quality.py
+  s_fa6a985b862b46::t_9b3d0d68a0868f 1-110
+tests/test_stream_pack_flash.py
+  s_fa6a985b862b46::t_e66c38cf0275f1 1-2,6,9-23,26-51
+tests/test_validation_cases.py
+  s_fa6a985b862b46::t_7d435bd38538c1 1-31
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e87b536f14ad96f1f4cd24811dab03b3be92cc1d",
+  "prompts": {},
+  "sessions": {
+    "s_3ca28c817403d7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "729746a8-9a20-4e5a-bead-28ff647116f8",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    },
+    "s_7a03de4088adbc": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "984bbea1-f042-4a52-9268-b9f09959ae78",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    },
+    "s_8988736ba7f6ef": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a299bd-a9bd-7913-b23a-a8d7e4e13402",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    },
+    "s_e860f4d56bce51": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "2fcd432e-a787-40a0-8d1c-25843bbab3a0",
+        "model": "unknown"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    },
+    "s_fa6a985b862b46": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a299a1-a0d3-7573-bbc3-18ab87b76986",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
