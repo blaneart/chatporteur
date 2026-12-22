@@ -80,9 +80,11 @@ curl -sS "$base/v1/messages" \
 ```
 
 The Swift server also implements `POST /v1/messages/count_tokens`. Both chat
-formats support streaming, tool-call messages, and image inputs on Nano (OpenAI
-`image_url` data URIs or public `http(s)` URLs, and Anthropic `image` `base64`
-or `url` blocks; Flash is text-only and returns HTTP 400 for image requests).
+formats support streaming, tool-call messages, and image inputs when vision
+weights are present (included on Nano; optional 3.16 GiB sidecar on Flash via
+`scripts/download_flash_vision.py` — OpenAI `image_url` data URIs or public
+`http(s)` URLs, and Anthropic `image` `base64` or `url` blocks; text-only
+checkpoints without vision weights return HTTP 400 for image requests).
 Images over 20 MB, 100 megapixels or 32,768 pixels per side are rejected. A
 client decides which tools to run and sends back the results. See the
 [wire formats](../swift/Sources/ChatporteurCore/Server/APIProtocol.swift)

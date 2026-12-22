@@ -73,7 +73,10 @@ struct ChatporteurApp: App {
             CommandMenu("Chat") {
                 Button("Attach Image…") { ImageAttachmentActions.pickImages(into: state) }
                     .keyboardShortcut("a", modifiers: [.command, .shift])
-                    .disabled(!state.supportsVision || state.isGenerating)
+                    .disabled(state.isGenerating)
+                Button("Paste Image") { ImageAttachmentActions.pasteImageIfPresent(into: state, explicit: true) }
+                    .keyboardShortcut("v", modifiers: [.command, .option])
+                    .disabled(state.isGenerating)
                 Divider()
                 Button("Stop Generation") { state.stop() }
                     .keyboardShortcut(".", modifiers: .command)

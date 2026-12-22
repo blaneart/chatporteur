@@ -402,7 +402,8 @@ public struct MistralModelConfig: Codable, Sendable, Equatable {
     public var mqaQSize: Int { numAttentionHeads * headDim }
     public var mqaQKVSize: Int { mqaQSize + numKeyValueHeads * (headDim + vHeadDim) }
 
-    /// Exact FP32 KV + DSA-indexer + `idxScores` scratch bytes pre-allocated by `MistralEngine` for `maxContext`.
+    /// Exact FP32 KV + DSA-indexer + `idxScores` scratch bytes `MistralEngine` uses once `maxContext` tokens are filled.
+    /// The caches grow in `contextGrowthStep` steps, so shorter conversations use less.
     public func kvCacheBytes(maxContext: Int, includeMTP: Bool = true, maxRows: Int = 32) -> Int {
         let mqaSpecs = layerSpecs.filter { !$0.isLinear }
         var kvFloats = mqaSpecs.count * (headDim + vHeadDim)
@@ -417,6 +418,8 @@ public struct MistralModelConfig: Codable, Sendable, Equatable {
     // MARK: Loading
 
     /// Parse a `config.json` (HF nested `text_config`, or flat) including quantization & vision metadata.
+    /// Also checks for a sidecar `vision_config.json` when `config.json` omits `vision_config`
+    /// (e.g. Flash 422B with official Pixtral vision weights attached via `vision.safetensors`).
     public static func load(path: String) throws -> MistralModelConfig {
         var file = path
         var dir = (path as NSString).deletingLastPathComponent
@@ -427,10 +430,58 @@ public struct MistralModelConfig: Codable, Sendable, Equatable {
         }
         let data = try Data(contentsOf: URL(fileURLWithPath: file))
         var cfg = try parse(data: data)
+        if cfg.vision == nil {
+            let sidecar = (dir as NSString).appendingPathComponent("vision_config.json")
+            if let sData = try? Data(contentsOf: URL(fileURLWithPath: sidecar)),
+               let sObj = try? JSONSerialization.jsonObject(with: sData) as? [String: Any] {
+                try applyVisionMetadata(from: sObj, to: &cfg)
+            }
+        }
         if let vc = cfg.vision {
             cfg.visionPreprocess = VisionPreprocessConfig.load(from: dir, defaultLongestEdge: vc.imageSize)
         }
         return cfg
+    }
+
+    /// Fast filesystem check for whether a checkpoint directory has vision config + weights available.
+    public static func directorySupportsVision(_ directory: String) -> Bool {
+        let dir = directory.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !dir.isEmpty else { return false }
+        let fm = FileManager.default
+        let sidecarCfg = (dir as NSString).appendingPathComponent("vision_config.json")
+        let sidecarWeights = (dir as NSString).appendingPathComponent("vision.safetensors")
+        if fm.fileExists(atPath: sidecarCfg), fm.fileExists(atPath: sidecarWeights) {
+            return true
+        }
+        let cfgPath = (dir as NSString).appendingPathComponent("config.json")
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: cfgPath)),
+              let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return false
+        }
+        return raw["vision_config"] is [String: Any] || raw["vision_encoder"] is [String: Any]
+    }
+
+    private static func applyVisionMetadata(from raw: [String: Any], to cfg: inout MistralModelConfig) throws {
+        if let vObj = (raw["vision_config"] as? [String: Any]) ?? (raw["vision_encoder"] as? [String: Any]) {
+            let vData = try JSONSerialization.data(withJSONObject: vObj)
+            let vc = try JSONDecoder().decode(VisionConfig.self, from: vData)
+            cfg.vision = vc
+            cfg.visionPreprocess = VisionPreprocessConfig(longestEdge: vc.imageSize)
+            if let sms = vObj["spatial_merge_size"] as? Int, sms > 0 { cfg.spatialMergeSize = sms }
+            if let idx = (vObj["image_token_index"] as? Int) ?? (vObj["image_token_id"] as? Int) { cfg.imageTokenId = idx }
+            if let brk = vObj["image_break_token_id"] as? Int { cfg.imageBreakTokenId = brk }
+            if let end = vObj["image_end_token_id"] as? Int { cfg.imageEndTokenId = end }
+            if let tanhApprox = vObj["projector_gelu_tanh_approximate"] as? Bool { cfg.projectorGeluTanhApproximate = tanhApprox }
+            if let preNorm = vObj["add_pre_mm_projector_layer_norm"] as? Bool { cfg.addPreMMProjectorLayerNorm = preNorm }
+            if let bias = (vObj["adapter_bias"] as? Bool) ?? (vObj["multimodal_projector_bias"] as? Bool) { cfg.adapterBias = bias }
+        }
+        if let sms = raw["spatial_merge_size"] as? Int, sms > 0 { cfg.spatialMergeSize = sms }
+        if let idx = (raw["image_token_index"] as? Int) ?? (raw["image_token_id"] as? Int) { cfg.imageTokenId = idx }
+        if let brk = raw["image_break_token_id"] as? Int { cfg.imageBreakTokenId = brk }
+        if let end = raw["image_end_token_id"] as? Int { cfg.imageEndTokenId = end }
+        if let tanhApprox = raw["projector_gelu_tanh_approximate"] as? Bool { cfg.projectorGeluTanhApproximate = tanhApprox }
+        if let preNorm = raw["add_pre_mm_projector_layer_norm"] as? Bool { cfg.addPreMMProjectorLayerNorm = preNorm }
+        if let bias = (raw["adapter_bias"] as? Bool) ?? (raw["multimodal_projector_bias"] as? Bool) { cfg.adapterBias = bias }
     }
 
     public static func parse(data: Data) throws -> MistralModelConfig {
@@ -441,19 +492,7 @@ public struct MistralModelConfig: Codable, Sendable, Equatable {
         let textData = try JSONSerialization.data(withJSONObject: textObj)
         var cfg = try JSONDecoder().decode(MistralModelConfig.self, from: textData)
         if let eos = raw["eos_token_id"] as? Int { cfg.eosTokenId = eos }
-        if let vObj = raw["vision_config"] as? [String: Any] {
-            let vData = try JSONSerialization.data(withJSONObject: vObj)
-            let vc = try JSONDecoder().decode(VisionConfig.self, from: vData)
-            cfg.vision = vc
-            cfg.visionPreprocess = VisionPreprocessConfig(longestEdge: vc.imageSize)
-        }
-        if let sms = raw["spatial_merge_size"] as? Int, sms > 0 { cfg.spatialMergeSize = sms }
-        if let idx = (raw["image_token_index"] as? Int) ?? (raw["image_token_id"] as? Int) { cfg.imageTokenId = idx }
-        if let brk = raw["image_break_token_id"] as? Int { cfg.imageBreakTokenId = brk }
-        if let end = raw["image_end_token_id"] as? Int { cfg.imageEndTokenId = end }
-        if let tanhApprox = raw["projector_gelu_tanh_approximate"] as? Bool { cfg.projectorGeluTanhApproximate = tanhApprox }
-        if let preNorm = raw["add_pre_mm_projector_layer_norm"] as? Bool { cfg.addPreMMProjectorLayerNorm = preNorm }
-        if let bias = (raw["adapter_bias"] as? Bool) ?? (raw["multimodal_projector_bias"] as? Bool) { cfg.adapterBias = bias }
+        try applyVisionMetadata(from: raw, to: &cfg)
         if let q = (raw["quantization"] as? [String: Any]) ?? (raw["quantization_config"] as? [String: Any]) {
             if let b = q["bits"] as? Int {
                 cfg.defaultQuant = QuantSpec(bits: b, groupSize: q["group_size"] as? Int ?? 64, mode: q["mode"] as? String ?? "affine")

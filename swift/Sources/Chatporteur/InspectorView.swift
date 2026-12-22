@@ -174,7 +174,7 @@ struct TelemetrySection: View {
                 // phys_footprint omits file-backed zero-copy mmap weights; Metal's allocation count does not.
                 HUDMetricView(title: "GPU Allocated", value: Format.num(state.gpuAllocatedGiB, 2), unit: "GiB",
                               footnote: "Metal buffers incl. mmap")
-                let activeCtx = state.isDemoLoaded ? 2048 : (state.loadedConfiguration?.maxContext ?? state.maxContext)
+                let activeCtx = state.activeContextLimit
                 HUDMetricView(title: "Context", value: m.map { "\($0.promptTokens + $0.generatedTokens)" } ?? "—",
                               unit: "tok", footnote: "of \(Format.contextTokens(activeCtx)) (prompt + gen)")
                 HUDMetricView(title: "Prefix Cache", value: m.map { "\($0.cachedPrefixTokens ?? 0)" } ?? "—", unit: "tok",

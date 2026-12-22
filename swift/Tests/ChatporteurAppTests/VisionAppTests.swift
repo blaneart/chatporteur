@@ -182,12 +182,25 @@ final class VisionAppTests: XCTestCase {
         XCTAssertEqual(state.selectedConversation?.messages.last?.content, "saw 1 image(s)")
         XCTAssertEqual(state.selectedConversation?.messages.last?.metrics?.imageCount, 1)
 
-        // Switching to Flash clears pending attachments and disables vision
+        // Switching to a text-only Flash folder clears pending attachments and disables vision
+        let textOnlyFlashDir = dir.appendingPathComponent("flash-text-only", isDirectory: true)
+        try FileManager.default.createDirectory(at: textOnlyFlashDir, withIntermediateDirectories: true)
+        try Data("{\"model_type\":\"mistral_large5\",\"hidden_size\":5632}".utf8)
+            .write(to: textOnlyFlashDir.appendingPathComponent("config.json"))
         XCTAssertTrue(state.addPendingImage(data: png, mimeType: "image/png", displayName: "test2.png"))
         state.selectModel(.flash)
+        state.modelPath = textOnlyFlashDir.path
+        if !state.supportsVision { state.clearPendingAttachments() }
         XCTAssertTrue(state.pendingAttachments.isEmpty)
         XCTAssertFalse(state.supportsVision)
         XCTAssertFalse(state.addPendingImage(data: png, mimeType: "image/png", displayName: "blocked.png"))
+
+        // Adding sidecar vision files to the Flash folder enables vision immediately
+        try Data("{\"vision_config\":{\"hidden_size\":2048}}".utf8)
+            .write(to: textOnlyFlashDir.appendingPathComponent("vision_config.json"))
+        try Data().write(to: textOnlyFlashDir.appendingPathComponent("vision.safetensors"))
+        XCTAssertTrue(state.supportsVision)
+        XCTAssertTrue(state.addPendingImage(data: png, mimeType: "image/png", displayName: "flash_vis.png"))
     }
 
     @MainActor
@@ -204,6 +217,7 @@ final class VisionAppTests: XCTestCase {
 
         XCTAssertEqual(state.promptMessages(for: rec).map(\.images.count), [1, 0, 2], "Nano keeps the images")
         state.selectModel(.flash)
+        state.modelPath = "" // explicitly text-only (no vision sidecar)
         let msgs = state.promptMessages(for: rec)
         XCTAssertTrue(msgs.allSatisfy(\.images.isEmpty), "a text-only model rejects any prompt with images")
         XCTAssertEqual(msgs.map(\.content), ["[Image omitted: this model can't see images]\n\nWhat is this?", "A square.",

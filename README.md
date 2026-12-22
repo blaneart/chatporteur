@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Run Mistral 5 Nano (95B) and Flash (422B) on a 48 GB Mac.</strong><br>
-  A native Mac app, CLI and local API built in Swift and Metal, with Pixtral vision on Nano.
+  A native Mac app, CLI and local API built in Swift and Metal, with Pixtral vision on Nano and Flash.
 </p>
 
 <p align="center">
@@ -242,6 +242,8 @@ uvx --from huggingface-hub hf download dsif2012/NemoChonk-Nano-95B-A7B-Preview-o
   --revision 580a22731cc70e0076251d57ccf13ba14d648d85 --local-dir models/nemochonk-flash-oqh2
 uv run --no-project --with numpy --with huggingface-hub python scripts/stream_pack_flash_oqh2.py \
   --out models/nemochonk-flash-oqh2
+# Optional: attach the official 3.16 GiB Pixtral vision weights from mistralai/NemoChonk-Flash-422B-A24B-Preview
+python3 scripts/download_flash_vision.py --out models/nemochonk-flash-oqh2
 ```
 
 </details>
@@ -270,7 +272,9 @@ let the model reason before it answers.
 ## Scope and license
 
 Chatporteur is an independent project. The native Swift app, CLI and local API
-run both models, with on-demand Pixtral vision support on Nano (Flash is text-only).
+run both models, with on-demand Pixtral vision streaming on Nano and (with the
+official sidecar `vision.safetensors` installed via `scripts/download_flash_vision.py`)
+on Flash.
 
 Chatporteur's source code is licensed under [Apache-2.0](LICENSE). Model
 weights are downloaded separately. See the

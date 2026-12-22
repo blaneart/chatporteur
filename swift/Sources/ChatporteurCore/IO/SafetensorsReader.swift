@@ -232,6 +232,31 @@ public final class SafetensorsReader: @unchecked Sendable {
             }
             if used { shards[shardName] = shard }
         }
+        // Optional sidecar `vision.safetensors` (e.g. official Flash 422B vision weights attached alongside
+        // a text-only quantized checkpoint). Parsed for header offsets only and unmapped immediately (zero idle RAM).
+        if isDir.boolValue && skipVision && visionTensors.isEmpty {
+            let sidecar = (path as NSString).appendingPathComponent("vision.safetensors")
+            if FileManager.default.fileExists(atPath: sidecar), !files.contains(sidecar) {
+                let shard = try MappedShard(path: sidecar)
+                let header = try shard.headerJSON()
+                let shardName = "vision.safetensors"
+                for (rawName, value) in header {
+                    if rawName == "__metadata__" { continue }
+                    guard Self.visionPrefixes.contains(where: { rawName.hasPrefix($0) }),
+                          let d = value as? [String: Any], let dt = d["dtype"] as? String,
+                          let shape = d["shape"] as? [Int], let offs = d["data_offsets"] as? [Int], offs.count == 2,
+                          let dtype = TensorDType(rawValue: dt) else { continue }
+                    let vInfo = TensorInfo(name: rawName, dtype: dtype, shape: shape, shard: shardName,
+                                           fileOffset: shard.dataStart + offs[0], byteCount: offs[1] - offs[0])
+                    if vInfo.fileOffset + vInfo.byteCount <= shard.fileLength {
+                        skippedTensorCount += 1
+                        skippedBytes += vInfo.byteCount
+                        visionTensors[rawName] = vInfo
+                        visionShardPaths[shardName] = sidecar
+                    }
+                }
+            }
+        }
         metadata = meta
     }
 

@@ -35,6 +35,107 @@ public struct PendingImageAttachment: Sendable, Equatable, Identifiable {
     }
 }
 
+/// Live context window occupancy for the active conversation and unsent composer draft.
+public struct ContextWindowUsage: Sendable, Equatable {
+    /// Tokens occupied by the active conversation (live prompt + generated while streaming, or retained history when idle).
+    public var conversationTokens: Int
+    /// Tokens in the unsent composer draft (text + pending image attachments + prompt framing).
+    public var draftTokens: Int
+    /// Active KV-cache context window capacity (`2048` in demo mode, `loadedConfiguration?.maxContext` when loaded, else `maxContext`).
+    public var limitTokens: Int
+    /// Peak KV-cache tokens used during the most recent finished turn (`promptTokens + generatedTokens`, including `[THINK]` trace).
+    public var lastTurnPeakTokens: Int?
+    /// True when counts come from the loaded `TekkenTokenizer` or backend `TurnMetrics` rather than offline estimation.
+    public var isExact: Bool
+
+    public init(conversationTokens: Int = 0, draftTokens: Int = 0, limitTokens: Int = 32_768,
+                lastTurnPeakTokens: Int? = nil, isExact: Bool = false) {
+        self.conversationTokens = max(0, conversationTokens)
+        self.draftTokens = max(0, draftTokens)
+        self.limitTokens = max(1, limitTokens)
+        self.lastTurnPeakTokens = lastTurnPeakTokens
+        self.isExact = isExact
+    }
+
+    public var usedTokens: Int { conversationTokens + draftTokens }
+    public var remainingTokens: Int { max(0, limitTokens - usedTokens) }
+    public var fraction: Double { limitTokens > 0 ? Double(usedTokens) / Double(limitTokens) : 0 }
+    public var clampedFraction: Double { min(max(fraction, 0), 1) }
+    public var isOverflow: Bool { limitTokens > 0 && usedTokens >= limitTokens }
+}
+
+/// Memoizes per-message and draft token counts on `@MainActor` without triggering `@Observable` mutations.
+@MainActor
+private final class TokenCountCache {
+    private weak var lastTokenizer: TekkenTokenizer?
+    private var messageCache: [UUID: (utf8Count: Int, tokens: Int)] = [:]
+    private var systemCache: (text: String, tokens: Int)?
+    private var draftCache: (text: String, tokens: Int)?
+    private var settingsCache: [ReasoningEffortLevel: Int] = [:]
+    private var controlCounts: (bos: Int, eos: Int, sysWrap: Int, instWrap: Int, thinkWrap: Int) = (1, 1, 2, 2, 2)
+
+    func sync(tokenizer: TekkenTokenizer?) {
+        guard lastTokenizer !== tokenizer else { return }
+        lastTokenizer = tokenizer
+        messageCache.removeAll(keepingCapacity: true)
+        systemCache = nil
+        draftCache = nil
+        settingsCache.removeAll(keepingCapacity: true)
+        if let t = tokenizer {
+            controlCounts = (
+                bos: t.encode(t.bosToken).count,
+                eos: t.encode(t.eosToken).count,
+                sysWrap: t.encode("[SYSTEM_PROMPT]").count + t.encode("[/SYSTEM_PROMPT]").count,
+                instWrap: t.encode("[INST]").count + t.encode("[/INST]").count,
+                thinkWrap: t.encode("[THINK]").count + t.encode("[/THINK]").count
+            )
+        } else {
+            controlCounts = (1, 1, 2, 2, 2)
+        }
+    }
+
+    var controls: (bos: Int, eos: Int, sysWrap: Int, instWrap: Int, thinkWrap: Int) { controlCounts }
+
+    func modelSettingsTokens(effort: ReasoningEffortLevel, tokenizer: TekkenTokenizer?) -> Int {
+        if let hit = settingsCache[effort] { return hit }
+        let tag = "[MODEL_SETTINGS]{\"reasoning_effort\": \"\(effort.templateValue)\"}[/MODEL_SETTINGS]"
+        let n = tokenizer?.encode(tag).count ?? 10
+        settingsCache[effort] = n
+        return n
+    }
+
+    func messageTokens(id: UUID, text: String, tokenizer: TekkenTokenizer?) -> Int {
+        guard !text.isEmpty else { return 0 }
+        if let hit = messageCache[id], hit.utf8Count == text.utf8.count { return hit.tokens }
+        let n = countText(text, tokenizer: tokenizer)
+        if messageCache.count > 4096 { messageCache.removeAll(keepingCapacity: true) }
+        messageCache[id] = (text.utf8.count, n)
+        return n
+    }
+
+    func systemTokens(_ text: String, tokenizer: TekkenTokenizer?) -> Int {
+        guard !text.isEmpty else { return 0 }
+        if let hit = systemCache, hit.text == text { return hit.tokens }
+        let n = countText(text, tokenizer: tokenizer)
+        systemCache = (text, n)
+        return n
+    }
+
+    func draftTokens(_ text: String, tokenizer: TekkenTokenizer?) -> Int {
+        guard !text.isEmpty else { return 0 }
+        if let hit = draftCache, hit.text == text { return hit.tokens }
+        let n = countText(text, tokenizer: tokenizer)
+        draftCache = (text, n)
+        return n
+    }
+
+    func countText(_ text: String, tokenizer: TekkenTokenizer?) -> Int {
+        guard !text.isEmpty else { return 0 }
+        if let tokenizer { return tokenizer.encodeText(text).count }
+        return max(1, Int((Double(text.utf8.count) / 3.8).rounded()))
+    }
+}
+
 public struct StarterPrompt: Identifiable, Sendable, Equatable {
     public var id: String { title }
     public var category: String
@@ -288,6 +389,7 @@ public final class AppState {
     private var statusGeneration = 0
     private var packCancel: PackCancelFlag?
     private var packTask: Task<Void, Never>?
+    @ObservationIgnored private let tokenCache = TokenCountCache()
 
     /// Configuration the active model was loaded with (nil when nothing is loaded/loading).
     public private(set) var loadedConfiguration: BackendConfiguration?
@@ -342,6 +444,198 @@ public final class AppState {
 
     public var isDemoLoaded: Bool { loadState.info?.isDemo == true }
 
+    /// Active KV-cache context window capacity in tokens (`2048` in synthetic demo mode).
+    public var activeContextLimit: Int {
+        if isDemoLoaded { return 2048 }
+        if loadState.isReady || loadState.isLoading, let loaded = loadedConfiguration {
+            return loaded.maxContext
+        }
+        return nativeDemoMode ? 2048 : maxContext
+    }
+
+    /// Live context window usage for the selected conversation and unsent composer draft.
+    public var contextUsage: ContextWindowUsage {
+        computeContextUsage(tokenizer: attachedEngine?.engine.tokenizer,
+                            config: attachedEngine?.engine.config)
+    }
+
+    func computeContextUsage(tokenizer: TekkenTokenizer?, config: MistralModelConfig?) -> ContextWindowUsage {
+        tokenCache.sync(tokenizer: tokenizer)
+        let limit = activeContextLimit
+        let ctl = tokenCache.controls
+        let vision = supportsVision
+        let patchSize = config?.vision?.patchSize ?? 14
+        let mergeSize = config?.spatialMergeSize ?? 2
+        let longestEdge = config?.visionPreprocess.longestEdge ?? config?.vision?.imageSize ?? 1540
+
+        func imageTokens(width: Int, height: Int) -> Int {
+            let g = PixtralImageProcessor.targetGrid(width: max(1, width), height: max(1, height),
+                                                     patchSize: patchSize, spatialMergeSize: mergeSize,
+                                                     longestEdge: longestEdge)
+            return g.mergedH * (g.mergedW + 1)
+        }
+
+        func userTurnTokens(id: UUID?, content: String, attachments: [(width: Int, height: Int)], isDraft: Bool) -> Int {
+            var n = ctl.instWrap
+            if !vision && !attachments.isEmpty {
+                let count = attachments.count
+                let note = count == 1 ? "[Image omitted: this model can't see images]"
+                                      : "[\(count) images omitted: this model can't see images]"
+                let effective = content.isEmpty ? note : note + "\n\n" + content
+                n += tokenCache.countText(effective, tokenizer: tokenizer)
+            } else {
+                if vision {
+                    for a in attachments { n += imageTokens(width: a.width, height: a.height) }
+                }
+                if isDraft {
+                    n += tokenCache.draftTokens(content, tokenizer: tokenizer)
+                } else if let id {
+                    n += tokenCache.messageTokens(id: id, text: content, tokenizer: tokenizer)
+                } else {
+                    n += tokenCache.countText(content, tokenizer: tokenizer)
+                }
+            }
+            return n
+        }
+
+        let rec = selectedConversation
+        let messages = rec?.messages ?? []
+        let sys = systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let lastTurnPeak: Int? = messages.reversed().compactMap { msg -> Int? in
+            guard msg.role == .assistant, msg.id != streamingMessageID, let m = msg.metrics else { return nil }
+            let total = m.promptTokens + m.generatedTokens
+            return total > 0 ? total : nil
+        }.first
+
+        func countRetainedHistory(includeStreamingAssistant: Bool) -> (tokens: Int, hasUser: Bool) {
+            var total = 0
+            var hasAnySegment = false
+            var hasUser = false
+
+            if !sys.isEmpty {
+                hasAnySegment = true
+                total += ctl.sysWrap + tokenCache.systemTokens(sys, tokenizer: tokenizer)
+            }
+
+            for msg in messages where msg.role != .system {
+                switch msg.role {
+                case .user:
+                    hasAnySegment = true
+                    if !hasUser {
+                        total += tokenCache.modelSettingsTokens(effort: reasoningEffort, tokenizer: tokenizer)
+                        hasUser = true
+                    }
+                    let imgs = msg.attachments.map { ($0.width, $0.height) }
+                    total += userTurnTokens(id: msg.id, content: msg.content, attachments: imgs, isDraft: false)
+                case .assistant:
+                    if msg.id == streamingMessageID {
+                        guard includeStreamingAssistant, (!msg.reasoning.isEmpty || !msg.content.isEmpty) else { continue }
+                        hasAnySegment = true
+                        if !msg.reasoning.isEmpty {
+                            total += ctl.thinkWrap + tokenCache.countText(msg.reasoning, tokenizer: tokenizer)
+                        }
+                        total += tokenCache.countText(msg.content, tokenizer: tokenizer)
+                    } else {
+                        guard !msg.content.isEmpty else { continue }
+                        hasAnySegment = true
+                        total += tokenCache.messageTokens(id: msg.id, text: msg.content, tokenizer: tokenizer) + ctl.eos
+                    }
+                case .system:
+                    break
+                }
+            }
+
+            if hasAnySegment { total += ctl.bos }
+            return (total, hasUser)
+        }
+
+        let conversationTokens: Int
+        let hasUserInHistory: Bool
+        let exactConversation: Bool
+
+        if isGenerating {
+            let base = countRetainedHistory(includeStreamingAssistant: false)
+            hasUserInHistory = base.hasUser
+            if let m = liveMetrics, m.promptTokens + m.generatedTokens > 0 {
+                if m.promptTokens > 0 {
+                    conversationTokens = m.promptTokens + m.generatedTokens
+                    exactConversation = true
+                } else {
+                    conversationTokens = base.tokens + m.generatedTokens
+                    exactConversation = false
+                }
+            } else {
+                conversationTokens = countRetainedHistory(includeStreamingAssistant: true).tokens
+                exactConversation = tokenizer != nil
+            }
+        } else if tokenizer != nil {
+            let counted = countRetainedHistory(includeStreamingAssistant: false)
+            conversationTokens = counted.tokens
+            hasUserInHistory = counted.hasUser
+            exactConversation = true
+        } else if let anchorIdx = messages.lastIndex(where: { $0.role == .assistant && ($0.metrics?.promptTokens ?? 0) > 0 }),
+                  let m = messages[anchorIdx].metrics {
+            let anchor = messages[anchorIdx]
+            let replyShare: Int
+            if anchor.content.isEmpty {
+                replyShare = 0
+            } else if anchor.reasoning.isEmpty {
+                replyShare = m.generatedTokens
+            } else {
+                let cBytes = anchor.content.utf8.count
+                let rBytes = anchor.reasoning.utf8.count
+                replyShare = max(1, Int((Double(m.generatedTokens) * Double(cBytes) / Double(max(1, cBytes + rBytes))).rounded()))
+            }
+            var total = m.promptTokens + replyShare
+            var hasUser = messages[...anchorIdx].contains { $0.role == .user }
+            if anchorIdx + 1 < messages.count {
+                for msg in messages[(anchorIdx + 1)...] where msg.role != .system {
+                    switch msg.role {
+                    case .user:
+                        if !hasUser {
+                            total += tokenCache.modelSettingsTokens(effort: reasoningEffort, tokenizer: nil)
+                            hasUser = true
+                        }
+                        let imgs = msg.attachments.map { ($0.width, $0.height) }
+                        total += userTurnTokens(id: msg.id, content: msg.content, attachments: imgs, isDraft: false)
+                    case .assistant where !msg.content.isEmpty:
+                        total += tokenCache.messageTokens(id: msg.id, text: msg.content, tokenizer: nil) + ctl.eos
+                    default:
+                        break
+                    }
+                }
+            }
+            conversationTokens = total
+            hasUserInHistory = hasUser
+            exactConversation = anchor.reasoning.isEmpty && anchorIdx == messages.count - 1
+        } else {
+            let counted = countRetainedHistory(includeStreamingAssistant: false)
+            conversationTokens = counted.tokens
+            hasUserInHistory = counted.hasUser
+            exactConversation = conversationTokens == 0
+        }
+
+        let draftText = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasDraft = !draftText.isEmpty || !pendingAttachments.isEmpty
+        var draftTokens = 0
+        if hasDraft {
+            if conversationTokens == 0 { draftTokens += ctl.bos }
+            if !hasUserInHistory {
+                draftTokens += tokenCache.modelSettingsTokens(effort: reasoningEffort, tokenizer: tokenizer)
+            }
+            let imgs = pendingAttachments.map { ($0.width, $0.height) }
+            draftTokens += userTurnTokens(id: nil, content: draftText, attachments: imgs, isDraft: true)
+        }
+        let exactDraft = !hasDraft || tokenizer != nil
+
+        return ContextWindowUsage(conversationTokens: conversationTokens,
+                                  draftTokens: draftTokens,
+                                  limitTokens: limit,
+                                  lastTurnPeakTokens: lastTurnPeak,
+                                  isExact: exactConversation && exactDraft)
+    }
+
     public var apiBaseURL: String? {
         apiServerStatus.port.map { "http://127.0.0.1:\($0)" }
     }
@@ -362,10 +656,19 @@ public final class AppState {
         return s.isEmpty ? "No model" : s
     }
 
-    /// True if the active (or selected) model supports Pixtral image inputs (Nano yes, Flash / demo no).
+    /// True if the active (or selected) model checkpoint has Pixtral vision weights available.
     public var supportsVision: Bool {
         if let info = loadState.info { return info.supportsVision }
-        return selectedModel == .nano && !nativeDemoMode
+        if nativeDemoMode { return false }
+        if !modelPath.isEmpty { return MistralModelConfig.directorySupportsVision(modelPath) }
+        return selectedModel == .nano
+    }
+
+    public var visionUnavailableMessage: String {
+        if selectedModel == .flash {
+            return "Flash vision weights aren't installed yet (run scripts/download_flash_vision.py) — or switch to Nano 95B."
+        }
+        return "The selected model does not have vision weights. Switch to Nano 95B or install Flash vision weights."
     }
 
     public var canSend: Bool {
@@ -383,7 +686,7 @@ public final class AppState {
     @discardableResult
     public func addPendingImage(data: Data, mimeType: String? = nil, displayName: String = "Image") -> Bool {
         guard supportsVision else {
-            errorBanner = "The selected model is text-only. Switch to Nano to send images."
+            errorBanner = visionUnavailableMessage
             return false
         }
         guard pendingAttachments.count < Self.maxAttachmentsPerMessage else {
@@ -409,12 +712,16 @@ public final class AppState {
 
     @discardableResult
     public func addPendingImage(url: URL) -> Bool {
+        guard supportsVision else {
+            errorBanner = visionUnavailableMessage
+            return false
+        }
         do {
             // Check the size first: any file can be dropped here, and reading a large video would fill memory.
-            let file = url.resolvingSymlinksInPath()
+            let file = ((url as NSURL).filePathURL ?? url).standardizedFileURL.resolvingSymlinksInPath()
             let info = try file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
             guard info.isRegularFile == true, let size = info.fileSize else {
-                errorBanner = "\(url.lastPathComponent) is not an image file."
+                errorBanner = "\(file.lastPathComponent) is not an image file."
                 return false
             }
             guard size <= ImageFetcher.maxImageBytes else {
@@ -422,8 +729,8 @@ public final class AppState {
                 return false
             }
             let data = try Data(contentsOf: file)
-            let mime = ImageInput.mimeType(forPathExtension: url.pathExtension)
-            return addPendingImage(data: data, mimeType: mime, displayName: url.lastPathComponent)
+            let mime = ImageInput.mimeType(forPathExtension: file.pathExtension)
+            return addPendingImage(data: data, mimeType: mime, displayName: file.lastPathComponent)
         } catch {
             errorBanner = "Could not read \(url.lastPathComponent): \(error.localizedDescription)"
             return false
@@ -587,22 +894,28 @@ public final class AppState {
             var pendingContent = ""
             var pendingMetrics: TurnMetrics?
             var lastFlush = Date.distantPast
+            var lastMetricsFlush = Date.distantPast
             var note: String?
             var finalMetrics: TurnMetrics?
 
             @MainActor func flush(_ force: Bool = false) {
                 guard let self else { return }
                 let now = Date()
-                guard force || now.timeIntervalSince(lastFlush) >= 1.0 / 30.0 else { return }
-                lastFlush = now
-                if !pendingReasoning.isEmpty || !pendingContent.isEmpty {
-                    self.mutateMessage(convID, msg.id) { m in
-                        m.reasoning += pendingReasoning
-                        m.content += pendingContent
+                if force || now.timeIntervalSince(lastFlush) >= 1.0 / 30.0 {
+                    lastFlush = now
+                    if !pendingReasoning.isEmpty || !pendingContent.isEmpty {
+                        self.mutateMessage(convID, msg.id) { m in
+                            m.reasoning += pendingReasoning
+                            m.content += pendingContent
+                        }
+                        pendingReasoning = ""; pendingContent = ""
                     }
-                    pendingReasoning = ""; pendingContent = ""
                 }
-                if let pm = pendingMetrics { self.liveMetrics = pm; pendingMetrics = nil }
+                if let pm = pendingMetrics, force || now.timeIntervalSince(lastMetricsFlush) >= 1.0 / 30.0 {
+                    lastMetricsFlush = now
+                    self.liveMetrics = pm
+                    pendingMetrics = nil
+                }
             }
 
             do {
@@ -663,13 +976,13 @@ public final class AppState {
         unload()
         liveMetrics = nil
         errorBanner = nil
-        if model != .nano { pendingAttachments = [] }
         packState = .idle
         packedCacheStatus = nil
         restoring = true
         selectedModel = model
         restoreModelSettings()
         restoring = false
+        if !supportsVision { pendingAttachments = [] }
         persist()
         refreshPackedCacheStatus()
     }
@@ -807,9 +1120,9 @@ public final class AppState {
                     await b.unload()
                     return
                 }
+                self.attachedEngine = engine
                 self.loadState = .ready(info)
                 self.streamingMetrics = info.streaming
-                self.attachedEngine = engine
                 self.syncAPIServer()
             } catch {
                 guard self.backend === b else { await b.unload(); return }

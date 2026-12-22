@@ -8972,10 +8972,10 @@ struct VisionSDPAParams {
     float scale;
 };
 
-// Bidirectional multi-head FlashAttention (online softmax, O(1) extra memory, exact FP32 accumulation).
-// Q, K, V, Out: [seq_len, n_heads * head_dim] FP32. Supports head_dim <= 128, multiple of 32.
-// Threadgroup: 256 threads (8 simdgroups = 8 query rows per TG) sharing BK=16 K/V rows in 16 KB threadgroup memory.
-// Grid: threadgroups (n_heads, (seq_len + 7) / 8, 1), threads (256, 1, 1).
+// Bidirectional multi-head FlashAttention-2 via Metal 3 AMX simdgroup_matrix (exact FP32 accumulation, O(1) extra memory).
+// Q, K, V, Out: [seq_len, n_heads * head_dim] FP32. Supports head_dim <= 128, multiple of 8.
+// Threadgroup: 128 threads (4 simdgroups = 32 query rows per TG) tiling BK=32 K/V rows in 21.5 KB threadgroup memory.
+// Grid: threadgroups (n_heads, (seq_len + 31) / 32, 1), threads (128, 1, 1).
 kernel void vision_sdpa_bidirectional(device const float* Q [[buffer(0)]],
                                       device const float* K [[buffer(1)]],
                                       device const float* V [[buffer(2)]],
@@ -8983,66 +8983,131 @@ kernel void vision_sdpa_bidirectional(device const float* Q [[buffer(0)]],
                                       constant VisionSDPAParams& p [[buffer(4)]],
                                       uint tid [[thread_index_in_threadgroup]],
                                       uint2 tgp [[threadgroup_position_in_grid]]) {
-    constexpr uint BK = 16u;
+    constexpr uint BQ = 32u;
+    constexpr uint BK = 32u;
+    constexpr uint KV_STRIDE = 132u;
+    constexpr uint S_STRIDE = 36u;
     const uint h = tgp.x;
     if (h >= p.n_heads) return;
     const uint D = p.head_dim;
-    const uint dpl = D >> 5;  // <= 4 floats per lane
+    const uint n_dtiles = D >> 3;  // <= 16 tiles of 8
     const uint stride = p.n_heads * D;
     const uint sg = tid >> 5;
     const uint lane = tid & 31u;
-    const uint q_row = tgp.y * 8u + sg;
-    const bool valid_q = q_row < p.seq_len;
+    const uint q_tg = tgp.y * BQ;
+    const uint q_sg = q_tg + sg * 8u;
 
-    float qv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    if (valid_q) {
-        const ulong q_base = ulong(q_row) * stride + ulong(h) * D;
-        for (uint c = 0; c < dpl; ++c) qv[c] = Q[q_base + lane + c * 32u];
+    const short qid = short(lane >> 2);
+    const uint fm = uint((qid & 4) + ((short(lane) >> 1) & 3));
+    const uint fn = uint(((qid & 2) << 1) + ((short(lane) & 1) << 1));
+
+    threadgroup float kv_sh[BK * KV_STRIDE];
+    threadgroup float s_sh[BQ * S_STRIDE];
+
+    // Stage Q [q_tg ..< q_tg + 32, h, 0..<D] into registers via kv_sh
+    const uint q_total = BQ * D;
+    for (uint idx = tid; idx < q_total; idx += 128u) {
+        const uint r = idx / D;
+        const uint c = idx - r * D;
+        const uint gr = q_tg + r;
+        kv_sh[r * KV_STRIDE + c] = (gr < p.seq_len) ? Q[ulong(gr) * stride + ulong(h) * D + c] : 0.0f;
     }
-    float m_val = -INFINITY;
-    float l_val = 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    threadgroup float k_sh[BK * 128u];
-    threadgroup float v_sh[BK * 128u];
+    simdgroup_matrix<float, 8, 8> q_reg[16];
+    simdgroup_matrix<float, 8, 8> o_reg[16];
+    for (uint d = 0; d < n_dtiles; ++d) {
+        simdgroup_load(q_reg[d], kv_sh + (sg * 8u) * KV_STRIDE + d * 8u, KV_STRIDE);
+        o_reg[d] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float m_row[8];
+    float l_row[8];
+    for (uint r = 0; r < 8u; ++r) { m_row[r] = -INFINITY; l_row[r] = 0.0f; }
+
+    threadgroup float* sg_s = s_sh + (sg * 8u) * S_STRIDE;
+    const uint kv_total = BK * D;
 
     for (uint k0 = 0; k0 < p.seq_len; k0 += BK) {
-        const uint tile = min(BK, p.seq_len - k0);
-        const uint total = tile * D;
-        for (uint idx = tid; idx < total; idx += 256u) {
+        // 1. Load K tile into kv_sh
+        for (uint idx = tid; idx < kv_total; idx += 128u) {
             const uint r = idx / D;
             const uint c = idx - r * D;
-            const ulong src = ulong(k0 + r) * stride + ulong(h) * D + c;
-            k_sh[idx] = K[src];
-            v_sh[idx] = V[src];
+            const uint gk = k0 + r;
+            kv_sh[r * KV_STRIDE + c] = (gk < p.seq_len) ? K[ulong(gk) * stride + ulong(h) * D + c] : 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (valid_q) {
-            for (uint j = 0; j < tile; ++j) {
-                const uint row_off = j * D + lane;
-                float dot = 0.0f;
-                for (uint c = 0; c < dpl; ++c) {
-                    dot = fma(qv[c], k_sh[row_off + c * 32u], dot);
-                }
-                dot = simd_sum(dot) * p.scale;
-                const float m_new = max(m_val, dot);
-                const float alpha = exp(m_val - m_new);
-                const float pv = exp(dot - m_new);
-                l_val = fma(l_val, alpha, pv);
-                for (uint c = 0; c < dpl; ++c) {
-                    acc[c] = fma(acc[c], alpha, pv * v_sh[row_off + c * 32u]);
-                }
-                m_val = m_new;
+        // 2. AMX S = Q_sg @ K_tile^T (8 x 32)
+        simdgroup_matrix<float, 8, 8> s_tiles[4];
+        for (uint j = 0; j < 4u; ++j) s_tiles[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        for (uint d = 0; d < n_dtiles; ++d) {
+            for (uint j = 0; j < 4u; ++j) {
+                simdgroup_matrix<float, 8, 8> k_mat;
+                simdgroup_load(k_mat, kv_sh + (j * 8u) * KV_STRIDE + d * 8u, KV_STRIDE, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(s_tiles[j], q_reg[d], k_mat, s_tiles[j]);
+            }
+        }
+        for (uint j = 0; j < 4u; ++j) {
+            simdgroup_store(s_tiles[j], sg_s + j * 8u, S_STRIDE);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 3. 32-lane parallel online softmax over the 8 query rows
+        float alpha_row[8];
+        const bool valid_k = (k0 + lane) < p.seq_len;
+        for (uint r = 0; r < 8u; ++r) {
+            const float score = valid_k ? (sg_s[r * S_STRIDE + lane] * p.scale) : -INFINITY;
+            const float rmax = simd_max(score);
+            const float m_new = max(m_row[r], rmax);
+            const float alpha = (m_row[r] == -INFINITY) ? 0.0f : exp(m_row[r] - m_new);
+            const float pv = valid_k ? exp(score - m_new) : 0.0f;
+            const float rsum = simd_sum(pv);
+            l_row[r] = fma(l_row[r], alpha, rsum);
+            m_row[r] = m_new;
+            alpha_row[r] = alpha;
+            sg_s[r * S_STRIDE + lane] = pv;
+        }
+        if (k0 > 0u) {
+            const float a_fm = alpha_row[fm];
+            for (uint d = 0; d < n_dtiles; ++d) {
+                o_reg[d].thread_elements()[0] *= a_fm;
+                o_reg[d].thread_elements()[1] *= a_fm;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 4. Load V tile into kv_sh & AMX O_sg += P_sg @ V_tile
+        for (uint idx = tid; idx < kv_total; idx += 128u) {
+            const uint r = idx / D;
+            const uint c = idx - r * D;
+            const uint gk = k0 + r;
+            kv_sh[r * KV_STRIDE + c] = (gk < p.seq_len) ? V[ulong(gk) * stride + ulong(h) * D + c] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint j = 0; j < 4u; ++j) {
+            simdgroup_matrix<float, 8, 8> p_mat;
+            simdgroup_load(p_mat, sg_s + j * 8u, S_STRIDE);
+            for (uint d = 0; d < n_dtiles; ++d) {
+                simdgroup_matrix<float, 8, 8> v_mat;
+                simdgroup_load(v_mat, kv_sh + (j * 8u) * KV_STRIDE + d * 8u, KV_STRIDE);
+                simdgroup_multiply_accumulate(o_reg[d], p_mat, v_mat, o_reg[d]);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (valid_q) {
-        const float inv_l = l_val > 0.0f ? (1.0f / l_val) : 0.0f;
-        const ulong o_base = ulong(q_row) * stride + ulong(h) * D;
-        for (uint c = 0; c < dpl; ++c) Out[o_base + lane + c * 32u] = acc[c] * inv_l;
+    // 5. Final normalization & store
+    const uint out_r = q_sg + fm;
+    if (out_r < p.seq_len) {
+        const float inv_l = (l_row[fm] > 0.0f) ? (1.0f / l_row[fm]) : 0.0f;
+        device float* orow = Out + ulong(out_r) * stride + ulong(h) * D;
+        for (uint d = 0; d < n_dtiles; ++d) {
+            orow[d * 8u + fn]      = o_reg[d].thread_elements()[0] * inv_l;
+            orow[d * 8u + fn + 1u] = o_reg[d].thread_elements()[1] * inv_l;
+        }
     }
 }
 

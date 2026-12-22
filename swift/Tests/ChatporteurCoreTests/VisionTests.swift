@@ -521,6 +521,71 @@ final class VisionTests: XCTestCase {
         XCTAssertEqual(meanVal, -0.00389, accuracy: 1e-4)
         XCTAssertEqual(sqrt(variance), 0.09327, accuracy: 1e-4)
     }
+
+    func testSidecarVisionLoadingAndZeroIdleMmap() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("sidecar_vision_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        func writeMinimalSafetensors(_ url: URL, tensorName: String, values: [UInt16], shape: [Int]) throws {
+            let nbytes = values.count * 2
+            let hdrObj: [String: Any] = [
+                tensorName: ["dtype": "BF16", "shape": shape, "data_offsets": [0, nbytes]],
+            ]
+            let hdrBytes = try JSONSerialization.data(withJSONObject: hdrObj)
+            var out = Data()
+            var hlen = UInt64(hdrBytes.count).littleEndian
+            withUnsafeBytes(of: &hlen) { out.append(contentsOf: $0) }
+            out.append(hdrBytes)
+            values.withUnsafeBytes { out.append(contentsOf: $0) }
+            try out.write(to: url)
+        }
+
+        // 1. Flat text-only checkpoint (like Flash oQh2 before attaching vision)
+        let cfgJSON = """
+        {"model_type":"mistral_large5","hidden_size":5632,"num_hidden_layers":2,"hybrid_layer_pattern":"M-M-"}
+        """
+        try Data(cfgJSON.utf8).write(to: dir.appendingPathComponent("config.json"))
+        try writeMinimalSafetensors(dir.appendingPathComponent("trunk-01.safetensors"),
+                                    tensorName: "model.norm.weight", values: [UInt16](repeating: 0x3F80, count: 4), shape: [4])
+        let idxJSON = """
+        {"metadata":{"total_size":8},"weight_map":{"model.norm.weight":"trunk-01.safetensors"}}
+        """
+        try Data(idxJSON.utf8).write(to: dir.appendingPathComponent("model.safetensors.index.json"))
+
+        XCTAssertFalse(MistralModelConfig.directorySupportsVision(dir.path))
+        let cfgBefore = try MistralModelConfig.load(path: dir.path)
+        XCTAssertNil(cfgBefore.vision)
+        let readerBefore = try SafetensorsReader(path: dir.path)
+        XCTAssertTrue(readerBefore.visionTensors.isEmpty)
+
+        // 2. Drop sidecar `vision_config.json` + `vision.safetensors` alongside untouched `config.json` / index
+        let vCfgJSON = """
+        {
+          "vision_config": {
+            "hidden_size": 2048, "intermediate_size": 6144, "num_hidden_layers": 30,
+            "num_attention_heads": 16, "head_dim": 128, "image_size": 1540, "patch_size": 14, "rope_theta": 10000.0
+          },
+          "spatial_merge_size": 2, "image_token_index": 10, "image_break_token_id": 12, "image_end_token_id": 13,
+          "projector_gelu_tanh_approximate": true, "add_pre_mm_projector_layer_norm": true, "adapter_bias": false
+        }
+        """
+        try Data(vCfgJSON.utf8).write(to: dir.appendingPathComponent("vision_config.json"))
+        try writeMinimalSafetensors(dir.appendingPathComponent("vision.safetensors"),
+                                    tensorName: "vision_tower.ln_pre.weight", values: [UInt16](repeating: 0x3F80, count: 8), shape: [8])
+
+        XCTAssertTrue(MistralModelConfig.directorySupportsVision(dir.path))
+        let cfgAfter = try MistralModelConfig.load(path: dir.path)
+        XCTAssertEqual(cfgAfter.vision?.hiddenSize, 2048)
+        XCTAssertEqual(cfgAfter.vision?.numHiddenLayers, 30)
+        XCTAssertEqual(cfgAfter.hiddenSize, 5632)
+
+        let readerAfter = try SafetensorsReader(path: dir.path)
+        XCTAssertNotNil(readerAfter.visionInfo("vision_tower.ln_pre.weight"))
+        XCTAssertNil(readerAfter.shards["vision.safetensors"], "sidecar vision file must not remain mmapped at idle")
+        let vals = try readerAfter.readVisionFloats("vision_tower.ln_pre.weight")
+        XCTAssertEqual(vals, [Float](repeating: 1.0, count: 8))
+    }
 }
 
 /// Minimal loopback HTTP/1.1 server: answers one connection per reply, in order, and records the raw request heads.

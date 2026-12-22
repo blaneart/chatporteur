@@ -1,5 +1,8 @@
+import CoreGraphics
 import Foundation
 import ChatporteurCore
+import ImageIO
+import UniformTypeIdentifiers
 import XCTest
 @testable import ChatporteurAppCore
 
@@ -301,5 +304,174 @@ final class AppStateOffloadTests: XCTestCase {
         XCTAssertEqual(reopened.topP, 0.85, accuracy: 1e-9)
         XCTAssertEqual(reopened.repetitionPenalty, 1.12, accuracy: 1e-9)
         XCTAssertFalse(reopened.loopBreaker)
+    }
+
+    func testContextWindowUsageTracksDraftStreamingAndActiveLimit() async throws {
+        final class ControlledStreamBackend: InferenceBackend, @unchecked Sendable {
+            var continuation: AsyncThrowingStream<InferenceEvent, Error>.Continuation?
+            func load(_ config: BackendConfiguration) async throws -> BackendInfo {
+                BackendInfo(modelName: "nemochonk-nano-oq2e", hasMTP: true, detail: "mock",
+                            isDemo: config.demoMode, supportsVision: true)
+            }
+            func unload() async {}
+            func stream(_ request: InferenceRequest) async -> AsyncThrowingStream<InferenceEvent, Error> {
+                AsyncThrowingStream { c in self.continuation = c }
+            }
+        }
+
+        let suite = "AppStateOffloadTests.ctxUsage.\(UUID().uuidString)"
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer {
+            try? FileManager.default.removeItem(at: dir)
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+        }
+        let backend = ControlledStreamBackend()
+        let s = AppState(store: ConversationStore(directory: dir), defaults: UserDefaults(suiteName: suite)!,
+                         sampleMemory: false) { backend }
+        s.nativeDemoMode = false
+        s.modelPath = dir.path
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        s.maxContext = 16_384
+
+        // Empty chat starts at 0 used tokens.
+        XCTAssertEqual(s.contextUsage.usedTokens, 0)
+        XCTAssertEqual(s.contextUsage.conversationTokens, 0)
+        XCTAssertEqual(s.contextUsage.draftTokens, 0)
+        XCTAssertEqual(s.contextUsage.limitTokens, 16_384)
+        XCTAssertTrue(s.contextUsage.isExact)
+
+        // Whitespace alone does not count as a sendable draft; real text updates draftTokens live.
+        s.composerText = "   \n  "
+        XCTAssertEqual(s.contextUsage.draftTokens, 0)
+        s.composerText = "Explain how mixture-of-experts streaming keeps RAM bounded."
+        XCTAssertGreaterThan(s.contextUsage.draftTokens, 10)
+        XCTAssertEqual(s.contextUsage.usedTokens, s.contextUsage.draftTokens)
+        XCTAssertFalse(s.contextUsage.isExact, "unloaded offline count is marked approximate")
+
+        try await loadAndWait(s)
+        XCTAssertEqual(s.activeContextLimit, 16_384)
+        s.maxContext = 65_536
+        XCTAssertTrue(s.needsReload)
+        XCTAssertEqual(s.activeContextLimit, 16_384, "active limit reflects loaded KV allocation until reload")
+        XCTAssertEqual(s.contextUsage.limitTokens, 16_384)
+
+        // Start streaming turn and emit live telemetry.
+        s.sendComposer()
+        for _ in 0..<100 where backend.continuation == nil { try await Task.sleep(for: .milliseconds(5)) }
+        let cont = try XCTUnwrap(backend.continuation)
+        cont.yield(.reasoning("Let me think carefully through every layer and cache tier. "))
+        cont.yield(.metrics(TurnMetrics(decodeTokensPerSecond: 50, ttftMilliseconds: 40,
+                                        generatedTokens: 45, promptTokens: 120, isEstimate: true)))
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(s.isGenerating)
+        XCTAssertEqual(s.contextUsage.conversationTokens, 165)
+        XCTAssertTrue(s.contextUsage.isExact)
+
+        // Finish turn with both reasoning and answer: peak includes reasoning, retained history drops past reasoning.
+        cont.yield(.content("Only active experts reside in hot GPU slots."))
+        cont.yield(.finished(TurnMetrics(decodeTokensPerSecond: 55, ttftMilliseconds: 40,
+                                         generatedTokens: 300, promptTokens: 120, isEstimate: false)))
+        cont.finish()
+        for _ in 0..<100 where s.isGenerating { try await Task.sleep(for: .milliseconds(5)) }
+
+        let after = s.contextUsage
+        XCTAssertEqual(after.lastTurnPeakTokens, 420)
+        XCTAssertGreaterThan(after.conversationTokens, 120)
+        XCTAssertLessThan(after.conversationTokens, 420)
+
+        // Overflow detection when usage exceeds active limit.
+        s.composerText = String(repeating: "context window token overflow check ", count: 2_000)
+        XCTAssertTrue(s.contextUsage.isOverflow)
+        XCTAssertEqual(s.contextUsage.clampedFraction, 1.0, accuracy: 1e-9)
+    }
+
+    func testContextWindowUsageMatchesRealTekkenTokenizerMultimodalChat() throws {
+        guard FileManager.default.fileExists(atPath: testNanoModelDirectory + "/tokenizer.json") else {
+            throw XCTSkip("real Nano checkpoint not present")
+        }
+        let cfg = try MistralModelConfig.load(path: testNanoModelDirectory)
+        let tok = try TekkenTokenizer(modelDirectory: testNanoModelDirectory)
+
+        func makePNG(w: Int, h: Int) -> Data {
+            var rgba = [UInt8](repeating: 200, count: w * h * 4)
+            let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+            let ctx = CGContext(data: &rgba, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            let cg = ctx.makeImage()!
+            let out = NSMutableData()
+            let dest = CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil)!
+            CGImageDestinationAddImage(dest, cg, nil)
+            XCTAssertTrue(CGImageDestinationFinalize(dest))
+            return out as Data
+        }
+
+        let suite = "AppStateOffloadTests.ctxExact.\(UUID().uuidString)"
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer {
+            try? FileManager.default.removeItem(at: dir)
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+        }
+        let store = ConversationStore(directory: dir)
+        let s = AppState(store: store, defaults: UserDefaults(suiteName: suite)!, sampleMemory: false) { MockBackend() }
+        s.nativeDemoMode = false
+        s.modelPath = testNanoModelDirectory
+        s.reasoningEffort = .medium
+        s.systemPrompt = ""
+
+        // 1. Empty chat + unsent draft
+        s.composerText = "Write an actor in Swift 6"
+        let u1 = s.computeContextUsage(tokenizer: tok, config: cfg)
+        XCTAssertTrue(u1.isExact)
+        XCTAssertEqual(u1.conversationTokens, 0)
+        XCTAssertEqual(u1.usedTokens,
+                       tok.encodeChat([.user("Write an actor in Swift 6")], reasoningEffort: .medium).count)
+
+        // 2. System prompt + unsent draft
+        s.systemPrompt = "Be concise and accurate."
+        let u2 = s.computeContextUsage(tokenizer: tok, config: cfg)
+        XCTAssertEqual(u2.usedTokens,
+                       tok.encodeChat([.system("Be concise and accurate."),
+                                       .user("Write an actor in Swift 6")], reasoningEffort: .medium).count)
+
+        // 3. Multi-turn multimodal history + unsent multimodal follow-up draft
+        let png1 = makePNG(w: 56, h: 28)
+        let img1 = ImageInput(data: png1, mimeType: "image/png")
+        let savedAtt = try store.saveAttachment(data: png1, mimeType: "image/png", width: 56, height: 28, displayName: "a.png")
+        var rec = try store.create()
+        rec.append(ChatMessage(role: .user, content: "Describe this strip", attachments: [savedAtt]))
+        rec.append(ChatMessage(role: .assistant, content: "It is a gray rectangle.",
+                               reasoning: "Checking aspect ratio 2:1, merged grid 1x2.",
+                               metrics: TurnMetrics(generatedTokens: 42, promptTokens: 30)))
+        try store.save(rec)
+
+        let s2 = AppState(store: store, defaults: UserDefaults(suiteName: suite)!, sampleMemory: false) { MockBackend() }
+        s2.nativeDemoMode = false
+        s2.modelPath = testNanoModelDirectory
+        s2.reasoningEffort = .high
+        s2.systemPrompt = "Be concise and accurate."
+        let png2 = makePNG(w: 56, h: 56)
+        let img2 = ImageInput(data: png2, mimeType: "image/png")
+        XCTAssertTrue(s2.addPendingImage(data: png2, mimeType: "image/png", displayName: "b.png"))
+        s2.composerText = "Now compare with the square image."
+
+        let u3 = s2.computeContextUsage(tokenizer: tok, config: cfg)
+        let expectedHistory = try tok.encodeMultimodalChat(
+            [.system("Be concise and accurate."),
+             .user("Describe this strip", images: [img1]),
+             .assistant("It is a gray rectangle.")],
+            config: cfg, reasoningEffort: .high
+        ).tokens.count
+        let expectedWithDraft = try tok.encodeMultimodalChat(
+            [.system("Be concise and accurate."),
+             .user("Describe this strip", images: [img1]),
+             .assistant("It is a gray rectangle."),
+             .user("Now compare with the square image.", images: [img2])],
+            config: cfg, reasoningEffort: .high
+        ).tokens.count
+
+        XCTAssertTrue(u3.isExact)
+        XCTAssertEqual(u3.conversationTokens, expectedHistory)
+        XCTAssertEqual(u3.usedTokens, expectedWithDraft)
+        XCTAssertEqual(u3.lastTurnPeakTokens, 72)
     }
 }

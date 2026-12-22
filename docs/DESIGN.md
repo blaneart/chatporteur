@@ -230,7 +230,7 @@ and Flash CLI packer tests can be run with `python3 -m pytest`.
 ## Related runtimes
 
 Chatporteur focuses on single-user inference (with on-demand Pixtral vision
-streaming on Nano, and text-only inference on Flash). The question behind
+streaming on both Nano and Flash when sidecar vision weights are installed). The question behind
 the Flash experiment is how much useful work can fit into a 32 GiB budget
 when the routed weights alone occupy almost 88 GiB on disk.
 

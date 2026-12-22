@@ -19,22 +19,32 @@ struct RootView: View {
                     StatusChromeRow()
                     HRule()
                     TranscriptView()
-                    if let err = state.errorBanner { ErrorBanner(message: err) { state.errorBanner = nil } }
+                    if let err = state.errorBanner {
+                        let offerNano = state.selectedModel != .nano && state.canSwitchModels && err.localizedCaseInsensitiveContains("nano")
+                        ErrorBanner(message: err, actionTitle: offerNano ? "Switch to Nano" : nil, action: offerNano ? {
+                            state.selectModel(.nano)
+                            state.errorBanner = nil
+                        } : nil) {
+                            state.errorBanner = nil
+                        }
+                    }
                     PromptComposerView()
                 }
-                if isDropTargeted && state.supportsVision {
+                if isDropTargeted {
+                    let ok = state.supportsVision
+                    let tint = ok ? Theme.ember : Color.orange
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(Theme.ember.opacity(0.08))
+                        .fill(tint.opacity(0.08))
                         .overlay(
                             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .strokeBorder(Theme.ember.opacity(0.65), style: StrokeStyle(lineWidth: 2, dash: [7, 5]))
+                                .strokeBorder(tint.opacity(0.65), style: StrokeStyle(lineWidth: 2, dash: [7, 5]))
                         )
                         .overlay {
                             VStack(spacing: 8) {
-                                Image(systemName: "photo.badge.plus")
+                                Image(systemName: ok ? "photo.badge.plus" : "exclamationmark.triangle")
                                     .font(.system(size: 32, weight: .medium))
-                                    .foregroundStyle(Theme.ember)
-                                Text("Drop image to attach")
+                                    .foregroundStyle(tint)
+                                Text(ok ? "Drop image to attach" : "Vision weights not installed — switch to Nano or add Flash vision")
                                     .font(.system(size: 14, weight: .semibold))
                             }
                             .padding(20)
@@ -129,13 +139,21 @@ private struct ModelPicker: View {
 
 struct ErrorBanner: View {
     let message: String
+    var actionTitle: String? = nil
+    var action: (() -> Void)? = nil
     let dismiss: () -> Void
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
+        HStack(alignment: .center, spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
             Text(message).font(.callout).textSelection(.enabled).lineLimit(6)
             Spacer()
+            if let actionTitle, let action {
+                Button(actionTitle, action: action)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .tint(Theme.ember)
+            }
             Button(action: dismiss) { Image(systemName: "xmark").font(.caption.weight(.bold)) }
                 .buttonStyle(.plain).foregroundStyle(.secondary)
         }

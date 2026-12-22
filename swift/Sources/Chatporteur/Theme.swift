@@ -15,6 +15,12 @@ enum Theme {
     static let gold = Color(red: 1, green: 0.75, blue: 0.09)
     static let readingWidth: CGFloat = 740
 
+    static func contextFill(for fraction: Double) -> Color {
+        if fraction >= 0.85 { return adaptive(0xB7453E, 0xE35D54) }
+        if fraction >= 0.60 { return adaptive(0xD47A17, 0xF5A524) }
+        return adaptive(0x6E5D61, 0xCBBDB3)
+    }
+
     private static func adaptive(_ light: Int, _ dark: Int) -> Color {
         Color(nsColor: NSColor(name: nil) { appearance in
             let hex = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
@@ -137,5 +143,15 @@ enum Format {
     /// Compact token count label, e.g. `32k`, `128k`, `4096`.
     static func contextTokens(_ tokens: Int) -> String {
         tokens >= 1024 && tokens % 1024 == 0 ? "\(tokens / 1024)k" : "\(tokens)"
+    }
+    /// Grouped integer token count, e.g. `4,520`, `32,768`.
+    static func tokens(_ count: Int) -> String {
+        count.formatted(.number.grouping(.automatic))
+    }
+    /// Context usage percentage label (`0%`, `<1%`, `14%`, `104%`).
+    static func contextPercent(used: Int, limit: Int) -> String {
+        guard used > 0, limit > 0 else { return "0%" }
+        let pct = Double(used) / Double(limit) * 100
+        return pct < 1 ? "<1%" : "\(Int(pct.rounded()))%"
     }
 }
