@@ -476,4 +476,109 @@ final class AppStateOffloadTests: XCTestCase {
         XCTAssertEqual(u3.usedTokens, expectedWithDraft)
         XCTAssertEqual(u3.lastTurnPeakTokens, 72)
     }
+
+    func testDiskSessionCacheDefaultsPersistenceClampingAndLiveUpdate() async throws {
+        let suite = "AppStateOffloadTests.diskCache.\(UUID().uuidString)"
+        let storeDir = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        let cacheDir = FileManager.default.temporaryDirectory.appendingPathComponent(suite + ".cache", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: storeDir)
+            try? FileManager.default.removeItem(at: cacheDir)
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+        }
+
+        func make() -> AppState {
+            let s = AppState(store: ConversationStore(directory: storeDir),
+                             defaults: UserDefaults(suiteName: suite)!,
+                             sampleMemory: false,
+                             diskSessionCacheDirectory: cacheDir) { [unowned self] in
+                let b = MockBackend(); self.created.append(b); return b
+            }
+            s.nativeDemoMode = true
+            return s
+        }
+
+        let s = make()
+        XCTAssertFalse(s.diskSessionCacheEnabled, "disk session cache defaults off for privacy")
+        XCTAssertEqual(s.diskSessionCacheGB, 8, accuracy: 1e-9)
+        XCTAssertFalse(s.backendConfiguration.diskSessionCacheEnabled)
+        XCTAssertEqual(s.backendConfiguration.diskSessionCacheMaxBytes, 8 * 1_073_741_824)
+
+        try await loadAndWait(s)
+        let b = try XCTUnwrap(created.last)
+
+        s.diskSessionCacheEnabled = true
+        s.diskSessionCacheGB = 64 // clamped to 32 GB
+        XCTAssertEqual(s.diskSessionCacheGB, 32, accuracy: 1e-9)
+        XCTAssertEqual(s.backendConfiguration.diskSessionCacheMaxBytes, 32 * 1_073_741_824)
+        XCTAssertTrue(s.loadState.isReady, "disk cache toggle must not unload model")
+        XCTAssertFalse(s.needsReload, "disk cache toggle applies live without reload")
+        XCTAssertEqual(b.unloads, 0)
+
+        s.diskSessionCacheGB = 0.5 // clamped to 2 GB
+        XCTAssertEqual(s.diskSessionCacheGB, 2, accuracy: 1e-9)
+        XCTAssertFalse(s.needsReload)
+
+        s.diskSessionCacheGB = 12
+        let reopened = make()
+        XCTAssertTrue(reopened.diskSessionCacheEnabled)
+        XCTAssertEqual(reopened.diskSessionCacheGB, 12, accuracy: 1e-9)
+        XCTAssertTrue(reopened.backendConfiguration.diskSessionCacheEnabled)
+        XCTAssertEqual(reopened.backendConfiguration.diskSessionCacheMaxBytes, 12 * 1_073_741_824)
+
+        reopened.diskSessionCacheEnabled = false
+        XCTAssertFalse(make().diskSessionCacheEnabled)
+    }
+
+    func testClearDiskSessionCacheEmptiesDirectoryAndResetsCounters() throws {
+        let suite = "AppStateOffloadTests.diskClear.\(UUID().uuidString)"
+        let storeDir = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        let cacheDir = FileManager.default.temporaryDirectory.appendingPathComponent(suite + ".cache", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: storeDir)
+            try? FileManager.default.removeItem(at: cacheDir)
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+        }
+
+        let payload = Data(repeating: 0xAB, count: 4096)
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        let entryFile = cacheDir.appendingPathComponent("entry1.m5session")
+        try payload.write(to: entryFile)
+        let manifest = """
+        {"version":1,"clock":1,"entries":[{"id":"entry1","checksum":1,"kind":"session","tokenCount":16,"mtpAligned":false,"mediaSpans":[],"prefixDigest":42,"byteCount":\(payload.count),"lastUsed":1}]}
+        """
+        try Data(manifest.utf8).write(to: cacheDir.appendingPathComponent("manifest.json"))
+
+        let s = AppState(store: ConversationStore(directory: storeDir),
+                         defaults: UserDefaults(suiteName: suite)!,
+                         sampleMemory: false,
+                         diskSessionCacheDirectory: cacheDir) { MockBackend() }
+        XCTAssertEqual(s.diskSessionCacheEntries, 1)
+        XCTAssertEqual(s.diskSessionCacheBytes, payload.count)
+
+        s.clearDiskSessionCache()
+        XCTAssertEqual(s.diskSessionCacheEntries, 0)
+        XCTAssertEqual(s.diskSessionCacheBytes, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: entryFile.path))
+        XCTAssertEqual(DiskSessionStore.currentUsage(directory: cacheDir).entries, 0)
+        XCTAssertEqual(DiskSessionStore.currentUsage(directory: cacheDir).bytes, 0)
+    }
+
+    func testMetricsMapsPrefixCacheSourceAndTurnMetricsDecodesLegacyJSON() throws {
+        var t = TelemetrySnapshot()
+        t.promptTokens = 100
+        t.cachedPrefixTokens = 64
+        t.prefixCacheSource = "disk"
+        let disk = NativeMetalInferenceClient.metrics(t, final: true)
+        XCTAssertEqual(disk.prefixCacheSource, "disk")
+        XCTAssertEqual(try JSONDecoder().decode(TurnMetrics.self, from: JSONEncoder().encode(disk)), disk)
+
+        t.prefixCacheSource = ""
+        let cold = NativeMetalInferenceClient.metrics(t, final: true)
+        XCTAssertNil(cold.prefixCacheSource)
+
+        let legacy = #"{"decodeTokensPerSecond":10,"ttftMilliseconds":5,"tokensPerRound":1,"generatedTokens":4,"promptTokens":8,"isEstimate":false}"#
+        let decoded = try JSONDecoder().decode(TurnMetrics.self, from: Data(legacy.utf8))
+        XCTAssertNil(decoded.prefixCacheSource)
+    }
 }

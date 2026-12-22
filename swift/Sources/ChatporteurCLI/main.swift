@@ -1265,8 +1265,11 @@ func twoTurn(_ engine: MistralEngine, _ tok: TekkenTokenizer, _ p1: String, _ p2
                                                                      : "DIVERGE at token \(n) of \(hot.tokens.count)"))
     print("turn-2 answer: \(String(hot.content.prefix(160)).debugDescription)")
     let h = engine.hotSessionStats
+    let hitPart = (h.diskEnabled || h.diskHits > 0)
+        ? "hits live \(h.liveHits) / pool \(h.poolHits) / disk \(h.diskHits)"
+        : "hits live \(h.liveHits) / pool \(h.poolHits)"
     print("HotSessionPool: \(h.sessionSlots)/\(h.maxSessionSlots) session slots + rewind \(h.hasRewindSlot ? "yes" : "no"), "
-          + String(format: "%.1f MB", Double(h.bytes) / 1e6) + ", live \(h.liveTokens) tok, hits live \(h.liveHits) / pool \(h.poolHits), misses \(h.misses)")
+          + String(format: "%.1f MB", Double(h.bytes) / 1e6) + ", live \(h.liveTokens) tok, \(hitPart), misses \(h.misses)")
 }
 
 // MARK: - eval-flash (Speed vs Exact Teacher-Forced Quality Pareto Sweep)
@@ -1584,9 +1587,12 @@ usage: chatporteur-swift <command>
       optimizations (minus --no-* flags). Prints token parity of every mode vs the first.
       --turn2: two-turn chat benchmark (turn-2 TTFT with the HotSession prefix cache vs cold, + token parity).
   serve <model_dir> [--host 127.0.0.1] [--port 8766] [--packed-experts DIR] [--ram-budget GB] [--early-boost F]
-        [--flash-turbo] [--no-mtp] [--no-prefix-cache] [--max-context N] [--effort low|medium|high]
+        [--flash-turbo] [--no-mtp] [--no-prefix-cache] [--disk-session-cache | --no-disk-session-cache]
+        [--disk-cache-gb GiB] [--max-context N] [--effort low|medium|high]
         [--greedy] [--default-max-tokens N] [--session-slots 3]
       --max-context: 65536 by default, or 32768 when experts stream from SSD.
+      --disk-session-cache: persist prefix KV state in ~/Library/Caches/Chatporteur/Sessions (off by default, 8 GiB cap).
+      --disk-cache-gb: disk session cache cap in GiB (enables cache unless --no-disk-session-cache is set).
       OpenAI POST /v1/chat/completions, Anthropic POST /v1/messages (+ /count_tokens), GET /health, GET /v1/models.
 """
 guard let cmd = args.first else { print(usage); exit(0) }

@@ -319,6 +319,33 @@ public final class AppState {
     public var usePrefixCache = true { didSet { persist(); syncLiveAPIOptions() } }
     public var treeMTP = false { didSet { persist(); syncLiveAPIOptions() } }
 
+    // MARK: Disk session cache privacy controls (persisted; live-applied without reloading weights)
+    public static let diskSessionCacheGBRange: ClosedRange<Double> = 2...32
+    public var diskSessionCacheEnabled: Bool = false {
+        didSet {
+            guard !restoring else { return }
+            persist()
+            syncDiskSessionCache()
+        }
+    }
+    public var diskSessionCacheGB: Double = 8 {
+        didSet {
+            let clamped = min(max(diskSessionCacheGB, Self.diskSessionCacheGBRange.lowerBound),
+                              Self.diskSessionCacheGBRange.upperBound)
+            if diskSessionCacheGB != clamped {
+                diskSessionCacheGB = clamped
+                return
+            }
+            guard !restoring else { return }
+            persist()
+            syncDiskSessionCache()
+        }
+    }
+    public private(set) var diskSessionCacheBytes: Int = 0
+    public private(set) var diskSessionCacheEntries: Int = 0
+    public var diskSessionCacheDirectory: URL
+    public var diskSessionCacheMaxBytes: Int { Int(diskSessionCacheGB * 1_073_741_824) }
+
     public var optimizations: ZeroLossOptimizations {
         get {
             ZeroLossOptimizations(fastDraftHead: fastDraftHead, fastMoEKernel: fastMoEKernel, usePLD: usePLD,
@@ -397,7 +424,11 @@ public final class AppState {
     /// True when the loaded model no longer matches the current runtime settings (e.g. RAM budget moved).
     public var needsReload: Bool {
         guard let l = loadedConfiguration, loadState.isReady || loadState.isLoading else { return false }
-        return l != backendConfiguration
+        var current = backendConfiguration
+        // Disk session cache changes apply live via `configureDiskSessionCache` without reloading weights.
+        current.diskSessionCacheEnabled = l.diskSessionCacheEnabled
+        current.diskSessionCacheMaxBytes = l.diskSessionCacheMaxBytes
+        return l != current
     }
 
     public static func defaultBackend() -> any InferenceBackend { NativeMetalInferenceClient() }
@@ -406,9 +437,11 @@ public final class AppState {
                 sampleMemory: Bool = true, downloads: ModelDownloads? = nil,
                 systemMemoryGiB: Double = MemorySampler.systemTotalGiB,
                 gpuSafeBudgetGiB: Double = MemorySampler.gpuSafeBudgetGiB,
+                diskSessionCacheDirectory: URL = DiskSessionStore.defaultDirectory,
                 backendFactory: @escaping @MainActor () -> any InferenceBackend = AppState.defaultBackend) {
         self.systemMemoryGiB = systemMemoryGiB
         self.gpuSafeBudgetGiB = gpuSafeBudgetGiB
+        self.diskSessionCacheDirectory = diskSessionCacheDirectory
         self.downloads = downloads ?? ModelDownloads()
         self.store = store
         self.defaults = defaults
@@ -419,6 +452,7 @@ public final class AppState {
         selectedConversationID = conversations.first?.id
         if sampleMemory { startMemorySampling() }
         refreshPackedCacheStatus()
+        refreshDiskSessionCacheUsage()
     }
 
     // MARK: Derived
@@ -965,6 +999,7 @@ public final class AppState {
         isGenerating = false
         streamingMessageID = nil
         generationTask = nil
+        refreshDiskSessionCacheUsage()
     }
 
     // MARK: Model lifecycle
@@ -1084,7 +1119,9 @@ public final class AppState {
                                     packedExpertsPath: streaming ? resolvedPackedExpertsPath : nil,
                                     ramBudgetGB: streaming ? ramBudgetGB : nil,
                                     maxContext: maxContext,
-                                    demoMode: nativeDemoMode)
+                                    demoMode: nativeDemoMode,
+                                    diskSessionCacheEnabled: diskSessionCacheEnabled,
+                                    diskSessionCacheMaxBytes: diskSessionCacheMaxBytes)
     }
 
     public func load() {
@@ -1130,6 +1167,14 @@ public final class AppState {
                 self.attachedEngine = engine
                 self.loadState = .ready(info)
                 self.streamingMetrics = info.streaming
+                if let e = engine?.engine,
+                   self.diskSessionCacheEnabled != cfg.diskSessionCacheEnabled ||
+                   self.diskSessionCacheMaxBytes != cfg.diskSessionCacheMaxBytes {
+                    e.configureDiskSessionCache(enabled: self.diskSessionCacheEnabled,
+                                                maxBytes: self.diskSessionCacheMaxBytes,
+                                                directory: self.diskSessionCacheDirectory.path)
+                }
+                self.refreshDiskSessionCacheUsage()
                 self.syncAPIServer()
             } catch {
                 guard self.backend === b else { await b.unload(); return }
@@ -1239,6 +1284,37 @@ public final class AppState {
                coldSlots: engine.plannedColdSlots) {
             streamingMetrics = s
         }
+        refreshDiskSessionCacheUsage()
+    }
+
+    // MARK: Disk session cache
+
+    private func syncDiskSessionCache() {
+        attachedEngine?.engine.configureDiskSessionCache(enabled: diskSessionCacheEnabled,
+                                                         maxBytes: diskSessionCacheMaxBytes,
+                                                         directory: diskSessionCacheDirectory.path)
+        refreshDiskSessionCacheUsage()
+    }
+
+    public func refreshDiskSessionCacheUsage() {
+        if let engine = attachedEngine?.engine {
+            let stats = engine.hotSessionStats
+            diskSessionCacheEntries = stats.diskEntries
+            diskSessionCacheBytes = stats.diskBytes
+        } else {
+            let usage = DiskSessionStore.currentUsage(directory: diskSessionCacheDirectory)
+            diskSessionCacheEntries = usage.entries
+            diskSessionCacheBytes = usage.bytes
+        }
+    }
+
+    public func clearDiskSessionCache() {
+        if let engine = attachedEngine?.engine {
+            engine.clearDiskSessionCache()
+        } else {
+            DiskSessionStore.clearDirectory(diskSessionCacheDirectory)
+        }
+        refreshDiskSessionCacheUsage()
     }
 
     // MARK: NVMe packed-experts cache
@@ -1504,6 +1580,8 @@ public final class AppState {
         static let adaptiveMTP = "opt.adaptiveMTP", lowLatency = "opt.lowLatencyScheduling"
         static let prefixCache = "opt.usePrefixCache", autoCollapse = "ui.autoCollapseReasoning"
         static let treeMTP = "opt.treeMTP"
+        static let diskCacheEnabled = "diskSessionCache.enabled"
+        static let diskCacheGB = "diskSessionCache.gb"
         /// Flash Turbo left the app on 2026-12-22. The key is only used to clear what earlier versions saved.
         static let retiredFlashTurbo = "opt.flashTurbo"
     }
@@ -1549,6 +1627,8 @@ public final class AppState {
         if d.object(forKey: Key.lowLatency) != nil { lowLatencyScheduling = d.bool(forKey: Key.lowLatency) }
         if d.object(forKey: Key.prefixCache) != nil { usePrefixCache = d.bool(forKey: Key.prefixCache) }
         if d.object(forKey: Key.treeMTP) != nil { treeMTP = d.bool(forKey: Key.treeMTP) }
+        if d.object(forKey: Key.diskCacheEnabled) != nil { diskSessionCacheEnabled = d.bool(forKey: Key.diskCacheEnabled) }
+        if d.object(forKey: Key.diskCacheGB) != nil { diskSessionCacheGB = d.double(forKey: Key.diskCacheGB) }
         d.removeObject(forKey: Key.retiredFlashTurbo)
         if d.object(forKey: Key.autoCollapse) != nil { autoCollapseReasoning = d.bool(forKey: Key.autoCollapse) }
     }
@@ -1580,6 +1660,8 @@ public final class AppState {
         d.set(lowLatencyScheduling, forKey: Key.lowLatency)
         d.set(usePrefixCache, forKey: Key.prefixCache)
         d.set(treeMTP, forKey: Key.treeMTP)
+        d.set(diskSessionCacheEnabled, forKey: Key.diskCacheEnabled)
+        d.set(diskSessionCacheGB, forKey: Key.diskCacheGB)
         d.set(autoCollapseReasoning, forKey: Key.autoCollapse)
     }
 }

@@ -59,6 +59,24 @@ func serve(_ dir: String, _ args: [String]) throws {
     }
     if let n = flagValue(args, "--session-slots").flatMap(Int.init) { eo.sessionSlots = n }
 
+    var diskCacheGB = 8.0
+    var hasDiskCacheGB = false
+    if let i = args.firstIndex(of: "--disk-cache-gb") {
+        guard i + 1 < args.count, let gb = Double(args[i + 1]), gb.isFinite, gb > 0, gb <= 1024 else {
+            fail("--disk-cache-gb expects a positive number of GiB (e.g. --disk-cache-gb 8)")
+        }
+        diskCacheGB = gb
+        hasDiskCacheGB = true
+    }
+    if args.contains("--no-disk-session-cache") {
+        eo.diskSessionCacheEnabled = false
+    } else if args.contains("--disk-session-cache") || hasDiskCacheGB {
+        eo.diskSessionCacheEnabled = true
+    } else {
+        eo.diskSessionCacheEnabled = false
+    }
+    eo.diskSessionCacheMaxBytes = Int(diskCacheGB * 1_073_741_824)
+
     let flashTurbo = args.contains("--flash-turbo")
     if flashTurbo {
         server.optionsTransform = { o in
@@ -82,11 +100,19 @@ func serve(_ dir: String, _ args: [String]) throws {
         extras.append(s)
     }
     if flashTurbo { extras.append("Flash Turbo on") }
+    let diskNote: String
+    if eo.diskSessionCacheEnabled {
+        diskNote = diskCacheGB.truncatingRemainder(dividingBy: 1) == 0
+            ? "\(Int(diskCacheGB)) GB"
+            : String(format: "%.1f GB", diskCacheGB)
+    } else {
+        diskNote = "off"
+    }
     let extraNote = extras.isEmpty ? "" : ", " + extras.joined(separator: ", ")
-    server.log(String(format: "loaded in %.1f s (MTP %@, vision %@, prefix cache %@, context %d%@) — listening on http://%@:%d",
+    server.log(String(format: "loaded in %.1f s (MTP %@, vision %@, prefix cache %@, disk cache %@, context %d%@) — listening on http://%@:%d",
                       Date().timeIntervalSince(t0), engine.hasMTP ? "on" : "off",
                       engine.supportsVision ? "on" : "off", cfg.usePrefixCache ? "on" : "off",
-                      eo.maxContext, extraNote, cfg.host, server.boundPort))
+                      diskNote, eo.maxContext, extraNote, cfg.host, server.boundPort))
     server.log("  OpenAI:    POST /v1/chat/completions   Anthropic: POST /v1/messages, /v1/messages/count_tokens")
     server.runBlocking()
     engine.releaseResources()
