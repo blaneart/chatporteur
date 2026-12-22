@@ -45,6 +45,10 @@ public struct EngineOptions: Sendable {
     public var fastDraftHeadVocabLimit: Int = 49_152
     /// HotSessionPool capacity: CPU conversation snapshots kept for instant chat switching (plus one rewind slot).
     public var sessionSlots: Int = 3
+    /// Sparse interior token positions at which prefill saves `.checkpoint` snapshots for prefix reuse.
+    public var checkpointMilestones: [Int] = [4_096, 16_384, 32_768]
+    /// Number of KV rows per immutable `SnapshotPage` when sharing append-only KV pages across snapshots.
+    public var kvPageRows: Int = 2_048
 
     public init() {}
 }
@@ -418,6 +422,8 @@ public final class MistralEngine: @unchecked Sendable {
     private(set) var liveTokens: [Int] = []
     /// Media spans embedded inside `liveTokens` (empty for text-only conversations).
     private(set) var liveMediaSpans: [MediaSpan] = []
+    /// True if the reply that produced `liveTokens` emitted `[THINK]` reasoning tokens.
+    private var liveContainsThink = false
     /// Optional streaming Pixtral vision encoder + multimodal projector (nil for text-only checkpoints like Flash).
     public let visionEncoder: PixtralVisionEncoder?
     /// Transient GPU buffer holding encoded vision embeddings during multimodal prefill.
@@ -1173,28 +1179,42 @@ public final class MistralEngine: @unchecked Sendable {
         liveTokens = []
         liveMediaSpans = []
         liveMTPAligned = false
+        liveContainsThink = false
         sessionPool.setLiveTokens(0)
     }
 
     /// Prefix-cache counters (thread-safe; readable while a request runs).
     public var hotSessionStats: HotSessionStats { sessionPool.stats }
 
-    /// Buffers (and byte counts) of a snapshot covering `rows` trunk tokens, `mtpRows` MTP KV rows and `pendingRows`
-    /// hidden rows awaiting their MTP feed. Shared by capture / restore / file validation.
-    private func snapshotLayout(rows: Int, mtpRows: Int, pendingRows: Int) -> [(MTLBuffer, Int)] {
+    private struct SnapshotBufferEntry {
+        let buf: MTLBuffer
+        let bytes: Int
+        /// Bytes per KV row for append-only K/V/indexer caches; 0 for mutable GDP states and pending hidden rows.
+        let rowBytes: Int
+        let isMTP: Bool
+    }
+
+    /// Buffers (and byte counts / row strides) of a snapshot covering `rows` trunk tokens, `mtpRows` MTP KV rows
+    /// and `pendingRows` hidden rows awaiting their MTP feed. Shared by capture / restore / file validation.
+    private func snapshotLayout(rows: Int, mtpRows: Int, pendingRows: Int) -> [SnapshotBufferEntry] {
         let c = config
-        var out: [(MTLBuffer, Int)] = []
-        func kv(_ a: MQALayer, _ n: Int) {
-            out.append((a.kCache, n * c.headDim * 4))
-            out.append((a.vCache, n * c.vHeadDim * 4))
-            if let ix = a.indexer { out.append((ix.keyCache, n * ix.dim * 4)) }
+        var out: [SnapshotBufferEntry] = []
+        func kv(_ a: MQALayer, _ n: Int, isMTP: Bool) {
+            out.append(SnapshotBufferEntry(buf: a.kCache, bytes: n * c.headDim * 4, rowBytes: c.headDim * 4, isMTP: isMTP))
+            out.append(SnapshotBufferEntry(buf: a.vCache, bytes: n * c.vHeadDim * 4, rowBytes: c.vHeadDim * 4, isMTP: isMTP))
+            if let ix = a.indexer {
+                out.append(SnapshotBufferEntry(buf: ix.keyCache, bytes: n * ix.dim * 4, rowBytes: ix.dim * 4, isMTP: isMTP))
+            }
         }
         for l in layers {
-            if let g = l.gdp { out.append((g.convState, g.convState.length)); out.append((gdpState(g), g.state.length)) }
-            if let a = l.mqa { kv(a, rows) }
+            if let g = l.gdp {
+                out.append(SnapshotBufferEntry(buf: g.convState, bytes: g.convState.length, rowBytes: 0, isMTP: false))
+                out.append(SnapshotBufferEntry(buf: gdpState(g), bytes: g.state.length, rowBytes: 0, isMTP: false))
+            }
+            if let a = l.mqa { kv(a, rows, isMTP: false) }
         }
-        if let m = mtp { kv(m.mqa, mtpRows) }
-        out.append((scratch.hidden, pendingRows * c.hiddenSize * 4))
+        if let m = mtp { kv(m.mqa, mtpRows, isMTP: true) }
+        out.append(SnapshotBufferEntry(buf: scratch.hidden, bytes: pendingRows * c.hiddenSize * 4, rowBytes: 0, isMTP: false))
         return out
     }
 
@@ -1209,6 +1229,7 @@ public final class MistralEngine: @unchecked Sendable {
     }
 
     /// CPU copy of the current state, which must hold exactly `tokens` (GPU idle; buffers are shared storage).
+    /// Full append-only KV pages covered by an existing prefix snapshot in `sessionPool` are reused by reference.
     func captureSnapshot(kind: SessionSnapshot.Kind, tokens: [Int], mediaSpans: [MediaSpan] = [],
                          mtpAligned: Bool) throws -> SessionSnapshot {
         precondition(tokens.count == position, "snapshot tokens (\(tokens.count)) != position (\(position))")
@@ -1216,9 +1237,56 @@ public final class MistralEngine: @unchecked Sendable {
         let aligned = mtpAligned && mtp != nil
         let mtpRows = aligned ? mtpPosition : 0
         let layout = snapshotLayout(rows: position, mtpRows: mtpRows, pendingRows: aligned ? position - mtpPosition : 0)
-        let blobs = autoreleasepool { layout.map { Data(bytes: $0.0.contents(), count: $0.1) } }
+        let pageRows = max(1, options.kvPageRows)
+        let donor = sessionPool.longestPrefixForSharing(of: tokens, mediaSpans: mediaSpans)
+        let canShareDonor = donor.map { $0.pagedBlobs.count == layout.count } ?? false
+        let donorTrunkRows = donor?.tokens.count ?? 0
+        // MTP KV row `j` depends on `tokens[j + 1]`, so only rows strictly before `donor.tokens.count - 1`
+        // are guaranteed independent of whatever token follows the donor prefix.
+        let donorMTPRows: Int
+        if let d = donor, aligned && d.mtpAligned {
+            donorMTPRows = min(d.mtpPosition, max(0, d.tokens.count - 1))
+        } else {
+            donorMTPRows = 0
+        }
+        let pagedBlobs: [SnapshotBlob] = autoreleasepool {
+            var out: [SnapshotBlob] = []
+            out.reserveCapacity(layout.count)
+            for (idx, entry) in layout.enumerated() {
+                guard entry.bytes > 0 else {
+                    out.append(SnapshotBlob(pages: []))
+                    continue
+                }
+                if entry.rowBytes == 0 {
+                    out.append(SnapshotBlob(data: Data(bytes: entry.buf.contents(), count: entry.bytes)))
+                    continue
+                }
+                let totalRows = entry.bytes / entry.rowBytes
+                let numPages = (totalRows + pageRows - 1) / pageRows
+                let donorRows = entry.isMTP ? donorMTPRows : donorTrunkRows
+                let donorBlob = canShareDonor ? donor?.pagedBlobs[idx] : nil
+                var pages: [SnapshotPage] = []
+                pages.reserveCapacity(numPages)
+                let base = entry.buf.contents()
+                for p in 0..<numPages {
+                    let rowStart = p * pageRows
+                    let rowCount = min(pageRows, totalRows - rowStart)
+                    let pageLen = rowCount * entry.rowBytes
+                    let isFull = rowCount == pageRows
+                    if isFull, (p + 1) * pageRows <= donorRows,
+                       let dBlob = donorBlob, p < dBlob.pages.count, dBlob.pages[p].data.count == pageLen {
+                        pages.append(dBlob.pages[p])
+                    } else {
+                        let ptr = base.advanced(by: rowStart * entry.rowBytes)
+                        pages.append(SnapshotPage(data: Data(bytes: ptr, count: pageLen)))
+                    }
+                }
+                out.append(SnapshotBlob(pages: pages))
+            }
+            return out
+        }
         return SessionSnapshot(kind: kind, tokens: tokens, mediaSpans: mediaSpans,
-                               mtpPosition: mtpRows, mtpAligned: aligned, blobs: blobs)
+                               mtpPosition: mtpRows, mtpAligned: aligned, pagedBlobs: pagedBlobs)
     }
 
     /// Copy a snapshot back into the GPU buffers (validated against this engine's layout before anything changes).
@@ -1227,7 +1295,7 @@ public final class MistralEngine: @unchecked Sendable {
             throw SessionFileError.corrupt("\(s.tokens.count) tokens exceed context \(options.maxContext)")
         }
         let layout = snapshotLayout(rows: s.tokens.count, mtpRows: s.mtpPosition, pendingRows: s.pendingMTPRows)
-        guard layout.count == s.blobs.count, zip(layout, s.blobs).allSatisfy({ $0.0.1 == $0.1.count }),
+        guard layout.count == s.pagedBlobs.count, zip(layout, s.pagedBlobs).allSatisfy({ $0.0.bytes == $0.1.byteCount }),
               s.pendingMTPRows <= maxRows, !s.mtpAligned || mtp != nil else {
             throw SessionFileError.corrupt("state layout does not match this engine")
         }
@@ -1241,8 +1309,16 @@ public final class MistralEngine: @unchecked Sendable {
         try reserveContext(rows: s.tokens.count + contextMargin)
         let targetLayout = snapshotLayout(rows: s.tokens.count, mtpRows: s.mtpPosition, pendingRows: s.pendingMTPRows)
         autoreleasepool {
-            for ((buf, n), blob) in zip(targetLayout, s.blobs) where n > 0 {
-                blob.withUnsafeBytes { _ = memcpy(buf.contents(), $0.baseAddress!, n) }
+            for (entry, blob) in zip(targetLayout, s.pagedBlobs) where entry.bytes > 0 {
+                var offset = 0
+                let dst = entry.buf.contents()
+                for page in blob.pages {
+                    let len = page.data.count
+                    if len > 0 {
+                        page.data.withUnsafeBytes { _ = memcpy(dst.advanced(by: offset), $0.baseAddress!, len) }
+                        offset += len
+                    }
+                }
             }
         }
         position = s.tokens.count
@@ -1250,30 +1326,32 @@ public final class MistralEngine: @unchecked Sendable {
         liveTokens = s.tokens
         liveMediaSpans = s.mediaSpans
         liveMTPAligned = s.mtpAligned
+        liveContainsThink = false
     }
 
     /// Position the engine at the longest exactly reusable prefix of `prompt`: the live GPU state in place (zero copy)
-    /// or a restored pool snapshot; otherwise reset. The displaced live state is snapshotted into the pool first.
+    /// or a restored pool snapshot; otherwise reset. The displaced live state is snapshotted into the pool first
+    /// unless it contains `[THINK]` reasoning tokens (which would overwrite the retained pre-`[THINK]` anchor).
     private func resumeFromCache(_ prompt: [Int], mediaSpans: [MediaSpan] = [],
-                                 requireMTP: Bool) throws -> (tokens: Int, source: String) {
+                                 requireMTP: Bool) throws -> (tokens: Int, source: String, snapshot: SessionSnapshot?) {
         if !liveTokens.isEmpty, liveTokens.count < prompt.count, !requireMTP || liveMTPAligned,
            prompt.starts(with: liveTokens),
            MediaSpan.prefixMatches(liveMediaSpans, length: liveTokens.count, in: mediaSpans) {
             sessionPool.record(live: true, cached: liveTokens.count)
-            return (liveTokens.count, "live")
+            return (liveTokens.count, "live", nil)
         }
-        if !liveTokens.isEmpty {
+        if !liveTokens.isEmpty && !liveContainsThink {
             sessionPool.insert(try captureSnapshot(kind: .session, tokens: liveTokens,
                                                    mediaSpans: liveMediaSpans, mtpAligned: liveMTPAligned))
         }
         if let s = sessionPool.bestMatch(for: prompt, mediaSpans: mediaSpans, requireMTP: requireMTP) {
             try restoreSnapshot(s)
             sessionPool.record(pool: true, cached: s.tokens.count)
-            return (s.tokens.count, "pool")
+            return (s.tokens.count, "pool", s)
         }
         reset()
         sessionPool.record(cached: 0)
-        return (0, "")
+        return (0, "", nil)
     }
 
     /// FNV-1a of the model config + MTP presence: `.m5session` files only load into an identical engine layout.
@@ -1299,7 +1377,7 @@ public final class MistralEngine: @unchecked Sendable {
         generationLock.lock(); defer { generationLock.unlock() }
         let s = try SessionFile.decode(try Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe),
                                        checksum: sessionChecksum)
-        if !liveTokens.isEmpty {
+        if !liveTokens.isEmpty && !liveContainsThink {
             sessionPool.insert(try captureSnapshot(kind: .session, tokens: liveTokens,
                                                    mediaSpans: liveMediaSpans, mtpAligned: liveMTPAligned))
         }
@@ -3178,6 +3256,7 @@ public final class MistralEngine: @unchecked Sendable {
         let outIdxP = scratch.outIdx.contents().assumingMemoryBound(to: Int32.self)
         let outProbP = scratch.outProb.contents().assumingMemoryBound(to: Float.self)
 
+        var emittedThink = false
         func emitToken(_ t: Int) -> Bool {
             generated.append(t)
             if (useFastDraftHead || useFastVerifyHead), let f = fastHead, t >= f.draftVocabLimit && t < config.vocabSize,
@@ -3195,6 +3274,9 @@ public final class MistralEngine: @unchecked Sendable {
                 // [THINK] / [/THINK] / [TOOL_CALLS] / [ARGS] / [CALL_ID] are special (skipped by the stream
                 // decoder): feed their literal text so tool calls are never silently swallowed.
                 for p in think.push(token: t, text: text, tokenizer: tk) { emitPiece(p) }
+            }
+            if (tokenizer?.thinkStartId.map { t == $0 } ?? false) || think.inThink {
+                emittedThink = true
             }
             if o.stopOnEOS && t == config.eosTokenId { finish = .eos; return false }
             if generated.count >= o.maxTokens { finish = .maxTokens; return false }
@@ -3221,7 +3303,7 @@ public final class MistralEngine: @unchecked Sendable {
         }
         func emitPiece(_ p: MistralOutputParser.Piece) {
             switch p {
-            case .reasoning(let s): emit(.reasoning(s))
+            case .reasoning(let s): emittedThink = true; emit(.reasoning(s))
             case .content(let s): emit(.content(s))
             case .toolCall(let c): emit(.toolCall(c))
             }
@@ -3287,9 +3369,11 @@ public final class MistralEngine: @unchecked Sendable {
         tel.imageCount = scheduledImages.count
         var cacheNs: UInt64 = 0
         var resume = 0
+        var resumedSnapshot: SessionSnapshot? = nil
+        var promptAnchorSnapshot: SessionSnapshot? = nil
         if o.usePrefixCache && prompt.count > 1 {
             let tc = now()
-            (resume, tel.prefixCacheSource) = try resumeFromCache(prompt, mediaSpans: mediaSpans, requireMTP: useMTP)
+            (resume, tel.prefixCacheSource, resumedSnapshot) = try resumeFromCache(prompt, mediaSpans: mediaSpans, requireMTP: useMTP)
             cacheNs += now() - tc
         } else {
             reset()
@@ -3347,6 +3431,25 @@ public final class MistralEngine: @unchecked Sendable {
         for sp in mediaSpans where sp.position < lastStart && sp.position + sp.count > lastStart {
             lastStart = sp.position
         }
+        // Build sorted unique sparse interior checkpoint targets (never straddling an image span).
+        var checkpointTargets: [Int] = []
+        if o.usePrefixCache {
+            var cpSet = Set<Int>()
+            for cp in o.checkpointPositions {
+                if cp > resume && cp < lastStart && cp < prompt.count,
+                   !mediaSpans.contains(where: { $0.position < cp && cp < $0.position + $0.count }) {
+                    cpSet.insert(cp)
+                }
+            }
+            for cp in options.checkpointMilestones {
+                if cp > resume && cp < lastStart && cp < prompt.count,
+                   !mediaSpans.contains(where: { $0.position < cp && cp < $0.position + $0.count }) {
+                    cpSet.insert(cp)
+                }
+            }
+            checkpointTargets = cpSet.sorted()
+        }
+        var cpIdx = 0
         var i = resume
         let cacheBeforePrefill = expertCacheMetrics
         promptExpertFloor = o.promptExpertFloor
@@ -3367,6 +3470,7 @@ public final class MistralEngine: @unchecked Sendable {
                     liveTokens = Array(prompt[..<i])
                     liveMediaSpans = prefixMedia
                     liveMTPAligned = useMTP
+                    liveContainsThink = false
                     sessionPool.setLiveTokens(i)
                 }
                 emit(.finished(reason: .cancelled, telemetry: tel))
@@ -3375,15 +3479,27 @@ public final class MistralEngine: @unchecked Sendable {
             let rewindMatches = sessionPool.rewindTokens.map {
                 prompt.starts(with: $0) && $0.count == i && (sessionPool.rewindMediaSpans ?? []) == prefixMedia
             } ?? false
-            if o.usePrefixCache && i == lastStart && i > 0 && (i > resume || !rewindMatches) {
-                // Rewind point: Retry / Stop + resend of this prompt re-prefills only the final chunk.
-                let tc = now()
-                sessionPool.insert(try captureSnapshot(kind: .rewind, tokens: Array(prompt[..<i]),
-                                                       mediaSpans: prefixMedia, mtpAligned: useMTP))
-                cacheNs += now() - tc
+            if o.usePrefixCache && i == lastStart && i > 0 {
+                if i > resume || !rewindMatches {
+                    // Rewind point: Retry / Stop + resend of this prompt re-prefills only the final chunk.
+                    let tc = now()
+                    let snap = try captureSnapshot(kind: .rewind, tokens: Array(prompt[..<i]),
+                                                   mediaSpans: prefixMedia, mtpAligned: useMTP)
+                    sessionPool.insert(snap)
+                    promptAnchorSnapshot = snap
+                    cacheNs += now() - tc
+                } else {
+                    promptAnchorSnapshot = sessionPool.rewindSnapshot(matching: prompt[..<i], mediaSpans: prefixMedia)
+                        ?? resumedSnapshot
+                }
             }
             var end = min(prompt.count, (i / prefillStep + 1) * prefillStep)
             if o.usePrefixCache && i < lastStart && end > lastStart { end = lastStart }
+            while cpIdx < checkpointTargets.count && checkpointTargets[cpIdx] <= i { cpIdx += 1 }
+            if o.usePrefixCache && cpIdx < checkpointTargets.count && end > checkpointTargets[cpIdx] {
+                end = checkpointTargets[cpIdx]
+            }
+            let isCheckpointEnd = o.usePrefixCache && cpIdx < checkpointTargets.count && end == checkpointTargets[cpIdx]
             let chunk = prompt[i..<end].map { Int32($0) }
             let isLast = end == prompt.count
             writeTokens(chunk, to: scratch.tokens)
@@ -3393,9 +3509,12 @@ public final class MistralEngine: @unchecked Sendable {
                 if pureGreedy { try encodeArgmax(s, x: ref(scratch.hidden, floats: (chunk.count - 1) * D), rows: 1) }
                 else { try sampleLast(s, row: chunk.count - 1) }
             } else if useMTP {
-                writeTokens(prompt[(i + 1)...end].map { Int32($0) }, to: scratch.mtpTokens)
-                try encodeMTP(s, tokens: ref(scratch.mtpTokens), hidden: ref(scratch.hidden),
-                              rows: chunk.count, tokenStartPos: i + 1)
+                let mtpRows = isCheckpointEnd ? chunk.count - 1 : chunk.count
+                if mtpRows > 0 {
+                    writeTokens(prompt[(i + 1)...(i + mtpRows)].map { Int32($0) }, to: scratch.mtpTokens)
+                    try encodeMTP(s, tokens: ref(scratch.mtpTokens), hidden: ref(scratch.hidden),
+                                  rows: mtpRows, tokenStartPos: i + 1)
+                }
             }
             try finishSession(s)
             position += chunk.count
@@ -3408,7 +3527,29 @@ public final class MistralEngine: @unchecked Sendable {
                     }
                 }
             }
-            if !isLast && useMTP { mtpPosition += chunk.count }
+            if !isLast && useMTP { mtpPosition += isCheckpointEnd ? chunk.count - 1 : chunk.count }
+            if isCheckpointEnd {
+                // Capture sparse interior checkpoint before feeding `prompt[end]` into MTP row `end - 1`,
+                // so a later prompt sharing `prompt[..<end]` with a different `prompt[end]` stays bit-exact.
+                if useMTP && chunk.count > 1 {
+                    let hPtr = scratch.hidden.contents()
+                    memmove(hPtr, hPtr.advanced(by: (chunk.count - 1) * D * 4), D * 4)
+                }
+                let tc = now()
+                let cpMedia = mediaSpans.filter { $0.position + $0.count <= end }
+                sessionPool.insert(try captureSnapshot(kind: .checkpoint, tokens: Array(prompt[..<end]),
+                                                       mediaSpans: cpMedia, mtpAligned: useMTP))
+                cacheNs += now() - tc
+                if useMTP {
+                    writeTokens([Int32(prompt[end])], to: scratch.mtpTokens)
+                    let ms = try session()
+                    try encodeMTP(ms, tokens: ref(scratch.mtpTokens), hidden: ref(scratch.hidden),
+                                  rows: 1, tokenStartPos: end)
+                    try finishSession(ms)
+                    mtpPosition += 1
+                }
+                cpIdx += 1
+            }
             if isLast {
                 if pureGreedy {
                     first = Int(outIdxP[0])
@@ -4412,6 +4553,14 @@ public final class MistralEngine: @unchecked Sendable {
         // the state); MTP stays aligned only if this request fed it.
         precondition(prompt.count + committed.count == position,
                      "live tokens \(prompt.count + committed.count) != position \(position)")
+        if o.usePrefixCache && (emittedThink || (o.decodeRoutingDiffersFromPrompt && !committed.isEmpty)),
+           let anchor = promptAnchorSnapshot {
+            // Promote the pre-reply prompt anchor to `.session` (zero KV copy via shared pages) so chat switches
+            // cannot evict the reusable anchor when clients strip `[THINK]` or when decode routing differs.
+            var s = anchor
+            s.kind = .session
+            sessionPool.insert(s)
+        }
         if o.decodeRoutingDiffersFromPrompt && !committed.isEmpty {
             // Reusing these reply rows would make the next answer depend on whether the cache survived. Leave the live
             // state unrecorded: the next turn resumes from the prompt snapshot and prefills the reply in full.
@@ -4420,6 +4569,7 @@ public final class MistralEngine: @unchecked Sendable {
             liveTokens = prompt + committed
             liveMediaSpans = mediaSpans
             liveMTPAligned = useMTP
+            liveContainsThink = emittedThink
             sessionPool.setLiveTokens(liveTokens.count)
         }
         emit(.finished(reason: finish, telemetry: tel))
