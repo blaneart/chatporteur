@@ -613,7 +613,8 @@ public final class LocalHTTPServer: @unchecked Sendable {
             "gpu_allocated_gib": Double(e.context.device.currentAllocatedSize) / Double(1 << 30),
             "prefix_cache": [
                 "enabled": config.usePrefixCache, "session_slots": h.sessionSlots,
-                "max_session_slots": h.maxSessionSlots, "rewind_slot": h.hasRewindSlot,
+                "max_session_slots": h.maxSessionSlots, "checkpoint_slots": h.checkpointSlots,
+                "rewind_slot": h.hasRewindSlot,
                 "bytes": h.bytes, "live_tokens": h.liveTokens, "live_hits": h.liveHits,
                 "pool_hits": h.poolHits, "misses": h.misses, "hit_rate": h.hitRate,
                 "cached_tokens": h.cachedTokens, "snapshots": h.snapshots,
@@ -646,7 +647,12 @@ public final class LocalHTTPServer: @unchecked Sendable {
             transform(&o)
             if !p.speculative { o.useMTP = false; o.usePLD = false }
         }
-        return (try p.multimodalPrompt(tok, config: e.config), o)
+        let prompt = try p.multimodalPrompt(tok, config: e.config)
+        if let sysLen = tok.systemPrefixTokenCount(p.messages, reasoningEffort: p.reasoningEffort, toolsJSON: p.toolsJSON),
+           sysLen >= 64 && sysLen < prompt.tokens.count {
+            o.checkpointPositions.append(sysLen)
+        }
+        return (prompt, o)
     }
 
     /// A 400 message if the prompt doesn't fit the context window. Checked before a stream starts, since a stream has

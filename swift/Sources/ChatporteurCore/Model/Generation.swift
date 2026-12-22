@@ -46,6 +46,9 @@ public struct GenerationOptions: Sendable {
     /// HotSession prefix cache: resume from the live GPU state (zero copy) or an exact-prefix CPU snapshot and
     /// prefill only the uncached suffix. Exact: identical tokens to a cold prefill. Live per request (no reload).
     public var usePrefixCache: Bool = true
+    /// Optional token offsets inside the prompt at which to capture sparse interior `.checkpoint` snapshots
+    /// (for example, the end of a shared system + tools prefix).
+    public var checkpointPositions: [Int] = []
     /// Shortcut-MoE async GPU+NVMe overlap: hoist router + start cold `pread`s before GDP/MQA attention & shared experts.
     /// 100% zero-loss (bit-exact with serial execution).
     public var asyncExpertOverlap: Bool = true

@@ -8,7 +8,10 @@ final class HotSessionTests: XCTestCase {
     static let cfg = EngineTests.cfg
     static let store = EngineTests.store
 
-    func makeEngine(maxRows: Int = 32, slots: Int = 3, mtp: Bool = true) throws -> MistralEngine {
+    func makeEngine(maxRows: Int = 32, slots: Int = 3, mtp: Bool = true,
+                    tokenizer: TekkenTokenizer? = nil,
+                    checkpointMilestones: [Int] = [4_096, 16_384, 32_768],
+                    kvPageRows: Int = 2_048) throws -> MistralEngine {
         var o = EngineOptions()
         o.maxContext = 512
         o.maxBatchRows = maxRows
@@ -16,7 +19,40 @@ final class HotSessionTests: XCTestCase {
         o.pinResidency = false
         o.sessionSlots = slots
         o.loadMTP = mtp
-        return try MistralEngine(config: Self.cfg, weights: Self.store, options: o, context: TS.ctx)
+        o.checkpointMilestones = checkpointMilestones
+        o.kvPageRows = kvPageRows
+        return try MistralEngine(config: Self.cfg, weights: Self.store, tokenizer: tokenizer, options: o, context: TS.ctx)
+    }
+
+    func makeThinkTokenizer(thinkStartId: Int, thinkEndId: Int) throws -> TekkenTokenizer {
+        let dir = NSTemporaryDirectory() + "m5tok-\(UUID().uuidString)"
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        var added: [[String: Any]] = [
+            ["id": 1, "content": "<s>", "special": true],
+            ["id": 2, "content": "</s>", "special": true],
+            ["id": thinkStartId, "content": "[THINK]", "special": true],
+        ]
+        if thinkEndId != thinkStartId {
+            added.append(["id": thinkEndId, "content": "[/THINK]", "special": true])
+        }
+        // Minimal byte-level vocab covering ASCII so `encode`/`systemPrefixTokenCount` work cleanly too.
+        var vocab: [String: Int] = ["<s>": 1, "</s>": 2]
+        var nextId = 40
+        for (b, ch) in TekkenTokenizer.byteEncoder.enumerated() where b >= 32 && b < 127 {
+            let s = String(ch)
+            while nextId == thinkStartId || nextId == thinkEndId { nextId += 1 }
+            vocab[s] = nextId
+            nextId += 1
+        }
+        let json: [String: Any] = [
+            "model": ["type": "BPE", "vocab": vocab, "merges": []],
+            "added_tokens": added,
+        ]
+        let path = dir + "/tokenizer.json"
+        let data = try JSONSerialization.data(withJSONObject: json)
+        try data.write(to: URL(fileURLWithPath: path))
+        return try TekkenTokenizer(tokenizerJSON: path)
     }
 
     func opts(_ n: Int, mtp: Bool, cache: Bool = true) -> GenerationOptions {
@@ -292,5 +328,247 @@ final class HotSessionTests: XCTestCase {
         XCTAssertGreaterThan(hot.telemetry.cachedPrefixTokens, 0)
         o.usePrefixCache = false
         XCTAssertEqual(hot.tokens, try coldEngine.generateTokens(prompt: p2, options: o).tokens, "sampled turn 2 == cold")
+    }
+
+    // MARK: Phase 2: checkpoints, paged KV sharing, [THINK] anchor retention
+
+    func testPoolCheckpointsEvictionHookAndTieBreak() {
+        var evicted: [(SessionSnapshot.Kind, [Int])] = []
+        let p = HotSessionPool(maxSessionSlots: 2, maxCheckpointSlots: 2, maxBytes: 10_000)
+        p.onEvict = { evicted.append(($0.kind, $0.tokens)) }
+
+        // Rewind replacement must not fire onEvict.
+        p.insert(snap([1, 2], .rewind))
+        p.insert(snap([1, 2, 3], .rewind))
+        XCTAssertTrue(evicted.isEmpty)
+
+        // Longer .session must never remove .checkpoint, and supersede must not fire onEvict.
+        p.insert(snap([1, 2, 3], .checkpoint))
+        p.insert(snap([1, 2, 3], .session))
+        p.insert(snap([1, 2, 3, 4], .session))
+        XCTAssertEqual(p.checkpointTokens, [[1, 2, 3]])
+        XCTAssertEqual(p.slotTokens, [[1, 2, 3, 4]])
+        XCTAssertTrue(evicted.isEmpty)
+
+        // Tie-break prefers .session > .checkpoint > .rewind.
+        p.insert(snap([10, 11], .rewind))
+        p.insert(snap([10, 11], .checkpoint))
+        XCTAssertEqual(p.bestMatch(for: [10, 11, 12], requireMTP: false)?.kind, .checkpoint)
+        p.insert(snap([10, 11], .session))
+        XCTAssertEqual(p.bestMatch(for: [10, 11, 12], requireMTP: false)?.kind, .session)
+
+        // longestPrefixForSharing includes equal length.
+        XCTAssertEqual(p.longestPrefixForSharing(of: [10, 11])?.tokens, [10, 11])
+        XCTAssertEqual(p.longestPrefixForSharing(of: [10, 11])?.kind, .session)
+
+        // Slot-cap eviction fires onEvict for .session and .checkpoint.
+        p.insert(snap([20, 21], .session)) // evicts [1, 2, 3, 4] (LRU session)
+        XCTAssertEqual(evicted.count, 1)
+        XCTAssertEqual(evicted[0].0, .session)
+        XCTAssertEqual(evicted[0].1, [1, 2, 3, 4])
+
+        p.insert(snap([30, 31], .checkpoint)) // evicts [1, 2, 3] (LRU checkpoint)
+        XCTAssertEqual(evicted.count, 2)
+        XCTAssertEqual(evicted[1].0, .checkpoint)
+        XCTAssertEqual(evicted[1].1, [1, 2, 3])
+        XCTAssertEqual(p.stats.checkpointSlots, 2)
+        XCTAssertEqual(p.stats.maxCheckpointSlots, 2)
+
+        // Byte-cap eviction fires onEvict across sessions and checkpoints (oldest first).
+        let sharedPage = SnapshotPage(data: Data(count: 100))
+        let bp = HotSessionPool(maxSessionSlots: 4, maxCheckpointSlots: 4, maxBytes: 260)
+        var byteEvicted: [[Int]] = []
+        bp.onEvict = { byteEvicted.append($0.tokens) }
+        bp.insert(SessionSnapshot(kind: .checkpoint, tokens: [1], mtpPosition: 0, mtpAligned: false,
+                                  pagedBlobs: [SnapshotBlob(pages: [sharedPage])])) // 108 B
+        bp.insert(SessionSnapshot(kind: .session, tokens: [2], mtpPosition: 0, mtpAligned: false,
+                                  pagedBlobs: [SnapshotBlob(pages: [sharedPage, SnapshotPage(data: Data(count: 100))])])) // +108 B = 216 B
+        XCTAssertTrue(byteEvicted.isEmpty)
+        bp.insert(SessionSnapshot(kind: .session, tokens: [3], mtpPosition: 0, mtpAligned: false,
+                                  pagedBlobs: [SnapshotBlob(pages: [SnapshotPage(data: Data(count: 100))])])) // +108 B = 324 > 260; dropping [1] alone keeps sharedPage via [2] (316 B), so [2] is also evicted
+        XCTAssertEqual(byteEvicted, [[1], [2]])
+        XCTAssertEqual(bp.stats.bytes, 108)
+
+        // removeAll must not fire onEvict.
+        evicted.removeAll()
+        p.removeAll()
+        XCTAssertTrue(evicted.isEmpty)
+        XCTAssertEqual(p.stats.sessionSlots, 0)
+        XCTAssertEqual(p.stats.checkpointSlots, 0)
+
+        // maxCheckpointSlots == 0 ignores checkpoint inserts.
+        let noCP = HotSessionPool(maxSessionSlots: 2, maxCheckpointSlots: 0)
+        noCP.insert(snap([1, 2], .checkpoint))
+        XCTAssertEqual(noCP.stats.checkpointSlots, 0)
+    }
+
+    func testMultiPageSnapshotBlobFileRoundTrip() throws {
+        let p1 = SnapshotPage(data: Data([1, 2, 3]))
+        let p2 = SnapshotPage(data: Data([4, 5]))
+        let s = SessionSnapshot(kind: .checkpoint, tokens: [10, 11, 12], mtpPosition: 2, mtpAligned: true,
+                                pagedBlobs: [SnapshotBlob(pages: [p1, p2]), SnapshotBlob(pages: [])])
+        let encoded = SessionFile.encode(s, checksum: 99)
+        let decoded = try SessionFile.decode(encoded, checksum: 99)
+        XCTAssertEqual(decoded.blobs, [Data([1, 2, 3, 4, 5]), Data()])
+        XCTAssertEqual(decoded.tokens, s.tokens)
+        XCTAssertEqual(decoded.mtpPosition, 2)
+        XCTAssertTrue(decoded.mtpAligned)
+    }
+
+    func testSystemPrefixTokenCountMatchesEncodeChat() throws {
+        let dir = NSTemporaryDirectory() + "m5sys-\(UUID().uuidString)"
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        var added: [[String: Any]] = []
+        let specials = ["<s>", "</s>", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[INST]", "[/INST]",
+                        "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]"]
+        var vocab: [String: Int] = [:]
+        for (idx, sp) in specials.enumerated() {
+            let id = idx + 1
+            vocab[sp] = id
+            added.append(["id": id, "content": sp, "special": true])
+        }
+        var nextId = 20
+        for (b, ch) in TekkenTokenizer.byteEncoder.enumerated() where b >= 32 && b < 127 {
+            vocab[String(ch)] = nextId
+            nextId += 1
+        }
+        let path = dir + "/tokenizer.json"
+        try JSONSerialization.data(withJSONObject: [
+            "model": ["type": "BPE", "vocab": vocab, "merges": []],
+            "added_tokens": added,
+        ]).write(to: URL(fileURLWithPath: path))
+        let tok = try TekkenTokenizer(tokenizerJSON: path)
+
+        XCTAssertNil(tok.systemPrefixTokenCount([.user("hello")]))
+        XCTAssertNil(tok.systemPrefixTokenCount([.system("only sys")]))
+
+        let tools = #"[{"type":"function","function":{"name":"f"}}]"#
+        for (msgs, tj) in [
+            ([ChatMessage.system("You are concise."), .user("Hi!")], nil as String?),
+            ([ChatMessage.user("Use tool")], tools),
+            ([ChatMessage.system("Sys"), .user("Hi")], tools),
+        ] {
+            let full = tok.encodeChat(msgs, reasoningEffort: .medium, toolsJSON: tj)
+            let count = try XCTUnwrap(tok.systemPrefixTokenCount(msgs, reasoningEffort: .medium, toolsJSON: tj))
+            let instId = try XCTUnwrap(tok.tokenId("[INST]"))
+            XCTAssertEqual(full[count], instId, "prefix boundary must sit right before first [INST]")
+            XCTAssertGreaterThan(count, 0)
+        }
+    }
+
+    /// Chat A emits `[THINK]` + reasoning + answer -> Chat B overwrites `.rewind` -> Chat A Turn 2 (reasoning stripped)
+    /// must still hit Chat A's promoted pre-`[THINK]` `.session` anchor and match cold bit-exact.
+    func testThinkChatSwitchRetainsPromptAnchorAndMatchesCold() throws {
+        for mtp in [false, true] {
+            let pA = prompt(50, 29) // lastStart = 24
+            let a1 = try cold(pA, 16, mtp: mtp)
+            let thinkStart = a1[0]
+            let thinkEnd = a1.dropFirst().first { $0 != thinkStart } ?? (thinkStart == 99 ? 100 : 99)
+            let tok = try makeThinkTokenizer(thinkStartId: thinkStart, thinkEndId: thinkEnd)
+            let e = try makeEngine(slots: 3, mtp: mtp, tokenizer: tok)
+
+            // Turn 1 of Chat A: emits [THINK] (first token == thinkStart).
+            let (gotA1, _) = try gen(e, pA, 16, mtp: mtp)
+            XCTAssertEqual(gotA1, a1)
+            XCTAssertTrue(e.sessionPool.slotTokens.contains(Array(pA[..<24])),
+                          "pre-[THINK] anchor must be promoted to .session (MTP=\(mtp))")
+
+            // Client keeping reasoning still hits live state directly.
+            let pKeep = e.liveTokens + [7, 8]
+            let (gotKeep, tKeep) = try gen(e, pKeep, 8, mtp: mtp)
+            XCTAssertEqual(tKeep.prefixCacheSource, "live", "MTP=\(mtp)")
+            XCTAssertEqual(gotKeep, try cold(pKeep, 8, mtp: mtp))
+
+            // Now run Chat A again so liveTokens contains [THINK], then switch to Chat B (overwrites .rewind).
+            let e2 = try makeEngine(slots: 3, mtp: mtp, tokenizer: tok)
+            let (rA1, _) = try gen(e2, pA, 16, mtp: mtp)
+            XCTAssertEqual(rA1, a1)
+            let pB = prompt(51, 21)
+            _ = try gen(e2, pB, 8, mtp: mtp)
+            XCTAssertEqual(e2.sessionPool.rewindTokens, Array(pB[..<16]), "Chat B must overwrite .rewind")
+
+            // Chat A Turn 2 with reasoning stripped: must hit retained anchor in pool and match cold bit-exact.
+            let pA2 = pA + Array(a1.dropFirst(4)) + [9, 10, 11]
+            let (gotA2, tA2) = try gen(e2, pA2, 12, mtp: mtp)
+            XCTAssertEqual(tA2.prefixCacheSource, "pool", "MTP=\(mtp)")
+            XCTAssertGreaterThanOrEqual(tA2.cachedPrefixTokens, pA.count - 8, "MTP=\(mtp)")
+            XCTAssertEqual(gotA2, try cold(pA2, 12, mtp: mtp), "Chat A turn 2 after [THINK] switch MTP=\(mtp)")
+        }
+    }
+
+    /// Two chats sharing a system prompt prefix captured via `checkpointPositions`: the second chat hits `.checkpoint`
+    /// even after the first chat completes and displaces into a longer `.session`, and matches cold bit-exact even
+    /// when the very next token after `sysLen` diverges.
+    func testSharedSystemPromptCheckpointHit() throws {
+        for mtp in [false, true] {
+            let e = try makeEngine(slots: 3, mtp: mtp)
+            let sysLen = 19 // intentionally not a multiple of 8 or chunkRows
+            let sys = prompt(70, sysLen)
+            let pA = sys + [101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112]
+            let pB = sys + [201, 202, 203, 204, 205, 206, 207, 208, 209, 210]
+
+            var o = opts(10, mtp: mtp)
+            o.checkpointPositions = [sysLen]
+            _ = try e.generateTokens(prompt: pA, options: o)
+
+            // Displace pA into a longer .session via an unrelated chat; checkpoint must survive.
+            _ = try gen(e, prompt(71, 20), 6, mtp: mtp)
+            XCTAssertEqual(e.hotSessionStats.checkpointSlots, 1, "MTP=\(mtp)")
+            XCTAssertEqual(e.sessionPool.checkpointTokens, [sys], "MTP=\(mtp)")
+
+            let (gotB, tB) = try gen(e, pB, 10, mtp: mtp)
+            XCTAssertEqual(tB.prefixCacheSource, "pool", "MTP=\(mtp)")
+            XCTAssertEqual(tB.cachedPrefixTokens, sysLen, "MTP=\(mtp)")
+            XCTAssertEqual(gotB, try cold(pB, 10, mtp: mtp), "shared system checkpoint parity MTP=\(mtp)")
+        }
+    }
+
+    /// With `kvPageRows = 8` and `checkpointMilestones = [16, 32]`, a 48-token prompt saves checkpoints that survive
+    /// a longer `.session`, share immutable `SnapshotPage`s, and deduplicate pooled RAM bytes.
+    func testPagedKVSharingDeduplicatesRAMAcrossCheckpoints() throws {
+        for mtp in [false, true] {
+            let e = try makeEngine(slots: 3, mtp: mtp, checkpointMilestones: [16, 32], kvPageRows: 8)
+            let p = prompt(90, 48)
+            _ = try gen(e, p, 8, mtp: mtp)
+            let fullHist = e.liveTokens
+            // Switch to unrelated chat so `fullHist` is captured as a `.session` sharing pages with checkpoints.
+            _ = try gen(e, prompt(91, 12), 6, mtp: mtp)
+
+            let cp16 = try XCTUnwrap(e.sessionPool.bestMatch(for: Array(p[..<16]) + [333], requireMTP: mtp))
+            let cp32 = try XCTUnwrap(e.sessionPool.bestMatch(for: Array(p[..<32]) + [333], requireMTP: mtp))
+            let sess = try XCTUnwrap(e.sessionPool.bestMatch(for: fullHist + [333], requireMTP: mtp))
+            XCTAssertEqual(cp16.kind, .checkpoint)
+            XCTAssertEqual(cp16.tokens.count, 16)
+            XCTAssertEqual(cp32.kind, .checkpoint)
+            XCTAssertEqual(cp32.tokens.count, 32)
+            XCTAssertEqual(sess.kind, .session)
+
+            XCTAssertFalse(cp16.sharedPageIDs.intersection(cp32.sharedPageIDs).isEmpty,
+                           "checkpoint 16 and 32 must share KV pages (MTP=\(mtp))")
+            XCTAssertFalse(cp32.sharedPageIDs.intersection(sess.sharedPageIDs).isEmpty,
+                           "checkpoint 32 and session must share KV pages (MTP=\(mtp))")
+
+            let rewindTokens = try XCTUnwrap(e.sessionPool.rewindTokens)
+            let rewind = try XCTUnwrap(e.sessionPool.rewindSnapshot(matching: rewindTokens[...],
+                                                                    mediaSpans: e.sessionPool.rewindMediaSpans ?? []))
+            let standaloneSum = cp16.byteCount + cp32.byteCount + sess.byteCount + rewind.byteCount
+            let statsBytes = e.sessionPool.stats.bytes
+            XCTAssertLessThan(statsBytes, standaloneSum,
+                              "deduplicated pool bytes must be strictly less than standalone snapshot sum (MTP=\(mtp))")
+
+            // Restoring each interior checkpoint on a divergent suffix matches cold bit-exact.
+            let div16 = Array(p[..<16]) + [401, 402, 403, 404, 405]
+            let (a16, t16) = try gen(e, div16, 8, mtp: mtp)
+            XCTAssertEqual(t16.prefixCacheSource, "pool")
+            XCTAssertEqual(t16.cachedPrefixTokens, 16)
+            XCTAssertEqual(a16, try cold(div16, 8, mtp: mtp), "checkpoint 16 parity MTP=\(mtp)")
+
+            let div32 = Array(p[..<32]) + [411, 412, 413, 414, 415]
+            let (a32, t32) = try gen(e, div32, 8, mtp: mtp)
+            XCTAssertEqual(t32.prefixCacheSource, "pool")
+            XCTAssertEqual(t32.cachedPrefixTokens, 32)
+            XCTAssertEqual(a32, try cold(div32, 8, mtp: mtp), "checkpoint 32 parity MTP=\(mtp)")
+        }
     }
 }

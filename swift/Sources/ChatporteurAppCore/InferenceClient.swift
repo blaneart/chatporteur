@@ -590,7 +590,16 @@ public actor NativeMetalInferenceClient: InferenceBackend {
                 case .assistant: return .assistant(m.content)
                 }
             }
-            upstream = engine.generate(messages: msgs, options: o)
+            if let tok = engine.tokenizer,
+               let prompt = try? tok.encodeMultimodalChat(msgs, config: engine.config, reasoningEffort: o.reasoningEffort) {
+                if let sysLen = tok.systemPrefixTokenCount(msgs, reasoningEffort: o.reasoningEffort),
+                   sysLen >= 64 && sysLen < prompt.tokens.count {
+                    o.checkpointPositions.append(sysLen)
+                }
+                upstream = engine.generate(prompt: prompt, options: o)
+            } else {
+                upstream = engine.generate(messages: msgs, options: o)
+            }
         }
         let words = demoWords, nReason = demoReasoningCount
         let totalExperts = engine.config.nRoutedExperts

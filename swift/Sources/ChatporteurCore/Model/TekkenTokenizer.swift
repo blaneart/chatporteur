@@ -493,6 +493,35 @@ public final class TekkenTokenizer: @unchecked Sendable {
         encode(chatSegments(messages, reasoningEffort: reasoningEffort, toolsJSON: toolsJSON))
     }
 
+    /// Token count of the shared prefix strictly before the first `.user` message's `[INST]`
+    /// (`[BOS] + leading .system + [AVAILABLE_TOOLS]... + [MODEL_SETTINGS]...`).
+    /// Returns `nil` when there is neither a leading `.system` message nor a non-empty `toolsJSON`.
+    public func systemPrefixTokenCount(_ messages: [ChatMessage], reasoningEffort: ReasoningEffort = .high,
+                                       toolsJSON: String? = nil) -> Int? {
+        let hasTools = toolsJSON.map { !$0.isEmpty } ?? false
+        let hasLeadingSystem = messages.first?.role == .system
+        guard hasLeadingSystem || hasTools else { return nil }
+        var s: [PromptSegment] = [.control(bosToken)]
+        var sawFirstUser = false
+        for m in messages {
+            switch m.role {
+            case .system:
+                s += [.control("[SYSTEM_PROMPT]"), .text(m.content), .control("[/SYSTEM_PROMPT]")]
+            case .user:
+                if hasTools, let t = toolsJSON {
+                    s += [.control("[AVAILABLE_TOOLS]"), .text(t), .control("[/AVAILABLE_TOOLS]")]
+                }
+                s.append(.control("[MODEL_SETTINGS]{\"reasoning_effort\": \"" + reasoningEffort.templateValue + "\"}[/MODEL_SETTINGS]"))
+                sawFirstUser = true
+            default:
+                return nil
+            }
+            if sawFirstUser { break }
+        }
+        guard sawFirstUser else { return nil }
+        return encode(s).count
+    }
+
     /// Encode a Mistral 5 chat including Pixtral image placeholder expansion (`[IMG]` / `[IMG_BREAK]` / `[IMG_END]`).
     /// For text-only chats this produces the exact same token IDs as `encodeChat` with zero extra work.
     public func encodeMultimodalChat(_ messages: [ChatMessage], config: MistralModelConfig,
