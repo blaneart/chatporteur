@@ -1,0 +1,25 @@
+swift/Sources/ChatporteurCore/Model/Generation.swift
+  s_25c520834ff4b9::t_6989ae6e7746a5 294-295
+swift/Sources/ChatporteurCore/Model/MistralEngine.swift
+  s_25c520834ff4b9::t_ec955d6efe1486 3725,3842
+swift/Sources/ChatporteurCore/Server/StopSequenceFilter.swift
+  s_25c520834ff4b9::t_2d78a66eb4ed58 22
+swift/Tests/ChatporteurCoreTests/ModelTests.swift
+  s_25c520834ff4b9::t_c51bc51ebc5a66 315
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d5ddc2f4213615d009f5499ad02ba7649dbeab32",
+  "prompts": {},
+  "sessions": {
+    "s_25c520834ff4b9": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "6689e4c1-ba3e-48e5-99b8-49363184b69e",
+        "model": "unknown"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
