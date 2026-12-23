@@ -1,0 +1,49 @@
+swift/Package.swift
+  s_8c5f17cfe854f5::t_494eb18b3d000c 33,37
+swift/Plugins/EmbedShadersPlugin/plugin.swift
+  s_8c5f17cfe854f5::t_731ffff775b254 4-5,11-15,20-21
+swift/Sources/ChatporteurCLI/Transcribe.swift
+  s_8c5f17cfe854f5::t_967744c001a3e3 1-68
+swift/Sources/ChatporteurCLI/main.swift
+  s_8c5f17cfe854f5::t_01962b7a194ac5 1626-1630,1689-1694
+swift/Sources/ChatporteurCore/Metal/MetalContext.swift
+  s_8c5f17cfe854f5::t_6838e0b76fb58b 348-349,374,386-400,413-415
+swift/Sources/ChatporteurCore/Metal/VoxtralShaders.metal
+  s_8c5f17cfe854f5::t_f2a4c9571ea879 1-112
+swift/Sources/ChatporteurCore/Voxtral/AudioFileReader.swift
+  s_8c5f17cfe854f5::t_fa0d925e664851 1-35
+swift/Sources/ChatporteurCore/Voxtral/VoxtralConfig.swift
+  s_8c5f17cfe854f5::t_a2e2ab195ab9e6 1-89
+swift/Sources/ChatporteurCore/Voxtral/VoxtralConverter.swift
+  s_8c5f17cfe854f5::t_7724465911b329 1-176
+swift/Sources/ChatporteurCore/Voxtral/VoxtralEngine.swift
+  s_8c5f17cfe854f5::t_8527bf4004e630 1-361
+swift/Sources/ChatporteurCore/Voxtral/VoxtralMel.swift
+  s_8c5f17cfe854f5::t_c0ff3f80f085b2 1-78
+swift/Sources/ChatporteurCore/Voxtral/VoxtralStream.swift
+  s_8c5f17cfe854f5::t_aa3ba5eb7d89f5 1-110
+swift/Sources/ChatporteurCore/Voxtral/VoxtralTokenizer.swift
+  s_8c5f17cfe854f5::t_bb10f46820feac 1-57
+swift/Sources/ShaderEmbedder/main.swift
+  s_8c5f17cfe854f5::t_5cec103e4ea1f0 16-17,22-23
+swift/Tests/ChatporteurCoreTests/VoxtralTests.swift
+  s_8c5f17cfe854f5::t_5b447db60d92a2 1-288
+docs/DESIGN.md
+  s_8c5f17cfe854f5::t_37d71c5e72ac50 287-309,361-362
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "91554de8a141c555f4da64a02b1b5053bd56fec3",
+  "prompts": {},
+  "sessions": {
+    "s_8c5f17cfe854f5": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "cdc015bd-6e3a-4508-afb8-61184a5ac508",
+        "model": "unknown"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
