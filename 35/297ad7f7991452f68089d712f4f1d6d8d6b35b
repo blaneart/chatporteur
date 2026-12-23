@@ -1,0 +1,71 @@
+swift/Sources/Chatporteur/ChatporteurApp.swift
+  s_cefa445f08ed02::t_fb112df6b8e9a7 89
+swift/Sources/Chatporteur/ConversationSidebarView.swift
+  s_cefa445f08ed02::t_ac8458fe316c1b 31,90
+swift/Sources/Chatporteur/InspectorView.swift
+  s_cefa445f08ed02::t_96d0d9104f97fc 18,323-395
+swift/Sources/ChatporteurAppCore/AppState.swift
+  s_4912c28b22ec83::t_0cdd6e72e4ffad 315-320,330-357,572,581,594-678,1012,1020-1023,1070,1077,1201-1204,1326,1448,1489-1500,1594-1595,1997,2041-2042,2050-2051,2065-2069,2111-2116
+swift/Sources/ChatporteurAppCore/Downloads/AdapterDownloads.swift
+  s_cefa445f08ed02::t_debd2766a19065 1-368
+swift/Sources/ChatporteurAppCore/Downloads/LoRACatalog.swift
+  s_cefa445f08ed02::t_d37a7bc57e350f 1-162
+swift/Sources/ChatporteurCore/Model/LoRAAdapter.swift
+  s_4912c28b22ec83::t_38eea5ad5a6ef1 1-462
+swift/Sources/ChatporteurCore/Model/MistralEngine.swift
+  s_4912c28b22ec83::t_6c29a658bcce3b 222,224,233,240,254-256,443-454,922-924,1214-1281,1701-1702,1707,1709,1718-1719,1876,1904,1909,1912,1934,2005,2013,2018,2021,2137,2177,2199,2230,2233,2258-2268,2288,2375,2383-2388,2477-2479,2554-2556,2775-2777,2781-2783,2786-2788,3091,3134,3197,3259,3548,3563
+swift/Tests/ChatporteurAppTests/AdapterManagerTests.swift
+  s_4912c28b22ec83::t_b75918e4cd4557 1-338
+swift/Tests/ChatporteurCoreTests/LoRATests.swift
+  s_4912c28b22ec83::t_b952079e5cb073 1-353
+swift/Sources/Chatporteur/AdapterManagerView.swift
+  s_4912c28b22ec83::t_50cdbf3393c956 1-409
+swift/Sources/Chatporteur/PromptComposerView.swift
+  s_4912c28b22ec83::t_f51ad3d4e4e658 216
+swift/Sources/Chatporteur/RootView.swift
+  s_4912c28b22ec83::t_8ce268578f8431 21-26,28-29,37-39,41,66-67,89,103,115,119-127,129-136,139-140,142-143,145-177
+swift/Sources/Chatporteur/Tabby.swift
+  s_4912c28b22ec83::t_5029ce79048446 6-16,18,21-28,69-70,72-74,103-285,292-320,322-331,341-348,352,355-357,359-361,364,366,368
+swift/Sources/Chatporteur/TabbyView.swift
+  s_4912c28b22ec83::t_e8ac0671832dfd 4-18,20,24,48-49,51-72,74,79-81
+swift/Sources/Chatporteur/TranscriptView.swift
+  s_4912c28b22ec83::t_947da32f5ea419 104,109-119,335,337-343
+swift/Sources/ChatporteurAppCore/ConversationStore.swift
+  s_4912c28b22ec83::t_e6e5699133664d 101-104,108-109,113,118,132-134,144-146
+swift/Sources/ChatporteurAppCore/InferenceClient.swift
+  s_4912c28b22ec83::t_dabdc3ac340cec 442-443,450,812-826
+swift/Sources/ChatporteurCLI/main.swift
+  s_4912c28b22ec83::t_2b97a641071280 1128-1136,1383-1391,1629
+swift/Sources/ChatporteurCore/Metal/MetalContext.swift
+  s_4912c28b22ec83::t_37a0970c1440a9 149-157,1679-1702
+swift/Sources/ChatporteurCore/Metal/MistralShaders.metal
+  s_4912c28b22ec83::t_85884dc29e858a 9400-9454
+swift/Tests/ChatporteurAppTests/ScriptedBackend.swift
+  s_4912c28b22ec83::t_316fbe085d72f6 19-21,36-42,66,73
+swift/Tests/ChatporteurCoreTests/KernelTests.swift
+  s_4912c28b22ec83::t_6cf57572571523 12
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "35297ad7f7991452f68089d712f4f1d6d8d6b35b",
+  "prompts": {},
+  "sessions": {
+    "s_4912c28b22ec83": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a7dad880-2812-43e2-9d2a-f10a4f1acdad",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    },
+    "s_cefa445f08ed02": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a247-5b9c-70a2-9445-78b71043f4c7",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
