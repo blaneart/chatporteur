@@ -1055,6 +1055,7 @@ func modeOptions(_ mode: String, _ args: [String], maxTokens: Int, effort: Reaso
     o.diagnoseDraftHead = args.contains("--diag-draft-head")
     if let v = flagValue(args, "--temperature").flatMap(Float.init) { o.temperature = max(0, v) }
     if let v = flagValue(args, "--top-p").flatMap(Float.init) { o.topP = min(max(v, 0.05), 1.0) }
+    if let v = flagValue(args, "--min-p").flatMap(Float.init) { o.minP = min(max(v, 0), 1) }
     if let v = flagValue(args, "--repetition-penalty").flatMap(Float.init) { o.repetitionPenalty = max(1.0, v) }
     if let v = flagValue(args, "--seed").flatMap(UInt64.init) { o.seed = v }
     if args.contains("--no-loop-breaker") { o.loopBreaker = false }
@@ -1091,7 +1092,7 @@ func describe(_ o: GenerationOptions, streamed: Bool = true) -> String {
         if o.selfSpeculateDraftShadowGDPBits > 0 { extra += ",dgdp=q\(o.selfSpeculateDraftShadowGDPBits)" }
         extra += ")"
     }
-    if o.temperature > 0 { extra += String(format: " | T=%.2f topP=%.2f", o.temperature, o.topP) }
+    if o.temperature > 0 { extra += String(format: " | T=%.2f topP=%.2f minP=%.3f", o.temperature, o.topP, o.minP) }
     if o.repetitionPenalty > 1.0 { extra += String(format: " | rep=%.2f", o.repetitionPenalty) }
     if !o.loopBreaker { extra += " | loop-breaker off" }
     return "MTP \(f(o.useMTP)) | fast-draft-head \(f(o.fastDraftHead)) | fast-moe \(f(o.fastMoEKernel)) | PLD \(f(o.usePLD)) | "

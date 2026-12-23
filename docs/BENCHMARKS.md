@@ -157,6 +157,28 @@ changing topics, because 92% of the router weight keeps most of the ten experts.
 A cutoff of 75% with four or five experts took 488 s but kept eight of Flash's
 nine passes, so it was not adopted.
 
+#### Greedy or the recommended sampling?
+
+The model cards recommend temperature 1.0 and `min_p` 0.005, and Chatporteur is
+greedy by default. Nano ran both suites at the recommended setting on 2026-12-23,
+once per seed.
+
+| Suite | Greedy | Sampled, average | Lowest to highest | Seeds |
+| --- | ---: | ---: | ---: | ---: |
+| Long-form, with reasoning | 11/12 | 11.4/12 | 11 to 12 | [5](../benchmarks/results/nano-longform-seed1.jsonl) |
+| Short answers, no reasoning | 36/50 | 28.8/50 | 23 to 33 | 20 ([first 5](../benchmarks/results/nano-seed1.jsonl)) |
+
+With reasoning on, sampling did as well as greedy decoding. Without it, one
+unlikely token spoils a short exact answer, and no seed reached the greedy score.
+All prompts of one run share a seed, so runs differ more than 50 independent
+answers would.
+
+Sampled replies now use the certified output head and draft with the sampler's own
+random numbers. On six long-form prompts with the same seed, and so the same 1,772
+tokens, Nano went from 69.3 to 75.4 tokens/s (two runs each, within 0.4). Greedy
+replies to those prompts ran at 70.2. Compare speeds only on identical replies,
+since some texts are easier to draft than others.
+
 **Scope.** Twelve prompts can reveal a large regression. They don't replace
 GPQA, SWE-bench or any other full benchmark, and none of those has been run.
 
@@ -293,6 +315,8 @@ python3 benchmarks/quality.py --score benchmarks/results --transfer --mode prior
 python3 benchmarks/quality.py --score benchmarks/results --fresh json-01
 python3 benchmarks/quality.py --score benchmarks/results --longform --mode nano --mode flash --mode turbo --mode resident
 python3 benchmarks/quality.py --score benchmarks/results --longform --mode turbo --reverse
+python3 benchmarks/quality.py --score benchmarks/results --mode nano --seeds 5
+python3 benchmarks/quality.py --score benchmarks/results --longform --mode nano --seeds 5
 python3 benchmarks/quality.py --score benchmarks/results --fresh json-01 --mode prior --mode previous
 ```
 
@@ -317,9 +341,11 @@ Use `--mode nano`, `--mode flash` or `--mode turbo` for one run. If the app
 downloaded your models, replace `models` with the library shown by **Show in
 Finder**. Each mode loads a fresh engine. There is no warmup for this suite.
 After the first case, the expert cache stays warm, with prefix reuse disabled.
-The runner uses greedy decoding, low effort and an empty reasoning prefix
-(the CLI's `--direct` behavior). It allows 16,384 context tokens and enables
-speculation. Flash uses a 32 GiB budget and a 1.5× early-layer boost.
+`--seeds N` samples as the model cards recommend, once for each seed from 1 to
+N. Otherwise the runner uses greedy decoding. It uses low effort and an empty
+reasoning prefix (the CLI's `--direct` behavior). It allows 16,384 context
+tokens and enables speculation. Flash uses a 32 GiB budget and a 1.5×
+early-layer boost.
 
 The optional `--fresh ID` command repeats just that case three times, each
 in a new process. It resets the engine's expert cache between trials. It

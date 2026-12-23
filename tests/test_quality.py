@@ -108,3 +108,24 @@ def test_code_scoring_only_accepts_bounded_arithmetic():
     assert score(case, "(x-y)**2")
     for text in ["(x-y)**10", "abs(x-y)**2", "x//0", "x.__class__", "4", "4 # explanation", "2**(2**30)"]:
         assert not score(case, text)
+
+
+def test_sampled_runs_use_one_process_and_file_per_seed(monkeypatch, tmp_path, capsys):
+    calls = []
+
+    def run(command, *, input, **kwargs):
+        calls.append(command)
+        rows = [json.loads(line) for line in input.splitlines()]
+        answer = "1610" if command[-1] == "2" else "?"
+        out = [dict(id=r["id"], answer=answer, finish="eos", elapsedSeconds=1, streamedBytes=0) for r in rows]
+        return SimpleNamespace(stdout="".join(json.dumps(r) + "\n" for r in out))
+
+    monkeypatch.setattr("benchmarks.quality.subprocess.run", run)
+    monkeypatch.setattr(
+        sys, "argv", ["quality.py", "--mode", "nano", "--seeds", "2", "--out", str(tmp_path)]
+    )
+    main()
+    assert [c[-2:] for c in calls] == [["--seed", "1"], ["--seed", "2"]]
+    assert all("--min-p" in c and "--temperature" in c for c in calls)
+    assert {p.name for p in tmp_path.iterdir()} == {"nano-seed1.jsonl", "nano-seed2.jsonl"}
+    assert "over 2 seeds, from 0 to 1" in capsys.readouterr().out

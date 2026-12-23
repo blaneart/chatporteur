@@ -9,7 +9,7 @@ final class KernelTests: XCTestCase {
 
     func testLibraryCompilesAllKernels() throws {
         let names = ctx.functionNames
-        XCTAssertEqual(names.count, 198, "kernel count in MistralShaders.metal (72 original + 26 decode fast-path + 7 Metal 3 prefill/MXFP4 + 6 oQh2 + 59 fast/AMX/shortlist/block-router/tree + 6 Pixtral vision + 3 exact FP32 AMX kernels + 10 certified lm_head kernels + 3 long-ctx top-K/split-K MQA + 4 Nano AMX Q8/affine2 & FP16 moeH + 1 8-bit top2 tree rescore + 1 small-T coalesced indexer)")
+        XCTAssertEqual(names.count, 200, "kernel count in MistralShaders.metal (72 original + 26 decode fast-path + 7 Metal 3 prefill/MXFP4 + 6 oQh2 + 59 fast/AMX/shortlist/block-router/tree + 6 Pixtral vision + 3 exact FP32 AMX kernels + 12 certified lm_head kernels + 3 long-ctx top-K/split-K MQA + 4 Nano AMX Q8/affine2 & FP16 moeH + 1 8-bit top2 tree rescore + 1 small-T coalesced indexer)")
         for n in names { XCTAssertNoThrow(try ctx.pipeline(n), n) }
     }
 
