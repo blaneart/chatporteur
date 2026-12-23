@@ -1,0 +1,21 @@
+docs/DESIGN.md
+  s_657c8da0829ca0::t_666c698ce9450a 180-191
+swift/Sources/ChatporteurCLI/main.swift
+  s_657c8da0829ca0::t_81fe83a5cb5360 1647
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "51479522a598a160c72e85eb345d41f032b7bd91",
+  "prompts": {},
+  "sessions": {
+    "s_657c8da0829ca0": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "454139a4-9281-4ff5-b35f-432b24e5403b",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
