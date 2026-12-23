@@ -88,6 +88,7 @@ struct AdapterManagerView: View {
             filter = state.selectedModel
             adapters.refresh()
         }
+        .task { await adapters.compareWithPins() }
         .onExitCommand { state.showChat() }
         .animation(.easeInOut(duration: 0.18), value: showCustomPanel)
     }
@@ -168,6 +169,13 @@ struct AdapterManagerView: View {
             Text(adapters.root.path.replacingOccurrences(of: NSHomeDirectory(), with: "~"))
                 .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
             Spacer()
+            if adapters.canCheckForUpdates {
+                updateStatus
+                Button("Check for Updates") { Task { await adapters.checkForUpdates() } }
+                    .buttonStyle(.link)
+                    .disabled(adapters.updateCheck == .running)
+                    .help("Ask Hugging Face for newer versions of the adapters you added")
+            }
             Button("Show Adapters Folder") {
                 do {
                     try FileManager.default.createDirectory(at: adapters.root, withIntermediateDirectories: true)
@@ -179,6 +187,19 @@ struct AdapterManagerView: View {
         .font(.caption)
         .foregroundStyle(.secondary)
         .padding(.top, 4)
+    }
+
+    @ViewBuilder private var updateStatus: some View {
+        switch adapters.updateCheck {
+        case .none: EmptyView()
+        case .running: ProgressView().controlSize(.mini)
+        case .done:
+            let count = adapters.updates.count
+            Text(count == 0 ? "Up to date" : count == 1 ? "1 update" : "\(count) updates").fixedSize()
+        case .failed(let message):
+            Label(message, systemImage: "exclamationmark.triangle")
+                .foregroundStyle(.red).lineLimit(1).help(message)
+        }
     }
 
     private func downloadCustom() {
@@ -318,23 +339,38 @@ private struct AdapterCard: View {
                     ProgressView().progressViewStyle(.linear).controlSize(.small)
                 }
             }
-        } else if let error {
-            Label(error, systemImage: "exclamationmark.triangle")
-                .foregroundStyle(.red)
-                .help(error)
         } else if equipped {
-            HStack(spacing: 6) {
-                Text("Strength")
-                Slider(value: $state.adapterScale, in: 0...1.5, step: 0.05)
-                    .accessibilityLabel("Adapter strength")
-                    .controlSize(.small)
-                    .disabled(!state.canSwitchModels)
-                Text("\(Format.num(state.adapterScale, 2))×").monospacedDigit()
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text("Strength")
+                    Slider(value: $state.adapterScale, in: 0...1.5, step: 0.05)
+                        .accessibilityLabel("Adapter strength")
+                        .controlSize(.small)
+                        .disabled(!state.canSwitchModels)
+                    Text("\(Format.num(state.adapterScale, 2))×").monospacedDigit()
+                }
+                if let error { errorLabel(error).lineLimit(1) }   // an update that failed
             }
+        } else if let error {
+            errorLabel(error)
         } else if adapter.localPath != nil && !installed {
             Text("Local folder unavailable")
         } else {
             Text(adapter.tagline).help(adapter.tagline)
+        }
+    }
+
+    private func errorLabel(_ error: String) -> some View {
+        Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red).help(error)
+    }
+
+    /// Next to Equip or Unequip, which keeps the rest of the width.
+    @ViewBuilder private var updateButton: some View {
+        if downloads.updates.contains(adapter.id) {
+            Button("Update") { state.updateAdapter(adapter) }
+                .fixedSize()
+                .disabled(downloads.activeDownloadID != nil || state.isApplyingAdapter)
+                .help("Replace your copy with the newer version")
         }
     }
 
@@ -344,21 +380,29 @@ private struct AdapterCard: View {
                 Text("Cancel").frame(maxWidth: .infinity)
             }
         } else if equipped {
-            Button { state.selectAdapter(nil) } label: {
-                Text(state.isApplyingAdapter ? "Equipping…" : "Unequip").frame(maxWidth: .infinity)
+            HStack(spacing: 8) {
+                updateButton
+                Button { state.selectAdapter(nil) } label: {
+                    Text(state.isApplyingAdapter ? "Equipping…" : "Unequip").frame(maxWidth: .infinity)
+                }
+                .disabled(!state.canSwitchModels)
             }
-            .disabled(!state.canSwitchModels)
         } else if installed {
             let switchModel = adapter.model != state.selectedModel
-            Button {
-                if switchModel { state.selectModel(adapter.model) }
-                state.selectAdapter(adapter)
-            } label: {
-                Text(switchModel ? "Switch & Equip" : "Equip").frame(maxWidth: .infinity)
+            HStack(spacing: 8) {
+                updateButton
+                Button {
+                    if switchModel { state.selectModel(adapter.model) }
+                    state.selectAdapter(adapter)
+                } label: {
+                    Text(switchModel ? "Switch & Equip" : "Equip")
+                        .lineLimit(1).minimumScaleFactor(0.8)
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Theme.ember)
+                .disabled(!state.canSwitchModels)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(Theme.ember)
-            .disabled(!state.canSwitchModels)
         } else if adapter.localPath != nil {
             Button { downloads.refresh() } label: {
                 Text("Check Again").frame(maxWidth: .infinity)

@@ -19,6 +19,12 @@ final class ScriptedBackend: InferenceBackend, @unchecked Sendable {
     private var _appliedLoRAs: [(path: String?, scale: Float)] = []
     var appliedLoRAs: [(path: String?, scale: Float)] { lock.withLock { _appliedLoRAs } }
     var applyLoRAError: Error?
+    private var _holdsLoRA = false
+    /// While true, applying an adapter doesn't finish.
+    var holdsLoRA: Bool {
+        get { lock.withLock { _holdsLoRA } }
+        set { lock.withLock { _holdsLoRA = newValue } }
+    }
     let supportsVision: Bool
     /// Lets the app start its API server. The replies in the app still come from the test.
     var engine: MistralEngine?
@@ -34,6 +40,7 @@ final class ScriptedBackend: InferenceBackend, @unchecked Sendable {
     func loadedEngine() async -> (engine: MistralEngine, modelName: String)? { engine.map { ($0, "scripted") } }
     func keepRetryState() { lock.withLock { _keptRetryStates += 1 } }
     func applyLoRA(path: String?, scale: Float) async throws -> LoadedLoRASummary? {
+        while holdsLoRA { try? await Task.sleep(for: .milliseconds(5)) }
         if let err = applyLoRAError { throw err }
         lock.withLock { _appliedLoRAs.append((path, scale)) }
         guard path != nil else { return nil }
