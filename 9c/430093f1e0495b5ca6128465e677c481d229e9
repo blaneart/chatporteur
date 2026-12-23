@@ -1,0 +1,35 @@
+docs/FP8_CACHE_INTEGRATION.md
+  s_254f323348e0cf::t_c8b9cd76d5f572 1-129
+swift/Package.swift
+  s_254f323348e0cf::t_f07195694a40e1 19,33
+swift/Plugins/EmbedShadersPlugin/plugin.swift
+  s_254f323348e0cf::t_aaecbdacc7fc47 4-5,8-12,16-20,22,25-26
+swift/Sources/ChatporteurCore/Metal/FP8Cache.swift
+  s_254f323348e0cf::t_fbcec9990049fe 1-150
+swift/Sources/ChatporteurCore/Metal/FP8CacheShaders.metal
+  s_254f323348e0cf::t_611db379299002 1-706
+swift/Sources/ChatporteurCore/Metal/MetalContext.swift
+  s_254f323348e0cf::t_047047607de7e7 368
+swift/Sources/ShaderEmbedder/main.swift
+  s_254f323348e0cf::t_93e8b30f812c48 3,5-6,20-21
+swift/Tests/ChatporteurCoreTests/FP8CacheTests.swift
+  s_254f323348e0cf::t_7df1f0131ba388 1-520
+swift/Tests/ChatporteurCoreTests/KernelTests.swift
+  s_254f323348e0cf::t_9fa1e93882df59 11
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "9c430093f1e0495b5ca6128465e677c481d229e9",
+  "prompts": {},
+  "sessions": {
+    "s_254f323348e0cf": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "84dadf2a-28f1-46f0-a2c8-4fe3ab7e83e9",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
