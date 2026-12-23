@@ -341,6 +341,106 @@ final class ServerProtocolTests: XCTestCase {
         XCTAssertThrowsError(try messages(system), "there is nothing to reply to")
     }
 
+    /// Claude Code loads most of its tools on demand (`defer_loading`). Definitions are emitted in native `[AVAILABLE_TOOLS]`
+    /// control blocks right before the tool result or user turn that loads them, so the prompt before that point stays
+    /// identical and cached while Mistral 5's tool-call grounding still sees every loaded tool.
+    func testToolsLoadedOnDemandLeaveThePromptBeforeThemUnchanged() throws {
+        let directory = NSTemporaryDirectory() + "deferred-tools-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let tok = try makeSyntheticTokenizer(in: directory)
+        func tool(_ name: String, deferred: Bool = false) -> String {
+            #"{"name":"\#(name)","description":"Does \#(name).","input_schema":{"type":"object","properties":{"b":{},"a":{}}}\#(deferred ? #","defer_loading":true"# : "")}"#
+        }
+        func parse(_ tools: [String], _ messages: [String], _ extra: String = "") throws -> ParsedChatRequest {
+            try AnthropicAPI.parseRequest(body(#"{"tools":[\#(tools.joined(separator: ","))],"messages":[\#(messages.joined(separator: ","))]\#(extra)}"#))
+        }
+        func definition(_ name: String) -> String {
+            #"{"name": "\#(name)", "description": "Does \#(name).", "parameters": {"type": "object", "properties": {"b": {}, "a": {}}}}"#
+        }
+        func wrapped(_ names: String...) -> String {
+            "[" + names.map { #"{"type": "function", "function": \#(definition($0))}"# }.joined(separator: ", ") + "]"
+        }
+        func search(_ id: String) -> String {
+            #"{"role":"assistant","content":[{"type":"tool_use","id":"\#(id)","name":"ToolSearch","input":{"query":"x"}}]}"#
+        }
+        func result(_ id: String, _ content: String, isError: Bool = false) -> String {
+            let err = isError ? #","is_error":true"# : ""
+            return #"{"role":"user","content":[{"type":"tool_result","tool_use_id":"\#(id)"\#(err),"content":[\#(content)]},{"type":"text","text":"Tool loaded."}]}"#
+        }
+        func reference(_ name: String) -> String { #"{"type":"tool_reference","tool_name":"\#(name)"}"# }
+        let ask = #"{"role":"user","content":"What runs on a schedule?"}"#
+
+        // One conversation, as Claude Code sends it: loaded tools join `tools` in alphabetical order, and a deferred
+        // placeholder that is never loaded changes its place.
+        let start = try parse([tool("Bash"), tool("Placeholder", deferred: true), tool("ToolSearch")], [ask])
+        let first = [ask, search("t1"), result("t1", reference("CronList") + "," + reference("TaskStop"))]
+        let loaded = try parse([tool("Bash"), tool("CronList", deferred: true), tool("TaskStop", deferred: true),
+                                tool("Placeholder", deferred: true), tool("ToolSearch")], first)
+        let more = try parse([tool("Agent", deferred: true), tool("Bash"), tool("CronList", deferred: true), tool("TaskStop", deferred: true),
+                              tool("ToolSearch"), tool("Placeholder", deferred: true)],
+                             first + [search("t2"), result("t2", #"{"type":"text","text":"Found one."},"# + reference("Agent"))])
+        XCTAssertEqual(Array(loaded.promptTokens(tok).prefix(start.promptTokens(tok).count)), start.promptTokens(tok))
+        XCTAssertEqual(Array(more.promptTokens(tok).prefix(loaded.promptTokens(tok).count)), loaded.promptTokens(tok))
+
+        let listed = wrapped("Bash", "ToolSearch")
+        XCTAssertEqual([start, loaded, more].map(\.toolsJSON), [listed, listed, listed])
+        XCTAssertEqual(loaded.messages.suffix(2), [
+            .tool("", callID: "t1", loadedToolsJSON: wrapped("CronList", "TaskStop")),
+            .user("Tool loaded."),
+        ])
+        XCTAssertEqual(more.messages.dropLast().last, .tool("Found one.", callID: "t2", loadedToolsJSON: wrapped("Agent")))
+
+        // Native `[AVAILABLE_TOOLS]` control tokens precede `[TOOL_RESULTS]`, so bare tool results still end on `[/TOOL_RESULTS]`.
+        let segs = tok.chatSegments(loaded.messages, reasoningEffort: loaded.reasoningEffort, toolsJSON: loaded.toolsJSON)
+        let availControlIdx = segs.lastIndex(of: .control("[AVAILABLE_TOOLS]"))
+        let toolResControlIdx = segs.lastIndex(of: .control("[TOOL_RESULTS]"))
+        XCTAssertNotNil(availControlIdx)
+        XCTAssertNotNil(toolResControlIdx)
+        XCTAssertLessThan(availControlIdx!, toolResControlIdx!)
+        XCTAssertEqual(segs[availControlIdx! + 1], .text(wrapped("CronList", "TaskStop")))
+        XCTAssertEqual(segs[availControlIdx! + 2], .control("[/AVAILABLE_TOOLS]"))
+
+        // Error tool results do not register referenced tools.
+        let failed = try parse([tool("Bash"), tool("CronList", deferred: true)],
+                               [ask, search("t1"), result("t1", reference("CronList"), isError: true)])
+        XCTAssertEqual(failed.messages.dropLast().last, .tool("Error: ", callID: "t1", loadedToolsJSON: nil))
+
+        // A tool from a server that connected late comes in a system message, by name or with its definition.
+        let addition = #"{"role":"system","content":[{"type":"text","text":"A server connected."},"#
+            + #"{"type":"tool_addition","tool":{"type":"tool_reference","name":"Late"}},"#
+            + #"{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"Inline","input_schema":{"type":"object"}}}}]}"#
+        let late = try parse([tool("Bash"), tool("Late", deferred: true), tool("ToolSearch")], [ask, addition])
+        XCTAssertEqual(late.toolsJSON, listed)
+        let inlineWrapped = #"[{"type": "function", "function": \#(definition("Late"))}, {"type": "function", "function": {"name": "Inline", "parameters": {"type": "object"}}}]"#
+        XCTAssertEqual(late.messages, [
+            .user("<system-reminder>\nA server connected.\n</system-reminder>\n\nWhat runs on a schedule?",
+                  loadedToolsJSON: inlineWrapped),
+        ])
+
+        // Forcing an already-loaded deferred tool leaves the initial tool list unchanged (preserving prefix cache).
+        let forcedLoaded = try parse([tool("Bash"), tool("CronList", deferred: true)], first, #","tool_choice":{"type":"tool","name":"CronList"}"#)
+        XCTAssertEqual(forcedLoaded.toolChoice, .named("CronList"))
+        XCTAssertEqual(forcedLoaded.toolsJSON, wrapped("Bash"))
+
+        // Forcing a deferred tool BEFORE it was ever loaded includes its schema up front so the model can call it.
+        let forcedEarly = try parse([tool("Bash"), tool("CronList", deferred: true)], [ask], #","tool_choice":{"type":"tool","name":"CronList"}"#)
+        XCTAssertEqual(forcedEarly.toolChoice, .named("CronList"))
+        XCTAssertEqual(forcedEarly.toolsJSON, wrapped("Bash", "CronList"))
+
+        // `tool_choice: none` suppresses both initial and deferred tools.
+        let noTools = try parse([tool("Bash"), tool("CronList", deferred: true)], first, #","tool_choice":{"type":"none"}"#)
+        XCTAssertNil(noTools.toolsJSON)
+        XCTAssertNil(noTools.messages.dropLast().last?.loadedToolsJSON)
+
+        // A tool the request doesn't define adds nothing.
+        XCTAssertEqual(try parse([tool("Bash")], [ask, search("t1"), result("t1", reference("Gone"))]).messages.dropLast().last,
+                       .tool("", callID: "t1", loadedToolsJSON: nil))
+
+        // Anthropic's own hosted tool search can't run here, so nothing would ever load these tools. The model gets them up front.
+        let hosted = try parse([#"{"type":"tool_search_tool_bm25_20251119","name":"tool_search_tool_bm25"}"#, tool("CronList", deferred: true)], [ask])
+        XCTAssertEqual(hosted.toolsJSON, wrapped("CronList"))
+    }
+
     func testRepetitionPenaltyAndLoopBreakerParsing() throws {
         let oa = try OpenAIAPI.parseRequest(body("""
         {"model":"x","temperature":0.4,"top_p":0.9,"repetition_penalty":1.12,"loop_breaker":false,

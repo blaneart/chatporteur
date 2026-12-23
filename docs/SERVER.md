@@ -114,6 +114,12 @@ These apply to the local API server.
 - **System messages.** An Anthropic message with the role `system` joins the user
   turn it follows, ahead of the user's own text and in `<system-reminder>` tags.
   Before the first turn, it joins the system prompt.
+- **Tools loaded on demand.** Tools marked `defer_loading`, as most of Claude
+  Code's are, stay out of the initial tool list until a `tool_reference` or
+  `tool_addition` block loads them. Their definitions are emitted in a native
+  `[AVAILABLE_TOOLS]` block right before that tool result or user turn, so the
+  prompt before it stays cached. Anthropic's hosted tool search can't run here;
+  if a request relies on it, all tools are listed at the start.
 - **Claude Code's billing header.** Claude Code starts its system prompt with an
   `x-anthropic-billing-header` block that differs in every conversation. The
   server drops it, so conversations can share a cached system prompt and tools.

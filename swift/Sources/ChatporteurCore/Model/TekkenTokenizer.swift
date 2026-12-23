@@ -61,6 +61,9 @@ public struct ChatMessage: Sendable, Codable, Equatable {
     public var images: [ImageInput]
     /// Optional explicit ordered text/image chunks (preserves interleaved `[text, image, text]` from APIs).
     public var parts: [ChatContentPart]?
+    /// Optional Mistral `[AVAILABLE_TOOLS]` JSON emitted immediately before this `.tool` or `.user` message when
+    /// deferred tools are loaded mid-conversation.
+    public var loadedToolsJSON: String?
 
     public var hasImages: Bool {
         if !images.isEmpty { return true }
@@ -75,27 +78,29 @@ public struct ChatMessage: Sendable, Codable, Equatable {
     }
 
     public init(role: Role, content: String, reasoningContent: String? = nil, toolCalls: [ToolCall] = [],
-                toolCallID: String? = nil, images: [ImageInput] = [], parts: [ChatContentPart]? = nil) {
+                toolCallID: String? = nil, images: [ImageInput] = [], parts: [ChatContentPart]? = nil,
+                loadedToolsJSON: String? = nil) {
         self.role = role; self.content = content; self.reasoningContent = reasoningContent
         self.toolCalls = toolCalls; self.toolCallID = toolCallID; self.images = images; self.parts = parts
+        self.loadedToolsJSON = loadedToolsJSON
     }
     public static func system(_ s: String) -> ChatMessage { .init(role: .system, content: s) }
-    public static func user(_ s: String, images: [ImageInput] = []) -> ChatMessage {
-        .init(role: .user, content: s, images: images)
+    public static func user(_ s: String, images: [ImageInput] = [], loadedToolsJSON: String? = nil) -> ChatMessage {
+        .init(role: .user, content: s, images: images, loadedToolsJSON: loadedToolsJSON)
     }
-    public static func user(parts: [ChatContentPart]) -> ChatMessage {
+    public static func user(parts: [ChatContentPart], loadedToolsJSON: String? = nil) -> ChatMessage {
         let joined = parts.compactMap { if case .text(let s) = $0 { return s }; return nil }.joined()
-        return .init(role: .user, content: joined, parts: parts)
+        return .init(role: .user, content: joined, parts: parts, loadedToolsJSON: loadedToolsJSON)
     }
     public static func assistant(_ s: String, reasoning: String? = nil, toolCalls: [ToolCall] = []) -> ChatMessage {
         .init(role: .assistant, content: s, reasoningContent: reasoning, toolCalls: toolCalls)
     }
     public static func tool(_ s: String, callID: String? = nil, images: [ImageInput] = [],
-                            parts: [ChatContentPart]? = nil) -> ChatMessage {
-        .init(role: .tool, content: s, toolCallID: callID, images: images, parts: parts)
+                            parts: [ChatContentPart]? = nil, loadedToolsJSON: String? = nil) -> ChatMessage {
+        .init(role: .tool, content: s, toolCallID: callID, images: images, parts: parts, loadedToolsJSON: loadedToolsJSON)
     }
 
-    enum CodingKeys: String, CodingKey { case role, content, reasoningContent, toolCalls, toolCallID }
+    enum CodingKeys: String, CodingKey { case role, content, reasoningContent, toolCalls, toolCallID, loadedToolsJSON }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         role = try c.decode(Role.self, forKey: .role)
@@ -103,6 +108,7 @@ public struct ChatMessage: Sendable, Codable, Equatable {
         reasoningContent = try c.decodeIfPresent(String.self, forKey: .reasoningContent)
         toolCalls = try c.decodeIfPresent([ToolCall].self, forKey: .toolCalls) ?? []
         toolCallID = try c.decodeIfPresent(String.self, forKey: .toolCallID)
+        loadedToolsJSON = try c.decodeIfPresent(String.self, forKey: .loadedToolsJSON)
         images = []
         parts = nil
     }
@@ -113,6 +119,7 @@ public struct ChatMessage: Sendable, Codable, Equatable {
         try c.encodeIfPresent(reasoningContent, forKey: .reasoningContent)
         try c.encode(toolCalls, forKey: .toolCalls)
         try c.encodeIfPresent(toolCallID, forKey: .toolCallID)
+        try c.encodeIfPresent(loadedToolsJSON, forKey: .loadedToolsJSON)
     }
 }
 
@@ -457,6 +464,9 @@ public final class TekkenTokenizer: @unchecked Sendable {
                     s.append(.control("[MODEL_SETTINGS]{\"reasoning_effort\": \"" + reasoningEffort.templateValue + "\"}[/MODEL_SETTINGS]"))
                     firstUser = false
                 }
+                if let extra = m.loadedToolsJSON, !extra.isEmpty {
+                    s += [.control("[AVAILABLE_TOOLS]"), .text(extra), .control("[/AVAILABLE_TOOLS]")]
+                }
                 s += [.control("[INST]")] + bodySegments(m) + [.control("[/INST]")]
             case .assistant:
                 if let r = m.reasoningContent, !r.isEmpty {
@@ -468,6 +478,9 @@ public final class TekkenTokenizer: @unchecked Sendable {
                 }
                 if !(i == messages.count - 1 && continueFinalMessage) { s.append(.control(eosToken)) }
             case .tool:
+                if let extra = m.loadedToolsJSON, !extra.isEmpty {
+                    s += [.control("[AVAILABLE_TOOLS]"), .text(extra), .control("[/AVAILABLE_TOOLS]")]
+                }
                 s += [.control("[TOOL_RESULTS]")] + bodySegments(m) + [.control("[/TOOL_RESULTS]")]
             }
         }

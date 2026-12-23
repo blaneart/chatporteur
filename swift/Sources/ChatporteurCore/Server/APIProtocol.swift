@@ -210,33 +210,47 @@ public enum AnthropicAPI {
         return text(blocks.filter { ($0["text"] as? String)?.hasPrefix("x-anthropic-billing-header:") != true })
     }
 
-    /// A turn, its place in the request and the system text that belongs to it.
-    private typealias Turn = (index: Int, message: [String: Any], notes: [String])
+    /// A turn, its place in the request, and any folded system text or deferred tools belonging to it.
+    private typealias Turn = (index: Int, message: [String: Any], notes: [String], loadedTools: [JSONValue])
 
-    /// Moves the text of `role: "system"` messages to where the chat template has room for it. Before the first turn that is
-    /// the system prompt. Later it is the user turn the message follows, or else the one it precedes.
-    static func foldSystemMessages(_ messages: [[String: Any]]) -> (system: [String], turns: [(index: Int, message: [String: Any])]) {
-        var system: [String] = [], turns: [Turn] = []
-        var waiting: [String] = []   // text that follows a reply
+    /// Moves the text and `tool_addition` blocks of `role: "system"` messages to where the chat template has room for them.
+    /// Before the first turn, text joins the system prompt and added tools join the initial tool list. Later, they attach to
+    /// the user turn the message follows, or else the one it precedes.
+    static func foldSystemMessages(_ messages: [[String: Any]], tools: RequestTools)
+        -> (system: [String], leadingTools: [JSONValue], turns: [(index: Int, message: [String: Any], loadedTools: [JSONValue])]) {
+        var system: [String] = [], leadingTools: [JSONValue] = [], turns: [Turn] = []
+        var waitingNotes: [String] = [], waitingTools: [JSONValue] = []   // system content following a reply
         for (i, m) in messages.enumerated() {
             switch m["role"] as? String {
             case "system":
                 let t = text(m["content"])
-                if t.isEmpty { continue }   // it only sets the effort
-                if turns.isEmpty { system.append(t) }
-                else if turns.last?.message["role"] as? String == "user" { turns[turns.count - 1].notes.append(t) }
-                else { waiting.append(t) }
+                let lt = tools.loadedEntries(by: m["content"])
+                if t.isEmpty && lt.isEmpty { continue }   // e.g. effort-only system message
+                if turns.isEmpty {
+                    if !t.isEmpty { system.append(t) }
+                    leadingTools.append(contentsOf: lt)
+                } else if turns.last?.message["role"] as? String == "user" {
+                    if !t.isEmpty { turns[turns.count - 1].notes.append(t) }
+                    turns[turns.count - 1].loadedTools.append(contentsOf: lt)
+                } else {
+                    if !t.isEmpty { waitingNotes.append(t) }
+                    waitingTools.append(contentsOf: lt)
+                }
             case "user":
-                turns.append((i, m, waiting))
-                waiting = []
+                turns.append((i, m, waitingNotes, waitingTools))
+                waitingNotes = []; waitingTools = []
             default:
-                if !waiting.isEmpty { turns.append((i, ["role": "user", "content": [[String: Any]]()], waiting)) }
-                waiting = []
-                turns.append((i, m, []))
+                if !waitingNotes.isEmpty || !waitingTools.isEmpty {
+                    turns.append((i, ["role": "user", "content": [[String: Any]]()], waitingNotes, waitingTools))
+                }
+                waitingNotes = []; waitingTools = []
+                turns.append((i, m, [], []))
             }
         }
-        if !waiting.isEmpty { turns.append((messages.count, ["role": "user", "content": [[String: Any]]()], waiting)) }
-        return (system, turns.map { ($0.index, addNotes($0.notes, to: $0.message)) })
+        if !waitingNotes.isEmpty || !waitingTools.isEmpty {
+            turns.append((messages.count, ["role": "user", "content": [[String: Any]]()], waitingNotes, waitingTools))
+        }
+        return (system, leadingTools, turns.map { ($0.index, addNotes($0.notes, to: $0.message), $0.loadedTools) })
     }
 
     /// Puts system text behind the tool results of a user turn and ahead of the user's own words, in the tags Claude Code
@@ -329,6 +343,50 @@ public enum AnthropicAPI {
         return out
     }
 
+    /// The tools of a request. Clients such as Claude Code load most of theirs on demand (`defer_loading`). Those stay out of
+    /// the initial `[AVAILABLE_TOOLS]` list and are introduced in native `[AVAILABLE_TOOLS]` blocks right where `tool_reference`
+    /// or `tool_addition` loads them — keeping the earlier prompt prefix unchanged and cached.
+    struct RequestTools {
+        /// Every usable tool in Mistral's format.
+        let all: [JSONValue]
+        /// Tools placed in the initial `[AVAILABLE_TOOLS]` block at the start of the prompt.
+        let listed: [JSONValue]
+        /// Names already present in `listed`.
+        let listedNames: Set<String>
+        /// Disabled when `tool_choice` is `"none"`.
+        let enabled: Bool
+
+        init(_ tools: JSONValue?, enabled: Bool) {
+            self.enabled = enabled
+            all = enabled ? mistralTools(tools) : []
+            let entries = enabled ? (tools?.arrayValue ?? []) : []
+            // Anthropic's own hosted tool search can't run here, so nothing would ever load the tools behind it.
+            let hosted = entries.contains { $0["type"]?.stringValue?.hasPrefix("tool_search_tool_") == true }
+            let deferred = Set(entries.filter { $0["defer_loading"] == .bool(true) }.compactMap { $0["name"]?.stringValue })
+            listed = hosted ? all : all.filter { !deferred.contains($0["function"]?["name"]?.stringValue ?? "") }
+            listedNames = Set(listed.compactMap { $0["function"]?["name"]?.stringValue })
+        }
+
+        /// Tool definitions loaded by `tool_reference` (in a tool result) or `tool_addition` (in a system message).
+        func loadedEntries(by content: Any?) -> [JSONValue] {
+            guard enabled else { return [] }
+            let blocks = (content as? [[String: Any]] ?? []).compactMap { b -> [String: Any]? in
+                b["type"] as? String == "tool_addition" ? b["tool"] as? [String: Any] : b
+            }
+            return blocks.flatMap { b -> [JSONValue] in
+                switch b["type"] as? String {
+                case "tool_reference":
+                    let name = b["tool_name"] as? String ?? b["name"] as? String
+                    return all.filter { $0["function"]?["name"]?.stringValue == name }
+                case "tool_definition":
+                    return mistralTools(b["definition"].map { .array([.from(foundation: $0)]) })
+                default:
+                    return []
+                }
+            }
+        }
+    }
+
     /// `toolu_` id for a model tool call.
     public static func toolUseID(_ c: ToolCall) -> String {
         if c.id.hasPrefix("toolu_") { return c.id }
@@ -344,27 +402,39 @@ public enum AnthropicAPI {
         guard let msgs = j["messages"] as? [[String: Any]], !msgs.isEmpty else {
             throw APIRequestError("messages: expected a non-empty array")
         }
-        let (leading, turns) = foldSystemMessages(msgs)
+        let choice = try toolChoice(j["tool_choice"])
+        let tools = RequestTools(oj?["tools"], enabled: choice != nil)
+        let (leading, leadingTools, turns) = foldSystemMessages(msgs, tools: tools)
         guard !turns.isEmpty else { throw APIRequestError("messages: expected a user message") }
         let system = ([systemText(j["system"])] + leading).filter { !$0.isEmpty }.joined(separator: "\n\n")
         if !system.isEmpty { out.append(.system(system)) }
-        for (i, m) in turns {
+        var loadedToolNames = Set(leadingTools.compactMap { $0["function"]?["name"]?.stringValue })
+        for (i, m, turnLoadedTools) in turns {
             let role = m["role"] as? String
             let content = m["content"]
             switch role {
             case "user":
-                if let s = content as? String { out.append(.user(s)); continue }
+                loadedToolNames.formUnion(turnLoadedTools.compactMap { $0["function"]?["name"]?.stringValue })
+                var pendingLoadedTools = turnLoadedTools
+                if let s = content as? String {
+                    out.append(.user(s, loadedToolsJSON: TekkenTokenizer.toolsJSON(pendingLoadedTools)))
+                    continue
+                }
                 guard let blocks = content as? [[String: Any]] else { throw APIRequestError("messages[\(i)].content: expected string or blocks") }
                 var pendingParts: [ChatContentPart] = []
                 var pendingTextCount = 0
                 var pendingHasImage = false
-                func flushPendingUser() {
+                var lastToolResultIndex: Int? = nil
+                var lastToolLoaded: [JSONValue] = []
+                func flushPendingUser(attachLoadedTools: Bool) {
                     guard !pendingParts.isEmpty else { return }
+                    let extraJSON = attachLoadedTools ? TekkenTokenizer.toolsJSON(pendingLoadedTools) : nil
+                    if attachLoadedTools { pendingLoadedTools = [] }
                     if pendingHasImage {
-                        out.append(.user(parts: pendingParts))
+                        out.append(.user(parts: pendingParts, loadedToolsJSON: extraJSON))
                     } else {
                         let s = pendingParts.compactMap { if case .text(let t) = $0 { return t }; return nil }.joined()
-                        out.append(.user(s))
+                        out.append(.user(s, loadedToolsJSON: extraJSON))
                     }
                     pendingParts.removeAll(keepingCapacity: true)
                     pendingTextCount = 0
@@ -373,9 +443,15 @@ public enum AnthropicAPI {
                 for b in blocks {
                     switch b["type"] as? String {
                     case "tool_result":
-                        flushPendingUser()
-                        let (r, rParts) = try parseToolResultContent(b["content"], isError: b["is_error"] as? Bool == true)
-                        out.append(.tool(r, callID: b["tool_use_id"] as? String, parts: rParts))
+                        flushPendingUser(attachLoadedTools: false)
+                        let isErr = b["is_error"] as? Bool == true
+                        let (r, rParts) = try parseToolResultContent(b["content"], isError: isErr)
+                        let loaded = isErr ? [] : tools.loadedEntries(by: b["content"])
+                        loadedToolNames.formUnion(loaded.compactMap { $0["function"]?["name"]?.stringValue })
+                        lastToolResultIndex = out.count
+                        lastToolLoaded = loaded
+                        out.append(.tool(r, callID: b["tool_use_id"] as? String, parts: rParts,
+                                         loadedToolsJSON: TekkenTokenizer.toolsJSON(loaded)))
                     case "text":
                         if let t = b["text"] as? String {
                             if pendingTextCount > 0 && !pendingHasImage { pendingParts.append(.text("\n\n")) }
@@ -394,7 +470,14 @@ public enum AnthropicAPI {
                     default: break
                     }
                 }
-                flushPendingUser()
+                flushPendingUser(attachLoadedTools: true)
+                if !pendingLoadedTools.isEmpty {
+                    if let idx = lastToolResultIndex {
+                        out[idx].loadedToolsJSON = TekkenTokenizer.toolsJSON(lastToolLoaded + pendingLoadedTools)
+                    } else {
+                        out.append(.user("", loadedToolsJSON: TekkenTokenizer.toolsJSON(pendingLoadedTools)))
+                    }
+                }
             case "assistant":
                 if let s = content as? String { out.append(.assistant(s)); continue }
                 guard let blocks = content as? [[String: Any]] else { throw APIRequestError("messages[\(i)].content: expected string or blocks") }
@@ -426,10 +509,19 @@ public enum AnthropicAPI {
         if let rp = JSONText.float(j["repetition_penalty"]) { r.repetitionPenalty = max(1.0, rp) }
         if let lb = j["loop_breaker"] as? Bool { r.loopBreaker = lb }
         r.stopSequences = try JSONText.stops(j["stop_sequences"], field: "stop_sequences")
-        if let choice = try toolChoice(j["tool_choice"]) {
-            let tools = mistralTools(oj?["tools"])
-            r.toolChoice = try choice.validated(tools: tools)
-            r.toolsJSON = TekkenTokenizer.toolsJSON(tools)
+        if let choice {
+            r.toolChoice = try choice.validated(tools: tools.all)
+            var listed = tools.listed
+            var listedNames = tools.listedNames
+            for t in leadingTools {
+                let name = t["function"]?["name"]?.stringValue ?? ""
+                if !listedNames.contains(name) { listed.append(t); listedNames.insert(name) }
+            }
+            // If the caller forces a deferred tool before any `tool_reference`/`tool_addition` loaded it, expose its schema.
+            if case .named(let forced) = choice, !listedNames.contains(forced), !loadedToolNames.contains(forced) {
+                listed.append(contentsOf: tools.all.filter { $0["function"]?["name"]?.stringValue == forced })
+            }
+            r.toolsJSON = TekkenTokenizer.toolsJSON(listed)
         }
         return r
     }
