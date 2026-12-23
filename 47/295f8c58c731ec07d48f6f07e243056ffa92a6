@@ -1,0 +1,37 @@
+docs/BENCHMARKS.md
+  s_dc42363dda319b::t_93d182a7783095 487-501
+docs/DESIGN.md
+  s_dc42363dda319b::t_c1b14e2b5d182f 63-69
+swift/Sources/ChatporteurAppCore/InferenceClient.swift
+  s_dc42363dda319b::t_6509fe4511f72a 768,796
+swift/Sources/ChatporteurCore/Metal/MetalContext.swift
+  s_dc42363dda319b::t_7630b05367a507 242,342-351,951-974,1307,1319
+swift/Sources/ChatporteurCore/Metal/MistralShaders.metal
+  s_dc42363dda319b::t_d92b949276d97f 6455,6457-6458,6520-6527,6529,6531-6533,6535-6544,6548-6561,6564-6576,6579-6593,6596-6606,6609-6610,6663-6831
+swift/Sources/ChatporteurCore/Model/MistralEngine.swift
+  s_dc42363dda319b::t_a5af2a2017172b 13-15,18,342,380-385,389,634-638,842,867,877-878,885-886,2444-2445,2597-2606,3097-3103,3112,3126,3134-3136,3139,3198,3251,3325,3945,4022,4024-4025
+swift/Tests/ChatporteurAppTests/TurnReportingTests.swift
+  s_dc42363dda319b::t_b748942fd4b7dc 86
+swift/Tests/ChatporteurCoreTests/KernelTests.swift
+  s_dc42363dda319b::t_63af04730fb6a9 12
+swift/Tests/ChatporteurCoreTests/Metal3PrefillTests.swift
+  s_dc42363dda319b::t_70e0cea9379134 307-389
+swift/Tests/ChatporteurCoreTests/PromptChunkTests.swift
+  s_dc42363dda319b::t_5516d5140ad067 5,7,61,65-88,99,117,159
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "47295f8c58c731ec07d48f6f07e243056ffa92a6",
+  "prompts": {},
+  "sessions": {
+    "s_dc42363dda319b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "2e24c6d4-f00b-4748-91d8-5522b2b9ed13",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
