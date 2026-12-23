@@ -8,7 +8,7 @@ final class KernelTests: XCTestCase {
     let ctx = TS.ctx
 
     func testLibraryCompilesAllKernels() throws {
-        let names = ctx.functionNames
+        let names = ctx.functionNames.filter { !$0.hasPrefix("fp8_") }   // FP8CacheShaders.metal: see FP8CacheTests
         XCTAssertEqual(names.count, 202, "kernel count in MistralShaders.metal (72 original + 26 decode fast-path + 7 Metal 3 prefill/MXFP4 + 6 oQh2 + 59 fast/AMX/shortlist/block-router/tree + 6 Pixtral vision + 3 exact FP32 AMX kernels + 12 certified lm_head kernels + 3 long-ctx top-K/split-K MQA + 4 Nano AMX Q8/affine2 & FP16 moeH + 1 8-bit top2 tree rescore + 1 small-T coalesced indexer + 2 BF16 LoRA kernels)")
         for n in names { XCTAssertNoThrow(try ctx.pipeline(n), n) }
     }

@@ -365,7 +365,7 @@ public final class MetalContext: @unchecked Sendable {
         opts.mathMode = .fast
         opts.languageVersion = .version3_1
         do {
-            self.library = try dev.makeLibrary(source: MistralShaderSource.source, options: opts)
+            self.library = try dev.makeLibrary(source: MistralShaderSource.source + FP8CacheShaderSource.source, options: opts)
         } catch {
             throw MetalError.libraryCompile("\(error)")
         }
