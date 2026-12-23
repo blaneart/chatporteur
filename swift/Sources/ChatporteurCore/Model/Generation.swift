@@ -291,6 +291,8 @@ public enum FinishReason: String, Sendable {
 }
 
 public enum GenerationEvent: Sendable {
+    /// Prompt tokens in place so far, cached ones included. Sent before the first chunk and after each chunk but the last.
+    case promptProgress(processed: Int, total: Int)
     case promptProcessed(tokens: Int, seconds: Double)
     /// Every sampled token with its UTF-8-safe text delta.
     case token(id: Int, text: String)

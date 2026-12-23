@@ -312,6 +312,7 @@ final class EngineTests: XCTestCase {
         for try await ev in e.generate(promptTokens: prompt, options: o) {
             switch ev {
             case .token(let id, _): ids.append(id)
+            case .promptProgress(let done, let total): XCTAssertFalse(prompted); XCTAssertLessThan(done, total); XCTAssertEqual(total, prompt.count)
             case .promptProcessed(let n, _): prompted = true; XCTAssertEqual(n, prompt.count)
             case .finished(let r, let t): finished = (r, t)
             default: break

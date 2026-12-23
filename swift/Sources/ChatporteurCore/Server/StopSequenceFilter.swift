@@ -19,7 +19,7 @@ struct StopSequenceFilter {
             return flush() + [event]
         case .finished:
             return flush() + [event]
-        case .token, .telemetry, .promptProcessed:
+        case .token, .telemetry, .promptProgress, .promptProcessed:
             return [event]
         }
     }
