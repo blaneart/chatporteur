@@ -10,9 +10,10 @@ public struct EngineOptions: Sendable {
     /// (32 x 3072 x 4 B per buffer); GDP rollback for blocks wider than `historyRows` uses snapshot + replay,
     /// so this does not scale the 786 KB-per-row GDP history.
     public var maxBatchRows: Int = 32
-    /// Rows per prefill chunk (resident mode uses up to 32 with Metal 3 simdgroup_matrix prefill;
-    /// NVMe streaming caps at 8 to stay within the cold-expert slab budget).
-    public var prefillChunkRows: Int = 32
+    /// Prompt tokens read per chunk, separate from `maxBatchRows` so that a longer chunk doesn't enlarge verify blocks.
+    /// Streamed experts cap it at 32 (oQh2) or 8 to stay within the cold-expert slab budget, and so does a `maxBatchRows`
+    /// below 32.
+    public var prefillChunkRows: Int = 96
     /// Verify blocks of up to this many rows roll GDP state back from a per-row history (786 KB/row/layer, CPU
     /// memcpy); wider blocks snapshot the block-start state and replay the accepted prefix on the GPU (exact: same
     /// kernel, inputs and order). 0 = always snapshot + replay: same speed on the 95B and ~200 MB less memory.
@@ -368,10 +369,15 @@ public final class MistralEngine: @unchecked Sendable {
     let readout: BufferRef
     let mtp: MTPHead?
     let scratch: Scratch
-    /// Scratch rows / widest verify block.
+    /// Widest verify block.
     let maxRows: Int
-    /// Prefill / `forwardArgmax` chunk rows.
+    /// Prefill / `forwardArgmax` chunk rows. May exceed `maxRows`.
     let chunkRows: Int
+    /// Rows in every activation buffer.
+    let scratchRows: Int
+    /// Rows scored at a time by the sparse-attention indexer. Its buffer has a float per row and context token, which
+    /// `MistralModelConfig.kvCacheBytes` counts for 32 rows.
+    private static let indexerRows = 32
     let historyRows: Int
     let eps: Float
     let moeTable: MoEGroupTable
@@ -619,8 +625,10 @@ public final class MistralEngine: @unchecked Sendable {
         }
         self.streamer = streamer
         let allOqh2 = streamer.map { !$0.manifest.layers.isEmpty && $0.manifest.layers.values.allSatisfy { $0.mode == "oqh2" } } ?? false
-        let streamerChunkCap = (streamer == nil || allOqh2) ? 32 : 8
-        self.chunkRows = max(1, min(streamerChunkCap, options.prefillChunkRows, maxRows))
+        // The grouped expert kernels take 1,024 slots, i.e. 102 rows of 10 experts.
+        let chunkCap = streamer == nil ? min(96, 1_024 / max(1, config.numExpertsPerTok)) : (allOqh2 ? 32 : 8)
+        self.chunkRows = max(1, min(chunkCap, options.prefillChunkRows, maxRows < 32 ? maxRows : .max))
+        self.scratchRows = max(maxRows, chunkRows)
         let useSharedCold = options.sharedColdSlab && allOqh2
         let coldSlots: Int
         if let cs = options.coldSlots {
@@ -821,7 +829,7 @@ public final class MistralEngine: @unchecked Sendable {
                                                                    hasMTP: mtp != nil, layerCount: layers.count)
 
         // Scratch
-        let R = maxRows
+        let R = scratchRows
         let kTop = config.numExpertsPerTok
         let maxIdxTop = max(config.indexTopk ?? 1, config.mtp?.dsaTopK ?? 1)
         let idxQ = max(config.indexNHeads * config.indexHeadDim, (config.mtp?.dsaHeads ?? 1) * (config.mtp?.dsaHeadDim ?? 1))
@@ -847,7 +855,7 @@ public final class MistralEngine: @unchecked Sendable {
             mqaSplitL: try b(mqaSplitCap, "mqaSplitL"),
             idxNormed: try b(R * D, "idxNormed"), idxQ: try b(R * idxQ, "idxQ"),
             idxW: try b(R * max(8, config.indexNHeads, config.mtp?.dsaHeads ?? 8), "idxW"),
-            idxScores: try b(R * maxCtx, "idxScores"), sel: try b(R * maxIdxTop, "sel"),
+            idxScores: try b(min(R, Self.indexerRows) * maxCtx, "idxScores"), sel: try b(R * maxIdxTop, "sel"),
             denseH: try b(R * max(config.intermediateSize, 1), "denseH"), moeLogits: try b(R * config.nRoutedExperts, "moeLogits"),
             moeIds: try b(R * kTop, "moeIds"), moeW: try b(R * kTop, "moeW"), moeSlotIds: try b(R * kTop, "moeSlots"),
             routedIn: try b(R * config.moeLatentSize, "routedIn"), routedRot: try b(R * config.moeLatentSize, "routedRot"),
@@ -1225,7 +1233,7 @@ public final class MistralEngine: @unchecked Sendable {
         lockEngine(); defer { generationLock.unlock() }
         let oldKey = currentLoRAKey
         if let adapter {
-            let needed = maxRows * max(1, adapter.maxRank) * 4
+            let needed = scratchRows * max(1, adapter.maxRank) * 4
             if loraMidBuf == nil || loraMidBuf!.length < needed {
                 loraMidBuf = try context.makeBuffer(length: needed, label: "lora.mid")
             }
@@ -1593,7 +1601,7 @@ public final class MistralEngine: @unchecked Sendable {
     /// Whether this engine can hold a snapshot. Another one with the same weights may use larger batches or contexts.
     private func canRestore(_ s: SessionSnapshot) -> Bool {
         guard s.tokens.count < options.maxContext, s.mtpPosition <= s.tokens.count,
-              s.pendingMTPRows <= maxRows, !s.mtpAligned || mtp != nil else { return false }
+              s.pendingMTPRows <= scratchRows, !s.mtpAligned || mtp != nil else { return false }
         let layout = snapshotLayout(rows: s.tokens.count, mtpRows: s.mtpPosition, pendingRows: s.pendingMTPRows)
         return layout.count == s.pagedBlobs.count && zip(layout, s.pagedBlobs).allSatisfy { $0.0.bytes == $0.1.byteCount }
     }
@@ -2421,26 +2429,29 @@ public final class MistralEngine: @unchecked Sendable {
             }
             if needScores {
                 let ws = 1 / (Float(ix.dim).squareRoot() * Float(ix.heads).squareRoot())
-                let idxParams = IndexerParams(nHeads: UInt32(ix.heads), headDim: UInt32(ix.dim),
-                                              kvLen: UInt32(kvLen), qLen: UInt32(T), kvStride: UInt32(ix.dim),
-                                              qStride: UInt32(ix.heads * ix.dim), wStride: UInt32(ix.heads),
-                                              wScale: ws, treeSplit: UInt32(treeSplit))
-                if fastMoEKernel && ix.dim == 128 && T >= 8 {
-                    try s.ke.indexerScoresTiled(q: ref(sc.idxQ), keys: ref(ix.keyCache), weights: ref(sc.idxW),
-                                                out: ref(sc.idxScores), params: idxParams)
-                } else if fastMoEKernel && ix.dim == 128 && T >= 1 && T < 8 {
-                    try s.ke.indexerScoresSmallT(q: ref(sc.idxQ), keys: ref(ix.keyCache), weights: ref(sc.idxW),
-                                                 out: ref(sc.idxScores), params: idxParams)
-                } else {
-                    try s.ke.indexerScores(q: ref(sc.idxQ), keys: ref(ix.keyCache), weights: ref(sc.idxW),
-                                           out: ref(sc.idxScores), params: idxParams)
-                }
-                if fastMoEKernel {
-                    try s.ke.indexerTopKRadix(scores: ref(sc.idxScores), outSel: ref(sc.sel), rows: T, kvLen: kvLen, topK: ix.topK)
-                } else {
-                    try s.sync()
-                    selectTopK(scores: sc.idxScores.contents().assumingMemoryBound(to: Float.self), rows: T, kvLen: kvLen,
-                               k: ix.topK, out: sc.sel.contents().assumingMemoryBound(to: Int32.self))
+                // Each block sees the keys up to its own last row. Later ones are masked for it anyway.
+                for r0 in stride(from: 0, to: T, by: Self.indexerRows) {
+                    let n = min(Self.indexerRows, T - r0), seen = base + r0 + n
+                    let q = ref(sc.idxQ, floats: r0 * ix.heads * ix.dim), w = ref(sc.idxW, floats: r0 * ix.heads)
+                    let sel = ref(sc.sel, floats: r0 * ix.topK)
+                    let idxParams = IndexerParams(nHeads: UInt32(ix.heads), headDim: UInt32(ix.dim),
+                                                  kvLen: UInt32(seen), qLen: UInt32(n), kvStride: UInt32(ix.dim),
+                                                  qStride: UInt32(ix.heads * ix.dim), wStride: UInt32(ix.heads),
+                                                  wScale: ws, treeSplit: UInt32(treeSplit))
+                    if fastMoEKernel && ix.dim == 128 && n >= 8 {
+                        try s.ke.indexerScoresTiled(q: q, keys: ref(ix.keyCache), weights: w, out: ref(sc.idxScores), params: idxParams)
+                    } else if fastMoEKernel && ix.dim == 128 {
+                        try s.ke.indexerScoresSmallT(q: q, keys: ref(ix.keyCache), weights: w, out: ref(sc.idxScores), params: idxParams)
+                    } else {
+                        try s.ke.indexerScores(q: q, keys: ref(ix.keyCache), weights: w, out: ref(sc.idxScores), params: idxParams)
+                    }
+                    if fastMoEKernel {
+                        try s.ke.indexerTopKRadix(scores: ref(sc.idxScores), outSel: sel, rows: n, kvLen: seen, topK: ix.topK)
+                    } else {
+                        try s.sync()
+                        selectTopK(scores: sc.idxScores.contents().assumingMemoryBound(to: Float.self), rows: n, kvLen: seen,
+                                   k: ix.topK, out: sel.pointer(as: Int32.self))
+                    }
                 }
                 nSel = ix.topK
                 sharedSel = nSel
