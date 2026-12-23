@@ -2267,6 +2267,7 @@ public final class MistralEngine: @unchecked Sendable {
             try encodeLoRA(s.ke, .gdpGate(layerIdx), x: input, out: output, rows: T, outStride: W, outOffset: C)
         }
         try g.wdb.encode(s.ke, x: ref(sc.mixIn), out: db, rows: T)
+        try encodeLoRA(s.ke, .gdpDecayBeta(layerIdx), x: ref(sc.mixIn), out: db, rows: T)
         let convFlags: UInt32 = (discardGDPState ? 1 : 0)
             | ((!discardGDPState && capture) ? 2 : 0)
             | ((roundConvKeep != nil && K > 1) ? 4 : 0)

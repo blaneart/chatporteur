@@ -90,6 +90,7 @@ public enum LoRATarget: Hashable, Sendable {
     case gdpQKV(Int)
     case gdpGate(Int)
     case gdpQKVGate(Int)
+    case gdpDecayBeta(Int)
     case gdpO(Int)
     case denseW1(Int)
     case denseW2(Int)
@@ -126,7 +127,7 @@ public struct LoadedLoRASummary: Sendable, Equatable {
     }
 }
 
-/// Runtime-loaded PEFT LoRA adapter stored as BF16 Metal buffers and applied dynamically with zero base-weight mutation.
+/// Runtime LoRA projections stored as BF16 Metal buffers. Base weights stay untouched.
 public final class LoadedLoRAAdapter: @unchecked Sendable {
     public let directory: String
     public let fingerprint: String
@@ -154,8 +155,8 @@ public final class LoadedLoRAAdapter: @unchecked Sendable {
     public static func locateWeightsFile(in directory: String) -> URL? {
         let dir = URL(fileURLWithPath: directory, isDirectory: true)
         let fm = FileManager.default
-        for candidate in ["adapter_model.safetensors", "adapter_weights.safetensors"] {
-            let url = dir.appendingPathComponent(candidate)
+        for layout in LoRAFileLayout.allCases {
+            let url = dir.appendingPathComponent(layout.rawValue)
             if fm.fileExists(atPath: url.path) { return url }
         }
         guard let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return nil }
@@ -163,132 +164,48 @@ public final class LoadedLoRAAdapter: @unchecked Sendable {
         return safes.count == 1 ? safes[0] : safes.first(where: { $0.lastPathComponent.contains("adapter") || $0.lastPathComponent.contains("lora") })
     }
 
-    /// Load a PEFT LoRA adapter directory and bind compatible projections as BF16 Metal buffers.
-    public static func load(directory: String, config: MistralModelConfig, context: MetalContext) throws -> LoadedLoRAAdapter {
-        guard let weightsURL = locateWeightsFile(in: directory) else {
-            throw LoRAError.noWeightsFound(directory)
-        }
-        let dirURL = URL(fileURLWithPath: directory, isDirectory: true)
-        let cfgURL = dirURL.appendingPathComponent("adapter_config.json")
-        let loraCfg: LoRAConfig?
-        if let data = try? Data(contentsOf: cfgURL) {
-            loraCfg = try? JSONDecoder().decode(LoRAConfig.self, from: data)
-        } else {
-            loraCfg = nil
-        }
-        let reader = try SafetensorsReader(path: weightsURL.path, skipVision: false, stripLanguagePrefix: false)
-        return try load(reader: reader, directory: directory, loraConfig: loraCfg, modelConfig: config, context: context)
+    /// Header-only preflight for downloads and imports, independent of the loaded model and GPU.
+    public static func validate(directory: String, config: MistralModelConfig) throws {
+        _ = try LoRAConversion(directory: directory, model: config)
     }
 
-    static func load(reader: SafetensorsReader, directory: String,
-                     loraConfig: LoRAConfig?, modelConfig: MistralModelConfig, context: MetalContext) throws -> LoadedLoRAAdapter {
-        struct PairEntry {
-            var baseKey: String
-            var aName: String?
-            var bName: String?
-        }
-
-        // Group lora_A / lora_B tensor names by normalized module base key.
-        var pairs: [String: PairEntry] = [:]
-        for name in reader.tensorNames {
-            guard let (base, isA) = splitLoRAKey(name) else { continue }
-            var entry = pairs[base] ?? PairEntry(baseKey: base, aName: nil, bName: nil)
-            if isA { entry.aName = name } else { entry.bName = name }
-            pairs[base] = entry
-        }
-
-        // Build Megatron pattern-index -> decoder-layer-index maps from hybridLayerPattern.
-        let (mixerPatternToDecoder, ffnPatternToDecoder, fullAttnSlots) = buildPatternMaps(modelConfig.hybridLayerPattern)
-
-        // Inspect all parsed keys to decide whether Megatron attention keys use pattern-slot indexing
-        // (e.g. breadchonk's {5,12,21,30,39,48,57,64}) vs direct decoder-layer indexing.
-        var parsedKeys: [(base: String, entry: PairEntry, rawIdx: Int, module: String, isMegatron: Bool)] = []
-        var sawMegatronAboveDecoder = false
-        var megatronAttnIndices: Set<Int> = []
-        for (base, entry) in pairs.sorted(by: { $0.key < $1.key }) {
-            guard let (rawIdx, module, isMegatron) = parseModuleKey(base) else { continue }
-            parsedKeys.append((base, entry, rawIdx, module, isMegatron))
-            if isMegatron {
-                if rawIdx >= modelConfig.numHiddenLayers { sawMegatronAboveDecoder = true }
-                if module == "wq" || module == "wk" || module == "wv" || module == "wo" {
-                    megatronAttnIndices.insert(rawIdx)
-                }
+    /// The CLI historically allows a subset of PEFT projections. Converted formats always
+    /// require complete coverage, as does the app for every adapter.
+    public static func load(directory: String, config: MistralModelConfig, context: MetalContext,
+                            requireComplete: Bool = false) throws -> LoadedLoRAAdapter {
+        let plan = try LoRAConversion(directory: directory, model: config, requireComplete: requireComplete)
+        func buffer(_ info: TensorInfo, rows: [Int]? = nil) throws -> MTLBuffer {
+            let label = "lora.\(info.name)"
+            if info.dtype == .bf16, plan.format != .mlx, rows == nil {
+                let b = try context.makeBuffer(length: info.byteCount, label: label)
+                try plan.reader.readBytes(info.name, offset: 0, count: info.byteCount, into: b.contents())
+                return b
             }
+            return try context.makeBuffer(array: plan.convertedValues(info, rows: rows), label: label)
         }
-        let allMegatronAttnOnPattern = !megatronAttnIndices.isEmpty && !fullAttnSlots.isEmpty
-            && megatronAttnIndices.isSubset(of: fullAttnSlots)
-            && !megatronAttnIndices.allSatisfy { idx in
-                idx < modelConfig.layerSpecs.count && !modelConfig.layerSpecs[idx].isLinear
-            }
-        let useMegatronPatternMap = sawMegatronAboveDecoder || allMegatronAttnOnPattern
 
-        let specs = modelConfig.layerSpecs
         var projections: [LoRATarget: LoRAMatrixPair] = [:]
-        var skipped = pairs.count - parsedKeys.count
-        var maxRank = 0
         var totalBytes = 0
-        var firstRank = loraConfig?.r ?? 0
-        var firstAlpha = loraConfig?.loraAlpha ?? 0
-
-        for item in parsedKeys {
-            guard let aName = item.entry.aName, let bName = item.entry.bName else {
-                skipped += 1
-                continue
+        var maxRank = 0
+        for entry in plan.entries {
+            // Both projections of a fused NeMo mixer share the same down matrix.
+            let a = try buffer(entry.a)
+            totalBytes += a.length
+            maxRank = max(maxRank, entry.rank)
+            for output in entry.outputs {
+                let b = try buffer(entry.b, rows: output.sourceRows)
+                totalBytes += b.length
+                projections[output.target] = LoRAMatrixPair(a: a, b: b, rank: entry.rank,
+                                                            inDim: entry.input, outDim: output.rows,
+                                                            baseScale: entry.scale)
             }
-            let aInfo = try reader.info(aName)
-            let bInfo = try reader.info(bName)
-            guard aInfo.shape.count == 2, bInfo.shape.count == 2 else {
-                skipped += 1
-                continue
-            }
-
-            let isFFNModule = item.module == "w1" || item.module == "w2"
-            let decoderIdx: Int?
-            if item.isMegatron && useMegatronPatternMap {
-                decoderIdx = isFFNModule ? ffnPatternToDecoder[item.rawIdx] : mixerPatternToDecoder[item.rawIdx]
-            } else {
-                decoderIdx = (0..<specs.count).contains(item.rawIdx) ? item.rawIdx : nil
-            }
-            guard let layerIdx = decoderIdx,
-                  let target = resolveTarget(module: item.module, layerIdx: layerIdx, spec: specs[layerIdx]) else {
-                skipped += 1
-                continue
-            }
-            let (expectedIn, expectedOut) = expectedDimensions(for: target, config: modelConfig)
-            let r = aInfo.shape[0]
-            guard r >= 1,
-                  aInfo.shape[1] == expectedIn,
-                  bInfo.shape[0] == expectedOut,
-                  bInfo.shape[1] == r else {
-                skipped += 1
-                continue
-            }
-            let aBuf = try loadAsBF16Buffer(reader: reader, name: aName, info: aInfo, context: context)
-            let bBuf = try loadAsBF16Buffer(reader: reader, name: bName, info: bInfo, context: context)
-            let baseScale: Float
-            if let cfg = loraConfig {
-                baseScale = cfg.effectiveScale(for: item.base, actualRank: r)
-            } else {
-                baseScale = 1.0
-            }
-            projections[target] = LoRAMatrixPair(a: aBuf, b: bBuf, rank: r,
-                                                 inDim: expectedIn, outDim: expectedOut,
-                                                 baseScale: baseScale)
-            if firstRank == 0 { firstRank = r }
-            if firstAlpha == 0 { firstAlpha = baseScale * Float(r) }
-            maxRank = max(maxRank, r)
-            totalBytes += aBuf.length + bBuf.length
         }
-
-        guard !projections.isEmpty else {
-            throw LoRAError.noMatchingTensors(directory: directory, skipped: skipped)
-        }
-
+        let first = plan.entries[0]
         return LoadedLoRAAdapter(directory: directory, fingerprint: fingerprint(of: projections),
-                                 rank: firstRank, alpha: firstAlpha,
-                                 matchedCount: projections.count, skippedCount: skipped,
-                                 maxRank: maxRank, totalBytes: totalBytes,
-                                 projections: projections)
+                                 rank: plan.config?.r ?? first.rank,
+                                 alpha: plan.config?.loraAlpha ?? first.scale * Float(first.rank),
+                                 matchedCount: projections.count, skippedCount: plan.skipped,
+                                 maxRank: maxRank, totalBytes: totalBytes, projections: projections)
     }
 
     /// Hex digest of what the adapter does to the model: which projections it changes, how strongly, and by which weights.
@@ -305,14 +222,18 @@ public final class LoadedLoRAAdapter: @unchecked Sendable {
 
     // MARK: Key parsing & Megatron pattern mapping
 
-    /// Strip common PEFT/HF prefixes and extract `(moduleBase, isA)`.
-    static func splitLoRAKey(_ rawName: String) -> (base: String, isA: Bool)? {
+    /// Strip common PEFT, NeMo and MLX prefixes from module names.
+    static func normalizeModule(_ rawName: String) -> String {
         var s = rawName
         let prefixes = ["base_model.model.", "language_model.", "model."]
         while let prefix = prefixes.first(where: { s.hasPrefix($0) }) {
             s.removeFirst(prefix.count)
         }
-        // Normalize trailing `.default.weight` / `.weight`
+        return s
+    }
+
+    static func splitLoRAKey(_ rawName: String) -> (base: String, isA: Bool)? {
+        let s = normalizeModule(rawName)
         let patterns: [(String, Bool)] = [
             (".lora_A.default.weight", true), (".lora_A.weight", true),
             (".lora_a.default.weight", true), (".lora_a.weight", true),
@@ -371,6 +292,7 @@ public final class LoadedLoRAAdapter: @unchecked Sendable {
         case "self_attn.qkv_proj", "self_attn.in_proj_qkv": return (idx, "qkv_proj", false)
         case "self_attn.in_proj_z": return (idx, "in_proj_z", false)
         case "self_attn.wqkv_gate": return (idx, "wqkv_gate", false)
+        case "self_attn.w_decay_beta": return (idx, "w_decay_beta", false)
         case "mlp.w1", "mlp.up_proj": return (idx, "mlp_w1", false)
         case "mlp.w2", "mlp.down_proj": return (idx, "mlp_w2", false)
         case "mlp.shared_experts.w1", "mlp.shared_experts.up_proj": return (idx, "shared_w1", false)
@@ -409,6 +331,8 @@ public final class LoadedLoRAAdapter: @unchecked Sendable {
             return spec.isLinear ? .gdpO(layerIdx) : .mqaO(layerIdx)
         case "wqkv_gate":
             return spec.isLinear ? .gdpQKVGate(layerIdx) : nil
+        case "w_decay_beta":
+            return spec.isLinear ? .gdpDecayBeta(layerIdx) : nil
         case "mlp_w1", "w1":
             return spec.ffn == .dense ? .denseW1(layerIdx) : nil
         case "mlp_w2", "w2":
@@ -439,6 +363,7 @@ public final class LoadedLoRAAdapter: @unchecked Sendable {
         case .gdpQKV: return (c.hiddenSize, c.gdpConvDim)
         case .gdpGate: return (c.hiddenSize, c.gdpOutDim)
         case .gdpQKVGate: return (c.hiddenSize, c.gdpConvDim + c.gdpOutDim)
+        case .gdpDecayBeta: return (c.hiddenSize, c.gdpDecayBetaDim)
         case .gdpO: return (c.gdpOutDim, c.hiddenSize)
         case .denseW1: return (c.hiddenSize, c.intermediateSize)
         case .denseW2: return (c.intermediateSize, c.hiddenSize)
@@ -447,16 +372,5 @@ public final class LoadedLoRAAdapter: @unchecked Sendable {
         case .moeDown: return (c.hiddenSize, c.moeLatentSize)
         case .moeUp: return (c.moeLatentSize, c.hiddenSize)
         }
-    }
-
-    private static func loadAsBF16Buffer(reader: SafetensorsReader, name: String, info: TensorInfo,
-                                         context: MetalContext) throws -> MTLBuffer {
-        if info.dtype == .bf16 {
-            let b = try context.makeBuffer(length: info.byteCount, label: "lora.\(name)")
-            try reader.readBytes(name, offset: 0, count: info.byteCount, into: b.contents())
-            return b
-        }
-        let floats = try reader.floats(name)
-        return try context.makeBuffer(array: floats.map(BF16.fromFloat), label: "lora.\(name)")
     }
 }

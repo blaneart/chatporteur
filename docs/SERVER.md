@@ -13,6 +13,12 @@ nearby port if needed. Use the address shown in the inspector.
 The app listens on `127.0.0.1` and accepts browser requests only from loopback origins.
 Other local programs can send requests without a key. Turn it off when you don't need it.
 
+If you equipped a [LoRA adapter](../README.md#use-lora-adapters) in the app, API
+clients get it too, at the strength you set. A request can't choose another one, and
+the API doesn't report which one is on. A new strength applies from the next request.
+Equipping or unequipping waits until the running request is done, and the first
+request after any of these changes reads its whole prompt again.
+
 For Claude Code, click **Copy Claude Code** in the inspector to copy the
 launch command (`ANTHROPIC_BASE_URL=http://127.0.0.1:8766 ANTHROPIC_API_KEY=local claude`,
 adjusted for the active port).
@@ -39,6 +45,9 @@ swift/.build/release/chatporteur-swift serve models/nemochonk-flash-oqh2 \
   --ram-budget 32 --early-boost 1.5 \
   --max-context 16384 --host 127.0.0.1 --port 8766
 ```
+
+`serve` runs the model without LoRA adapters and ignores `--lora`. To use an adapter
+over the API, equip it in the app and turn on the API there.
 
 Wait for the listening message. Use Ctrl-C to stop the server. The server binds
 to loopback by default, rejects non-loopback `Host` headers (DNS-rebinding

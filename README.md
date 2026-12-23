@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Run Mistral 5 Nano (95B) and Flash (422B) on a 48 GB Mac.</strong><br>
-  A native Mac app, CLI and local API built in Swift and Metal, with Pixtral vision on Nano and Flash.
+  A native Mac app, CLI and local API built in Swift and Metal, with Pixtral vision and LoRA adapters.
 </p>
 
 <p align="center">
@@ -178,13 +178,57 @@ up to 32 GiB. If you used **Browse**, turn on **Stream experts from SSD (LFRU)**
 and leave the cache folder empty. Flash is a poor fit for 16 GB Macs because
 the shared weights alone take about 11.6 GiB.
 
+### Use LoRA adapters
+
+A LoRA adapter is a small fine-tune that changes how a model answers. Chatporteur
+applies it next to the model's own weights, so you can switch adapters without
+reloading the model.
+
+Open the **Adapters** tab, download one and click **Equip**. **Strength** sets how
+much it changes the replies, from 0 to 1.5. Each reply names the adapter that
+wrote it. Nano and Flash each remember their own.
+
+| Adapter | Model | Download | Purpose | License |
+| --- | --- | ---: | --- | --- |
+| [Breadchonk Reasoning](https://huggingface.co/chleba/breadchonk-nano-95b-lora) | Nano | 73 MB | Reasoning | Apache-2.0 |
+| [Medical Lab Insight](https://huggingface.co/kantesti/insight-2-95b) | Nano | 74 MB | Explaining blood tests and lab reports | [Mistral 5 ecosystem](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md) |
+| [Uncensored](https://huggingface.co/spellbreak/NemoChonk-Nano-95B-A7B-Preview-uncensored) | Nano | 147 MB | Fewer refusals | [Mistral 5 ecosystem](https://huggingface.co/spellbreak/NemoChonk-Nano-95B-A7B-Preview-uncensored/blob/main/LICENSE.md) |
+| [Medical Lab Insight](https://huggingface.co/kantesti/insight-2-422b) | Flash | 167 MB | Explaining blood tests and lab reports | [Mistral 5 ecosystem](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview/blob/main/LICENSE.md) |
+
+Other people made these adapters. The app pins each one to a fixed version and
+checks it against SHA-256 digests, as it does for models. That doesn't make their
+answers right. We have run Breadchonk on Nano. For the others we only checked that
+every part fits the model, and we haven't measured the quality of any of them.
+Medical Lab Insight doesn't replace a doctor.
+
+**What it costs.** On the test Mac, Nano wrote about 56 tokens/s with Breadchonk and
+67 without. After you equip or unequip an adapter or change its strength, the next
+message reads the whole chat again, because nothing computed with the old setting
+can be reused.
+
+**Add your own.** Click **Add** and enter a public Hugging Face `owner/repo`, or
+import a local folder. `adapter_config.json` and `adapter_model.safetensors` must be
+at the top level, in [PEFT](https://huggingface.co/docs/peft) format and trained for
+Nano or Flash. LoRA and rsLoRA work. DoRA doesn't, and neither do changes to the
+routed experts, the embeddings or the output head. Parts that don't fit are skipped,
+so compare the number of projections in the inspector with what you trained.
+
+**Update.** Catalog adapters show an **Update** button when a new release of the app
+uses a newer version. For the ones you added from Hugging Face, click **Check for
+Updates** at the bottom of the page. A local folder is read where it is: after more
+training, unequip the adapter and equip it again.
+
+**Show Adapters Folder** opens the downloads, normally
+`~/Library/Application Support/Chatporteur/Adapters/`.
+
 ### Local API
 
 On a fresh install, the API is off. To enable it, open **Inspector → Local API
 server → Serve OpenAI & Anthropic API**. Existing preferences survive upgrades.
 The app listens on `127.0.0.1` without an API key. The inspector shows the actual
-port and a **Copy Claude Code** command. See the [API examples](docs/SERVER.md)
-for chat completions, Messages, streaming and tool calls.
+port and a **Copy Claude Code** command. API clients also get the adapter you
+equipped. See the [API examples](docs/SERVER.md) for chat completions, Messages,
+streaming and tool calls.
 
 ### Build from source
 
@@ -253,15 +297,25 @@ Run either example from the repository root.
 
 ```bash
 swift/.build/release/chatporteur-swift generate models/nemochonk-nano-oq2e \
-  --prompt 'What is 37 * 43 + 19? Return only the integer.' --modes opt --direct --effort low --max-tokens 64
+  --prompt 'What is 37 * 43 + 19? Return only the integer, no punctuation.' --modes opt --direct --effort low --max-tokens 64
 
 swift/.build/release/chatporteur-swift generate models/nemochonk-flash-oqh2 \
   --ram-budget 32 --early-boost 1.5 --max-context 16384 \
-  --prompt 'What is 37 * 43 + 19? Return only the integer.' --modes opt --direct --effort low --max-tokens 64
+  --prompt 'What is 37 * 43 + 19? Return only the integer, no punctuation.' --modes opt --direct --effort low --max-tokens 64
 ```
 
 The correct answer is `1610`. Remove `--direct` and raise the token limit to
 let the model reason before it answers.
+
+To use an [adapter](#use-lora-adapters), pass its folder with `--lora`. Add
+`--lora-scale` for a strength other than 1. Breadchonk was made for reasoning, so
+this example lets the model reason first.
+
+```bash
+swift/.build/release/chatporteur-swift generate models/nemochonk-nano-oq2e \
+  --lora "$HOME/Library/Application Support/Chatporteur/Adapters/breadchonk-nano" \
+  --prompt 'What is 37 * 43 + 19? Return only the integer, no punctuation.' --modes opt --effort low --max-tokens 512
+```
 
 | If you want to… | Start here |
 | --- | --- |
@@ -280,6 +334,7 @@ Chatporteur's source code is licensed under [Apache-2.0](LICENSE). Model
 weights are downloaded separately. See the
 [Nano license](https://huggingface.co/dsif2012/NemoChonk-Nano-95B-A7B-Preview-oQ2e-mtp/blob/main/LICENSE.md)
 and [Flash license](https://huggingface.co/MrKingLollipop/NemoChonk-Flash-422B-A24B-MLX-oQh2/blob/main/LICENSE.md).
+[Adapters](#use-lora-adapters) have licenses of their own.
 
 ## Acknowledgements
 

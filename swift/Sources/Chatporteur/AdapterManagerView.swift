@@ -115,7 +115,7 @@ struct AdapterManagerView: View {
             } label: {
                 Label(showCustomPanel ? "Close" : "Add", systemImage: showCustomPanel ? "xmark" : "plus")
             }
-            .help("Add an adapter from Hugging Face or a local folder")
+            .help("Add a PEFT, NeMo or MLX adapter from Hugging Face or a local folder")
         }
     }
 
@@ -345,6 +345,7 @@ private struct AdapterCard: View {
                     Text("Strength")
                     Slider(value: $state.adapterScale, in: 0...1.5, step: 0.05)
                         .accessibilityLabel("Adapter strength")
+                        .help("1× uses the adapter’s trained strength. 0× turns its effect off.")
                         .controlSize(.small)
                         .disabled(!state.canSwitchModels)
                     Text("\(Format.num(state.adapterScale, 2))×").monospacedDigit()

@@ -16,7 +16,7 @@ public enum AdapterError: LocalizedError, Equatable {
         case .invalidRepoID(let id):
             return "Enter a valid Hugging Face repo ID like \"owner/adapter-name\" (got \"\(id)\")."
         case .missingWeightsFile:
-            return "Could not find adapter_model.safetensors or adapter_weights.safetensors in this repository."
+            return "No supported PEFT, NeMo or MLX adapter weights found in this repository."
         case .invalidWeights(let detail):
             return "Downloaded weights are invalid: \(detail)"
         case .verificationFailed(let file):
@@ -31,7 +31,7 @@ public enum AdapterError: LocalizedError, Equatable {
     }
 }
 
-/// Manages curated + custom PEFT LoRA adapters stored under `~/Library/Application Support/Chatporteur/Adapters`.
+/// Manages curated and custom LoRA adapters stored under `~/Library/Application Support/Chatporteur/Adapters`.
 @MainActor @Observable
 public final class AdapterDownloads {
     public private(set) var activeDownloadID: String?
@@ -175,7 +175,9 @@ public final class AdapterDownloads {
             guard let pin = adapter.pin, let folder = installedURL(for: adapter) else { continue }
             let isCurrent = await Task.detached(priority: .utility) {
                 guard let weights = LoadedLoRAAdapter.locateWeightsFile(in: folder.path) else { return false }
-                return (try? CheckpointTransfer.digest(folder.appendingPathComponent("adapter_config.json"))) == pin.config
+                let layout = pin.layout ?? .peft
+                guard weights.lastPathComponent == layout.rawValue else { return false }
+                return (try? CheckpointTransfer.digest(folder.appendingPathComponent(layout.configName))) == pin.config
                     && (try? CheckpointTransfer.digest(weights)) == pin.weights
             }.value
             if !isCurrent && isInstalled(adapter) { updates.insert(adapter.id) } else { updates.remove(adapter.id) }
@@ -209,10 +211,16 @@ public final class AdapterDownloads {
         updateCheck = failure.map(UpdateCheck.failed) ?? .done
     }
 
+    private struct Version {
+        let commit: String
+        let files: String
+        let layouts: [LoRAFileLayout]
+    }
+
     /// The newest commit of an adapter's repository, and what identifies the adapter's files in it. Many commits only edit
     /// the description, so the commit alone doesn't show whether there is anything new to download.
     private func newestVersion(of adapter: LoRAAdapterDescriptor,
-                               session: URLSession) async throws -> (commit: String, files: String) {
+                               session: URLSession) async throws -> Version {
         struct Repository: Decodable {
             struct File: Decodable {
                 let rfilename: String
@@ -230,19 +238,16 @@ public final class AdapterDownloads {
         if status == 401 || status == 404 { throw AdapterError.repositoryNotFound(adapter.repoID) }
         guard status == 200, let repository = try? JSONDecoder().decode(Repository.self, from: data),
               repository.sha.wholeMatch(of: /[0-9a-f]{40}/) != nil else { throw AdapterError.httpError(status, adapter.repoID) }
-        let weights = Self.weightNames.map { path(of: $0, in: adapter) }
-        guard repository.siblings.contains(where: { weights.contains($0.rfilename) }) else { throw AdapterError.missingWeightsFile }
-        let names = weights + [path(of: "adapter_config.json", in: adapter)]
+        let available = Set(repository.siblings.map(\.rfilename))
+        let layouts = LoRAFileLayout.allCases.filter { available.contains(path(of: $0.rawValue, in: adapter)) }
+        guard !layouts.isEmpty else { throw AdapterError.missingWeightsFile }
+        let names = Set(layouts.flatMap { [$0.rawValue, $0.configName] }.map { path(of: $0, in: adapter) })
         let files = repository.siblings.filter { names.contains($0.rfilename) }
             .map { "\($0.rfilename) \($0.blobId ?? repository.sha)" }.sorted().joined(separator: "\n")
-        return (repository.sha, files)
+        return Version(commit: repository.sha, files: files, layouts: layouts)
     }
 
-    /// Names that adapter weights go by, in the order they are tried.
-    private static let weightNames = ["adapter_model.safetensors", "adapter_weights.safetensors"]
-
-    /// Download a LoRA adapter's `adapter_config.json` (optional) and weights `.safetensors` into `root/<id>`. A pinned
-    /// adapter needs both files, and they must match its digests.
+    /// Install one matching config/weight pair. Pinned files must both match their digests.
     public func download(_ adapter: LoRAAdapterDescriptor, onInstalled: (@MainActor () -> Void)? = nil) {
         guard activeDownloadID == nil, adapter.localPath == nil else { return }
         errors[adapter.id] = nil
@@ -269,43 +274,41 @@ public final class AdapterDownloads {
                 defer { session.finishTasksAndInvalidate() }
 
                 // Both files come from one version: the pinned one, or else the newest one.
-                var newest: (commit: String, files: String)?
+                var newest: Version?
                 if adapter.pin == nil { newest = try await newestVersion(of: adapter, session: session) }
                 let revision = adapter.pin?.revision ?? newest?.commit ?? "main"
-
-                // 1. adapter_config.json, which a repository the user added may lack.
-                if let configURL = fileURL(for: adapter, revision: revision, filename: "adapter_config.json") {
-                    let config = stage.appendingPathComponent("adapter_config.json")
-                    let found = try await fetchFile(url: configURL, to: config, session: session)
-                    if let pin = adapter.pin {
-                        guard found else { throw AdapterError.httpError(404, config.lastPathComponent) }
-                        try await verify(config, sha256: pin.config)
-                    }
-                }
-                try Task.checkCancellation()
-
-                // 2. Primary weights: try adapter_model.safetensors, fall back to adapter_weights.safetensors on 404.
-                let weightCandidates: [(url: URL, name: String)] = Self.weightNames
-                    .compactMap { name in fileURL(for: adapter, revision: revision, filename: name).map { ($0, name) } }
-
+                let layouts = newest?.layouts ?? [adapter.pin?.layout ?? .peft]
                 var downloadedWeights: URL?
-                for (url, name) in weightCandidates {
+                var fetchedConfig: String?
+                for layout in layouts {
                     try Task.checkCancellation()
-                    let target = stage.appendingPathComponent(name)
-                    if try await fetchFile(url: url, to: target, session: session) {
+                    guard let configURL = fileURL(for: adapter, revision: revision, filename: layout.configName),
+                          let weightURL = fileURL(for: adapter, revision: revision, filename: layout.rawValue)
+                    else { throw AdapterError.invalidRepoID(adapter.repoID) }
+                    if fetchedConfig != layout.configName {
+                        if let previous = fetchedConfig { try? fm.removeItem(at: stage.appendingPathComponent(previous)) }
+                        let config = stage.appendingPathComponent(layout.configName)
+                        let found = try await fetchFile(url: configURL, to: config, session: session)
+                        if !found && (adapter.pin != nil || layout == .nemo || layout == .mlx) {
+                            throw AdapterError.httpError(404, layout.configName)
+                        }
+                        if let pin = adapter.pin { try await verify(config, sha256: pin.config) }
+                        fetchedConfig = layout.configName
+                    }
+                    let target = stage.appendingPathComponent(layout.rawValue)
+                    if try await fetchFile(url: weightURL, to: target, session: session) {
                         downloadedWeights = target
                         break
                     }
                 }
-                guard let weightsFile = downloadedWeights else {
-                    throw AdapterError.missingWeightsFile
-                }
+                guard let weightsFile = downloadedWeights else { throw AdapterError.missingWeightsFile }
 
-                // 3. Check the digest and the safetensors header before publishing.
                 progress = .init(message: "Verifying weights…", received: 1, total: 1)
                 if let pin = adapter.pin { try await verify(weightsFile, sha256: pin.weights) }
                 do {
-                    _ = try SafetensorsReader(path: weightsFile.path, skipVision: false, stripLanguagePrefix: false)
+                    try await Task.detached(priority: .userInitiated) {
+                        try LoadedLoRAAdapter.validate(directory: stage.path, config: adapter.model.adapterModelConfig)
+                    }.value
                 } catch {
                     throw AdapterError.invalidWeights("\(error)")
                 }
@@ -376,11 +379,7 @@ public final class AdapterDownloads {
     @discardableResult
     public func importLocalFolder(_ url: URL, model: ChatModel, name: String? = nil,
                                   costume: TabbyCostume = .bandana) throws -> LoRAAdapterDescriptor {
-        guard let weights = LoadedLoRAAdapter.locateWeightsFile(in: url.path) else {
-            throw LoRAError.noWeightsFound(url.path)
-        }
-        // Validate safetensors header right away.
-        _ = try SafetensorsReader(path: weights.path, skipVision: false, stripLanguagePrefix: false)
+        try LoadedLoRAAdapter.validate(directory: url.path, config: model.adapterModelConfig)
         let cleanName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
         let displayName = (cleanName?.isEmpty == false) ? cleanName! : url.lastPathComponent
         let baseID = "local-\(Self.safeID(from: url.lastPathComponent))-\(model.rawValue)"
