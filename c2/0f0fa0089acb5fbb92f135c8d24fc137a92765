@@ -1,0 +1,29 @@
+swift/Sources/Chatporteur/AdapterManagerView.swift
+  s_4912c28b22ec83::t_13ed51d550c82f 91,172-178,192-204,343-352,354-355,363-376,383-388,392-404
+swift/Sources/ChatporteurAppCore/AppState.swift
+  s_4912c28b22ec83::t_f109f7620d48e7 358-359,615,617,621-637,639-642,645-646,652-656,665-666,670,1112,1130,1163,1171-1172,1213,1346,1515,1540
+swift/Sources/ChatporteurAppCore/Downloads/AdapterDownloads.swift
+  s_4912c28b22ec83::t_4acc986fe6d13f 10,24-25,42-47,50,60,63,70,150,158-243,271-275,277,288-289,316-322,324,414
+swift/Sources/ChatporteurAppCore/Downloads/LoRACatalog.swift
+  s_4912c28b22ec83::t_fa735d5a3738c4 79,81-82
+swift/Tests/ChatporteurAppTests/AdapterManagerTests.swift
+  s_4912c28b22ec83::t_7a91c8a9fc9aa6 8-11,24-26,31-42,73,77,80,420-585
+swift/Tests/ChatporteurAppTests/ScriptedBackend.swift
+  s_4912c28b22ec83::t_41a4422f15587f 22-27,43
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c20f0fa0089acb5fbb92f135c8d24fc137a92765",
+  "prompts": {},
+  "sessions": {
+    "s_4912c28b22ec83": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a7dad880-2812-43e2-9d2a-f10a4f1acdad",
+        "model": "unknown"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
