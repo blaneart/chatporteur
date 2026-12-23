@@ -1,0 +1,19 @@
+swift/Sources/ChatporteurCLI/Compare.swift
+  s_657c8da0829ca0::t_0d817ea3ddb61c 474,495,737
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "8469f6afb02ae4e70918e82f8793bb76a1a04102",
+  "prompts": {},
+  "sessions": {
+    "s_657c8da0829ca0": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "454139a4-9281-4ff5-b35f-432b24e5403b",
+        "model": "unknown"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
