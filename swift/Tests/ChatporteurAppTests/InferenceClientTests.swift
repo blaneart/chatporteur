@@ -105,14 +105,14 @@ final class SSEWireParsingTests: XCTestCase {
                 case .streaming(let s): streaming = s
                 case .promptProgress: break
                 case .metrics(let m): sawLiveMetrics = true; XCTAssertTrue(m.isEstimate)
-                case .finished(let m): final = m
+                case .finished(let m, _): final = m
                 }
             }
         }
         for out in acc.finish(now: t) {
             switch out {
             case .content(let c): content += c
-            case .finished(let m): final = m
+            case .finished(let m, _): final = m
             default: break
             }
         }
@@ -156,7 +156,7 @@ final class NativeDemoBackendTests: XCTestCase {
             switch ev {
             case .reasoning(let r): reasoning += r
             case .content(let c): content += c
-            case .finished(let m): final = m
+            case .finished(let m, _): final = m
             default: break
             }
         }
@@ -238,7 +238,7 @@ final class NativeDemoBackendTests: XCTestCase {
         var acc = StreamAccumulator(start: Date())
         let line = #"data: {"choices":[{"delta":{},"finish_reason":"stop"}],"timings":{"prompt_tokens":140,"cached_prefix_tokens":96,"generated_tokens":5,"decode_tps":12}}"#
         _ = acc.consume(try XCTUnwrap(SSEParser.parse(line: line)), now: Date())
-        guard case .finished(let m)? = acc.finish(now: Date()).last else { return XCTFail("no finished event") }
+        guard case .finished(let m, _)? = acc.finish(now: Date()).last else { return XCTFail("no finished event") }
         XCTAssertEqual(m.cachedPrefixTokens, 96)
         let opt = try JSONDecoder().decode(ZeroLossOptimizations.self, from: Data(#"{"fastDraftHead":false}"#.utf8))
         XCTAssertEqual(opt, ZeroLossOptimizations(fastDraftHead: false))

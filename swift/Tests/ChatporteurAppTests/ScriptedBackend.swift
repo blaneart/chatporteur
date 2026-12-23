@@ -75,12 +75,12 @@ final class ScriptedApp {
     }
 
     /// Answer request number `n` with `text` and wait until the app has taken it in.
-    func answer(_ n: Int, _ text: String, reasoning: String = "",
+    func answer(_ n: Int, _ text: String, reasoning: String = "", reason: FinishReason = .eos,
                 file: StaticString = #filePath, line: UInt = #line) async throws {
         let r = try await reply(n, file: file, line: line)
         if !reasoning.isEmpty { r.yield(.reasoning(reasoning)) }
         r.yield(.content(text))
-        r.yield(.finished(TurnMetrics(generatedTokens: 5, promptTokens: 10)))
+        r.yield(.finished(TurnMetrics(generatedTokens: 5, promptTokens: 10), reason))
         r.finish()
         try await until("reply \(n) has landed", file: file, line: line) {
             self.state.conversations.contains { $0.messages.contains { $0.role == .assistant && $0.content == text && $0.metrics != nil } }

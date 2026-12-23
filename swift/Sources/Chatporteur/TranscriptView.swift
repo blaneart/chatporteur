@@ -292,8 +292,10 @@ struct AssistantTurnView: View {
                 MarkdownContentView(text: message.content)
             }
             if let note = message.note {
-                Label(note, systemImage: note == "Stopped" ? "stop.circle" : "exclamationmark.triangle")
-                    .font(.caption).foregroundStyle(note == "Stopped" ? Color.secondary : Color.red)
+                let isError = note.hasPrefix("Error")
+                Label(note, systemImage: note == "Stopped" ? "stop.circle" : isError ? "exclamationmark.triangle" : "scissors")
+                    .font(.caption).foregroundStyle(isError ? Color.red : Color.secondary)
+                    .textSelection(.enabled)
             }
             if !isStreaming {
                 footer

@@ -412,8 +412,8 @@ public enum InferenceEvent: Sendable, Equatable {
     case streaming(StreamingStats)
     /// Prompt tokens in place so far, those from the prefix cache included. Reaches `total` when the reply begins.
     case promptProgress(processed: Int, total: Int)
-    /// Final metrics reported by the backend.
-    case finished(TurnMetrics)
+    /// Final metrics reported by the backend, and why the reply ended.
+    case finished(TurnMetrics, FinishReason = .eos)
 }
 
 public enum InferenceError: Error, LocalizedError, Equatable {
@@ -684,12 +684,13 @@ public actor NativeMetalInferenceClient: InferenceBackend {
                             continuation.yield(.promptProgress(processed: processed, total: total))
                         case .promptProcessed(let tokens, _):
                             continuation.yield(.promptProgress(processed: tokens, total: tokens))
-                        case .finished(_, let t):
+                        case .finished(let reason, let t):
                             if let s = Self.streaming(t, totalExperts: totalExperts, layers: streamedLayers,
                                                       coldSlots: coldSlots) { continuation.yield(.streaming(s)) }
                             var m = Self.metrics(t, final: true)
                             m.reasoningSeconds = reasoningSeconds()
-                            continuation.yield(.finished(m))
+                            // The demo's reply is as long as its canned text, which is no limit worth reporting.
+                            continuation.yield(.finished(m, demo && reason == .maxTokens ? .eos : reason))
                         default:
                             break
                         }

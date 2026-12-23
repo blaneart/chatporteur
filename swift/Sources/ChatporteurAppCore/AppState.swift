@@ -974,6 +974,7 @@ public final class AppState {
         liveMetrics = nil
         promptProgress = nil
         errorBanner = nil
+        let contextLimit = activeContextLimit
 
         generationTask = Task { @MainActor [weak self] in
             var pendingReasoning = ""
@@ -1016,7 +1017,9 @@ public final class AppState {
                         guard let self else { break }
                         self.promptProgress = done >= total ? nil
                             : PromptProgress(processed: done, total: total, cached: self.promptProgress?.cached ?? done)
-                    case .finished(let m): finalMetrics = m; pendingMetrics = m
+                    case .finished(let m, let reason):
+                        finalMetrics = m; pendingMetrics = m
+                        note = Self.limitNote(reason, maxTokens: request.maxTokens, contextLimit: contextLimit)
                     }
                     flush()
                 }
@@ -1031,6 +1034,18 @@ public final class AppState {
             }
             flush(true)
             self?.finishTurn(convID, msg.id, metrics: finalMetrics ?? self?.liveMetrics, note: note)
+        }
+    }
+
+    /// What to tell the user when a reply was cut off by a limit and not by the model or by them.
+    static func limitNote(_ reason: FinishReason, maxTokens: Int, contextLimit: Int) -> String? {
+        switch reason {
+        case .maxTokens:
+            return "Cut off at the limit of \(maxTokens.formatted()) tokens per reply. You can raise Max tokens in the inspector."
+        case .contextFull:
+            return "Cut off because the context window of \(contextLimit.formatted()) tokens is full. "
+                + "Start a new chat, or choose a larger context and reload the model."
+        case .eos, .toolCalls, .cancelled: return nil
         }
     }
 

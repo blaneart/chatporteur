@@ -3,7 +3,7 @@ import Foundation
 import XCTest
 @testable import ChatporteurAppCore
 
-/// What the app shows about a running and a finished reply: prompt progress.
+/// What the app shows about a running and a finished reply: prompt progress and why the reply ended.
 @MainActor
 final class TurnReportingTests: XCTestCase {
     func testPromptProgressReachesTheAppAndGoesAway() async throws {
@@ -34,23 +34,48 @@ final class TurnReportingTests: XCTestCase {
         XCTAssertEqual(app.state.selectedConversation?.messages.last?.note, "Stopped")
     }
 
-    /// The same events from a real engine, through the client the app uses.
-    func testTheEngineReportsProgress() async throws {
+    func testRepliesCutOffByALimitSaySo() async throws {
+        let app = ScriptedApp(); defer { app.close() }
+        app.state.maxTokens = 777
+        app.state.maxContext = 8_192
+        try await app.load()
+        func note(_ n: Int, _ reason: FinishReason) async throws -> String? {
+            app.state.send("question \(n)")
+            try await app.answer(n, "answer \(n)", reason: reason)
+            try await app.until("reply \(n) ends") { !app.state.isGenerating }
+            return app.state.selectedConversation?.messages.last?.note
+        }
+        let eos = try await note(1, .eos), tools = try await note(2, .toolCalls)
+        XCTAssertNil(eos)
+        XCTAssertNil(tools)
+        let limit = try await note(3, .maxTokens)
+        XCTAssertTrue(try XCTUnwrap(limit).contains("777 tokens per reply"), limit ?? "")
+        let full = try await note(4, .contextFull)
+        XCTAssertTrue(try XCTUnwrap(full).contains("context window"), full ?? "")
+        // The note is for the user. The model never sees it.
+        app.state.send("last")
+        _ = try await app.reply(5)
+        XCTAssertFalse(app.backend.requests[4].messages.contains { $0.content.contains("Cut off") })
+    }
+
+    /// The same two events from a real engine, through the client the app uses.
+    func testTheEngineReportsProgressAndTheReason() async throws {
         let dir = NSTemporaryDirectory() + "TurnReporting-\(UUID().uuidString)"
         defer { try? FileManager.default.removeItem(atPath: dir) }
         let client = NativeMetalInferenceClient(engine: try makeTinyEngine(tokenizer: makeSyntheticTokenizer(in: dir)),
                                                 modelName: "tiny")
-        func run(_ text: String, maxTokens: Int) async throws -> (progress: [Int], total: Int) {
-            var progress: [Int] = [], total = 0
+        func run(_ text: String, maxTokens: Int) async throws -> (progress: [Int], total: Int, reason: FinishReason?) {
+            var progress: [Int] = [], total = 0, reason: FinishReason?
             let r = InferenceRequest(messages: [PromptMessage(role: .user, content: text)], loopBreaker: false,
                                      maxTokens: maxTokens)
             for try await ev in await client.stream(r) {
                 switch ev {
                 case .promptProgress(let done, let all): progress.append(done); total = all
+                case .finished(_, let why): reason = why
                 default: break
                 }
             }
-            return (progress, total)
+            return (progress, total, reason)
         }
         // The random model may end its turn at any token, so script its replies.
         let engine = await client.loadedEngine()!.engine
@@ -60,5 +85,10 @@ final class TurnReportingTests: XCTestCase {
         XCTAssertEqual(short.progress.last, short.total)
         XCTAssertGreaterThan(short.progress.count, 3)
         XCTAssertEqual(short.progress, short.progress.sorted())
+        XCTAssertEqual(short.reason, .maxTokens)
+        // This context holds 256 tokens.
+        engine.testReply = Array(repeating: 100, count: 256)
+        let full = try await run(String(repeating: "b", count: 150), maxTokens: 4_096)
+        XCTAssertEqual(full.reason, .contextFull)
     }
 }
