@@ -23,6 +23,7 @@ private final class AdapterMockProtocol: URLProtocol, @unchecked Sendable {
 
     /// Newest commit of every repository and the version of the adapter's files in it. Nil if Hugging Face doesn't show it.
     static let newest = Mutex<(commit: Character, files: Character)?>(("0", "0"))
+    static let layouts = Mutex<[LoRAFileLayout]>([.peft, .alternate])
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -31,7 +32,8 @@ private final class AdapterMockProtocol: URLProtocol, @unchecked Sendable {
         if request.url!.path.hasPrefix("/api/models/") {
             var status = 401, body = #"{"error":"Invalid username or password."}"#
             if let newest = Self.newest.withLock({ $0 }) {
-                let files = ["README.md", "adapter_config.json", "adapter_model.safetensors", "adapter_weights.safetensors"].map {
+                let names = Self.layouts.withLock { $0.flatMap { [$0.rawValue, $0.configName] } }
+                let files = Set(names + ["README.md"]).map {
                     #"{"rfilename":"\#($0)","blobId":"\#(commit($0 == "README.md" ? newest.commit : newest.files))"}"#
                 }
                 (status, body) = (200, #"{"sha":"\#(commit(newest.commit))","siblings":[\#(files.joined(separator: ","))]}"#)
@@ -71,6 +73,7 @@ final class AdapterManagerTests: XCTestCase {
     override func tearDown() async throws {
         AdapterMockProtocol.handler = nil
         AdapterMockProtocol.newest.withLock { $0 = ("0", "0") }
+        AdapterMockProtocol.layouts.withLock { $0 = [.peft, .alternate] }
         try? FileManager.default.removeItem(at: root)
     }
 
@@ -80,12 +83,19 @@ final class AdapterManagerTests: XCTestCase {
         return AdapterDownloads(root: root, catalog: catalog, configuration: config)
     }
 
-    private func makeValidSafetensors() throws -> Data {
+    private func makeValidSafetensors(for model: ChatModel = .nano, layout: LoRAFileLayout = .peft) throws -> Data {
         let tmp = root.appendingPathComponent("tmp-\(UUID().uuidString).safetensors")
-        let entry = SafetensorsWriter.Entry(name: "layers.0.self_attn.q_proj.lora_A.weight",
-                                            dtype: .f32, shape: [1, 2],
-                                            data: [Float(1), Float(2)].withUnsafeBytes { Data($0) })
-        try SafetensorsWriter.write([entry], to: tmp.path)
+        let config = model.adapterModelConfig
+        let base = layout == .nemo ? "model.language_model.layers.5.self_attn.k_proj" : "layers.3.self_attn.k_proj"
+        let rank = 16
+        func matrix(_ suffix: String, _ rows: Int, _ columns: Int) -> SafetensorsWriter.Entry {
+            let shape = layout == .mlx ? [columns, rows] : [rows, columns]
+            return .init(name: base + suffix, dtype: .bf16, shape: shape, data: Data(count: 2 * rows * columns))
+        }
+        try SafetensorsWriter.write([
+            matrix(layout == .mlx ? ".lora_a" : ".lora_A", rank, config.hiddenSize),
+            matrix(layout == .mlx ? ".lora_b" : ".lora_B", config.headDim, rank),
+        ], to: tmp.path)
         let data = try Data(contentsOf: tmp)
         try? FileManager.default.removeItem(at: tmp)
         return data
@@ -148,6 +158,64 @@ final class AdapterManagerTests: XCTestCase {
             XCTAssertNotNil(pin.revision.wholeMatch(of: /[0-9a-f]{40}/), adapter.id)
             XCTAssertNotNil(pin.config.wholeMatch(of: /[0-9a-f]{64}/), adapter.id)
             XCTAssertNotNil(pin.weights.wholeMatch(of: /[0-9a-f]{64}/), adapter.id)
+        }
+    }
+
+    func testNeMoCatalogPinUsesOriginalFiles() async throws {
+        let weights = try makeValidSafetensors(layout: .nemo)
+        let config = Data(#"{"r":16,"alpha":32}"#.utf8)
+        var adapter = try XCTUnwrap(LoRACatalog.builtIn.first { $0.pin?.layout == .nemo })
+        adapter.pin = AdapterPin(revision: commit("a"), config: sha256(config), weights: sha256(weights), layout: .nemo)
+        let downloads = makeDownloads(catalog: [adapter])
+        AdapterMockProtocol.handler = { request in
+            guard let url = request.url, url.path.contains(commit("a")) else { return .http(404, Data()) }
+            switch url.lastPathComponent {
+            case "lora_config.json": return .http(200, config)
+            case "lora_adapter.safetensors": return .http(200, weights)
+            default: return .http(404, Data())
+            }
+        }
+        downloads.download(adapter)
+        try await finish(downloads)
+        let folder = try XCTUnwrap(downloads.installedURL(for: adapter))
+        XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("lora_adapter.safetensors")), weights)
+        await downloads.compareWithPins()
+        XCTAssertTrue(downloads.updates.isEmpty)
+        try Data("{}".utf8).write(to: folder.appendingPathComponent("lora_config.json"))
+        await downloads.compareWithPins()
+        XCTAssertEqual(downloads.updates, [adapter.id])
+    }
+
+    func testConvertedFormatsValidateBeforeImportOrReplacement() async throws {
+        let downloads = makeDownloads()
+        for layout in [LoRAFileLayout.nemo, .mlx] {
+            AdapterMockProtocol.layouts.withLock { $0 = [layout] }
+            let config = Data((layout == .nemo ? #"{"r":16,"alpha":32}"#
+                               : #"{"lora_parameters":{"rank":16,"scale":1.5}}"#).utf8)
+            let weights = try makeValidSafetensors(layout: layout)
+            AdapterMockProtocol.handler = { request in
+                switch request.url!.lastPathComponent {
+                case layout.configName: return .http(200, config)
+                case layout.rawValue: return .http(200, weights)
+                default: return .http(404, Data())
+                }
+            }
+            let adapter = try downloads.addCustomHuggingFace(repoID: "owner/\(layout)", model: .nano)
+            try await finish(downloads)
+            let folder = try XCTUnwrap(downloads.installedURL(for: adapter))
+            let installed = try XCTUnwrap(downloads.adapter(id: adapter.id)?.installedFiles)
+            XCTAssertTrue(installed.contains(layout.rawValue))
+            XCTAssertTrue(installed.contains(layout.configName))
+            XCTAssertThrowsError(try downloads.importLocalFolder(folder, model: .flash))
+            let incompatible = try makeValidSafetensors(for: .flash, layout: layout)
+            AdapterMockProtocol.handler = { request in
+                request.url!.pathExtension == "json" ? .http(200, config) : .http(200, incompatible)
+            }
+            downloads.download(adapter)
+            try await finish(downloads)
+            XCTAssertNotNil(downloads.errors[adapter.id])
+            XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent(layout.rawValue)), weights)
+            XCTAssertNoThrow(try downloads.importLocalFolder(folder, model: .nano))
         }
     }
 
@@ -251,6 +319,10 @@ final class AdapterManagerTests: XCTestCase {
         try await app.until("adapter applied") { app.backend.appliedLoRAs.count == 1 }
         XCTAssertEqual(app.state.activeAdapter?.id, adapter.id)
 
+        let flashWeights = try makeValidSafetensors(for: .flash)
+        AdapterMockProtocol.handler = { request in
+            request.url!.pathExtension == "json" ? .http(404, Data()) : .http(200, flashWeights)
+        }
         let custom = try downloads.addCustomHuggingFace(repoID: "owner/other-adapter", model: .flash)
         try await app.until("custom adapter downloaded") { downloads.activeDownloadID == nil }
         XCTAssertTrue(downloads.installedIDs.contains(custom.id))
@@ -368,6 +440,18 @@ final class AdapterManagerTests: XCTestCase {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try makeValidSafetensors().write(to: folder.appendingPathComponent("adapter_model.safetensors"))
         return try downloads.importLocalFolder(folder, model: .nano)
+    }
+
+    func testEquipChecksChangedLocalFilesEvenBeforeModelLoad() throws {
+        let downloads = makeDownloads()
+        let adapter = try importAdapter(into: downloads)
+        let app = ScriptedApp(adapters: downloads)
+        defer { app.close() }
+        let folder = try XCTUnwrap(downloads.installedURL(for: adapter))
+        try makeValidSafetensors(for: .flash).write(to: folder.appendingPathComponent("adapter_model.safetensors"))
+        app.state.selectAdapter(adapter)
+        XCTAssertNil(app.state.activeAdapter)
+        XCTAssertTrue(app.state.errorBanner?.contains(adapter.name) == true)
     }
 
     /// A turn prepared with another adapter or strength is of no use, and preparing it keeps the engine busy.

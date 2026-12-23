@@ -320,7 +320,7 @@ struct RuntimeSection: View {
     }
 }
 
-/// Hot-swappable runtime PEFT LoRA adapter & tabby costume controls.
+/// Hot-swappable LoRA adapter and tabby costume controls.
 struct AdapterSection: View {
     @Environment(AppState.self) private var state
 
@@ -358,6 +358,7 @@ struct AdapterSection: View {
                             .font(.system(size: 11.5)).monospacedDigit().foregroundStyle(.secondary)
                     }
                     Slider(value: $state.adapterScale, in: 0.0...1.5, step: 0.05)
+                        .help("1× uses the adapter’s trained strength. 0× turns its effect off.")
                 }
                 .disabled(!state.canSwitchModels)
             }

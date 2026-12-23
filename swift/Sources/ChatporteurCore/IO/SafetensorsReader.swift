@@ -94,11 +94,12 @@ public final class MappedShard: @unchecked Sendable {
             throw SafetensorsError.io("mmap \(path): \(String(cString: strerror(errno)))")
         }
         base = p
-        headerLength = Int(base.loadUnaligned(as: UInt64.self).littleEndian)
-        guard headerLength > 0, 8 + headerLength <= fileLength else {
+        let length = base.loadUnaligned(as: UInt64.self).littleEndian
+        guard length > 0, length <= UInt64(fileLength - 8) else {
             munmap(base, mappedLength)
-            throw SafetensorsError.badHeader("\(path): header length \(headerLength)")
+            throw SafetensorsError.badHeader("\(path): header length \(length)")
         }
+        headerLength = Int(length)
     }
 
     deinit { munmap(base, mappedLength) }
@@ -199,7 +200,8 @@ public final class SafetensorsReader: TensorSource, @unchecked Sendable {
                     continue
                 }
                 guard let d = value as? [String: Any], let dt = d["dtype"] as? String,
-                      let shape = d["shape"] as? [Int], let offs = d["data_offsets"] as? [Int], offs.count == 2 else {
+                      let shape = d["shape"] as? [Int], let offs = d["data_offsets"] as? [Int], offs.count == 2,
+                      offs[0] >= 0, offs[0] <= offs[1], offs[1] <= shard.fileLength - shard.dataStart else {
                     throw SafetensorsError.badHeader("\(shardName): bad entry \(rawName)")
                 }
                 guard let dtype = TensorDType(rawValue: dt) else { throw SafetensorsError.dtype("\(rawName): \(dt)") }

@@ -614,7 +614,17 @@ public final class AppState {
     public func selectAdapter(_ adapter: LoRAAdapterDescriptor?) {
         guard canSwitchModels, selectedAdapterID != adapter?.id else { return }
         if let adapter {
-            guard adapter.model == selectedModel, adapters.isInstalled(adapter) else { return }
+            guard adapter.model == selectedModel, let folder = adapters.installedURL(for: adapter) else { return }
+            // Local files can change after import. Without a loaded backend, no other
+            // compatibility check runs before this becomes the saved selection.
+            if !loadState.isReady {
+                do {
+                    try LoadedLoRAAdapter.validate(directory: folder.path, config: selectedModel.adapterModelConfig)
+                } catch {
+                    errorBanner = "Could not equip \(adapter.name). \(error.localizedDescription)"
+                    return
+                }
+            }
         }
         let previous = (id: selectedAdapterID, summary: activeLoRASummary)
         selectedAdapterID = adapter?.id
