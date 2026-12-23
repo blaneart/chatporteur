@@ -1,0 +1,21 @@
+swift/Sources/ChatporteurCore/Metal/FP8CacheShaders.metal
+  s_254f323348e0cf::t_82247c80a3ee74 171
+docs/FP8_CACHE_INTEGRATION.md
+  s_254f323348e0cf::t_1ae68425a71d72 73-74,129-145
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b65b79ce6c0661fa74b7c6f99b6efa91da4d8d21",
+  "prompts": {},
+  "sessions": {
+    "s_254f323348e0cf": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "84dadf2a-28f1-46f0-a2c8-4fe3ab7e83e9",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
