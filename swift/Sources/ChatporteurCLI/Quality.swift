@@ -36,6 +36,7 @@ func quality(_ directory: String, _ args: [String]) throws {
     func now() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1e9 }
     let initialSwap = swapUsedBytes()
     var eo = EngineOptions()
+    if args.contains("--fp32-cache") { eo.fp8Cache = false }
     eo.maxContext = 16_384
     let packed = (directory as NSString).appendingPathComponent("packed_experts")
     if PackedExperts.hasPack(in: packed) {

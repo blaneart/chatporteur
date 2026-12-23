@@ -35,6 +35,7 @@ func serve(_ dir: String, _ args: [String]) throws {
     defer { signalSources.forEach { $0.cancel() } }
 
     var eo = EngineOptions()
+    if args.contains("--fp32-cache") { eo.fp8Cache = false }
     eo.loadMTP = cfg.useMTP
     if let p = flagValue(args, "--packed-experts") {
         eo.packedExpertsDirectory = p

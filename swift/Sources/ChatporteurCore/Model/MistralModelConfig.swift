@@ -402,17 +402,24 @@ public struct MistralModelConfig: Codable, Sendable, Equatable {
     public var mqaQSize: Int { numAttentionHeads * headDim }
     public var mqaQKVSize: Int { mqaQSize + numKeyValueHeads * (headDim + vHeadDim) }
 
-    /// Exact FP32 KV + DSA-indexer + `idxScores` scratch bytes `MistralEngine` uses once `maxContext` tokens are filled.
-    /// The caches grow in `contextGrowthStep` steps, so shorter conversations use less.
-    public func kvCacheBytes(maxContext: Int, includeMTP: Bool = true, maxRows: Int = 32) -> Int {
+    /// Whether the main layers' attention rows have the shape `FP8Cache` is defined for. Mistral runs those layers with an
+    /// FP8 cache (`dsa.fp8_kv_cache` in params.json) on Nano and Flash; converted checkpoints drop that flag.
+    public var supportsFP8Cache: Bool {
+        numKeyValueHeads == 1 && headDim == FP8Cache.headDim && vHeadDim == FP8Cache.headDim
+            && (indexTopk == nil || indexHeadDim == FP8Cache.indexerDim)
+    }
+
+    /// Exact KV + DSA-indexer + `idxScores` scratch bytes `MistralEngine` uses once `maxContext` tokens are filled.
+    /// The caches grow in `contextGrowthStep` steps, so shorter conversations use less. With `fp8` the main layers store
+    /// FP8 rows; the MTP layer is FP32 either way.
+    public func kvCacheBytes(maxContext: Int, includeMTP: Bool = true, maxRows: Int = 32, fp8: Bool = false) -> Int {
         let mqaSpecs = layerSpecs.filter { !$0.isLinear }
-        var kvFloats = mqaSpecs.count * (headDim + vHeadDim)
-        var idxFloats = mqaSpecs.filter(\.hasIndexer).count * indexHeadDim
+        var rowBytes = mqaSpecs.count * (fp8 ? FP8Cache.kvRowBytes : (headDim + vHeadDim) * 4)
+            + mqaSpecs.filter(\.hasIndexer).count * (fp8 ? FP8Cache.indexerRowBytes : indexHeadDim * 4)
         if includeMTP, let m = mtp {
-            kvFloats += headDim + vHeadDim
-            if m.dsaTopK != nil { idxFloats += m.dsaHeadDim }
+            rowBytes += (headDim + vHeadDim + (m.dsaTopK != nil ? m.dsaHeadDim : 0)) * 4
         }
-        return max(0, maxContext) * (kvFloats + idxFloats + max(0, maxRows)) * 4
+        return max(0, maxContext) * (rowBytes + max(0, maxRows) * 4)
     }
 
     // MARK: Loading

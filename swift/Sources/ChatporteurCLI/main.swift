@@ -1102,6 +1102,7 @@ func describe(_ o: GenerationOptions, streamed: Bool = true) -> String {
 func generate(_ dir: String, _ args: [String]) throws {
     let t0 = Date()
     var eo = EngineOptions()
+    if args.contains("--fp32-cache") { eo.fp8Cache = false }
     if let b = flagValue(args, "--draft-bits").flatMap(Int.init) { eo.fastDraftHeadBits = b }
     if let b = flagValue(args, "--draft-passes").flatMap(Int.init) { eo.fastDraftHeadPasses = b }
     if let b = flagValue(args, "--draft-cands").flatMap(Int.init) { eo.fastDraftHeadCandidates = b }
@@ -1364,6 +1365,7 @@ func logitQualityMetrics(ref: [[Float]], test: [[Float]], targetTokens: [Int]) -
 func evalFlash(_ dir: String, _ args: [String]) throws {
     let t0 = Date()
     var eo = EngineOptions()
+    if args.contains("--fp32-cache") { eo.fp8Cache = false }
     let embedded = (dir as NSString).appendingPathComponent("packed_experts")
     if let pd = flagValue(args, "--packed-experts") { eo.packedExpertsDirectory = pd }
     else if PackedExperts.hasPack(in: embedded) {

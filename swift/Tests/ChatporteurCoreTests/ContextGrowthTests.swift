@@ -28,8 +28,8 @@ final class ContextGrowthTests: XCTestCase {
     /// Every KV / indexer row written so far, as raw bytes.
     func cacheBytes(_ e: MistralEngine, rows: Int) -> [Data] {
         e.layers.compactMap(\.mqa).flatMap { a -> [Data] in
-            [a.kRows, a.vRows, a.indexer?.keyRows].compactMap { $0 }.map {
-                Data(bytes: $0.buffer.contents(), count: rows * $0.rowFloats * 4)
+            a.rowBuffers.map {
+                Data(bytes: $0.buffer.contents(), count: rows * $0.rowBytes)
             }
         }
     }
@@ -106,7 +106,7 @@ final class ContextGrowthTests: XCTestCase {
     func testOldBuffersAreFreedDuringTheReply() throws {
         final class Weak { weak var buffer: MTLBuffer?; init(_ b: MTLBuffer) { buffer = b } }
         let e = try makeEngine(step: 128)
-        func current() -> [Weak] { e.layers.compactMap(\.mqa).flatMap { [Weak($0.kCache), Weak($0.vCache)] } }
+        func current() -> [Weak] { e.layers.compactMap(\.mqa).flatMap { $0.rowBuffers.map { Weak($0.buffer) } } }
         var seen = autoreleasepool { current() }
         var capacity = e.contextCapacity, resizes = 0, leaked = 0
         var o = GenerationOptions(maxTokens: 500, useMTP: true)

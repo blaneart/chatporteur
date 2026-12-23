@@ -37,6 +37,13 @@ final class PromptChunkTests: XCTestCase {
 
     private func floats(_ b: MTLBuffer, _ n: Int) -> [Float] { TS.read(BufferRef(b), n) }
 
+    /// The first `n` rows as floats. FP8 rows are widened byte by byte, because their words aren't meaningful floats.
+    private func cacheRows(_ b: ContextRowBuffer, _ n: Int) -> [Float] {
+        guard b.rowBytes == FP8Cache.kvRowBytes || b.rowBytes == FP8Cache.indexerRowBytes else { return floats(b.buffer, n * b.rowBytes / 4) }
+        let p = b.buffer.contents().bindMemory(to: UInt8.self, capacity: n * b.rowBytes)
+        return (0..<n * b.rowBytes).map { Float(p[$0]) }
+    }
+
     /// Everything the next token reads: caches, recurrent states and the last hidden row.
     private func state(_ e: MistralEngine, lastRow: Int) -> [(name: String, values: [Float])] {
         let c = Self.cfg, n = e.position, D = c.hiddenSize
@@ -47,9 +54,7 @@ final class PromptChunkTests: XCTestCase {
                 out.append(("layer \(i) conv", floats(g.convState, g.convState.length / 4)))
             }
             if let a = l.mqa {
-                out.append(("layer \(i) keys", floats(a.kCache, n * c.headDim)))
-                out.append(("layer \(i) values", floats(a.vCache, n * c.vHeadDim)))
-                if let ix = a.indexer { out.append(("layer \(i) indexer", floats(ix.keyCache, n * ix.dim))) }
+                for b in a.rowBuffers { out.append(("layer \(i) \(b.label)", cacheRows(b, n))) }
             }
         }
         return out

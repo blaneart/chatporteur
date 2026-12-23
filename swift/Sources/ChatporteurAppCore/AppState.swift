@@ -1447,15 +1447,15 @@ public final class AppState {
         return nil
     }
 
-    /// Estimated FP32 KV + DSA-indexer cache bytes once a conversation fills the configured `maxContext`.
+    /// Estimated KV + DSA-indexer cache bytes once a conversation fills the configured `maxContext`.
     /// The engine starts with 8k tokens and grows on demand.
     public var estimatedKVCacheBytes: Int {
         if let e = attachedEngine?.engine {
-            return e.config.kvCacheBytes(maxContext: maxContext, includeMTP: e.hasMTP)
+            return e.config.kvCacheBytes(maxContext: maxContext, includeMTP: e.hasMTP, fp8: e.usesFP8Cache)
         }
-        // Nano: (8 trunk + 1 MTP) * (256+256+128) + 32 = 5,792 floats/tok (23,168 B/tok)
-        // Flash: 12 trunk * (256+256+128) + 32 = 7,712 floats/tok (30,848 B/tok)
-        return maxContext * (selectedModel == .nano ? 23_168 : 30_848)
+        // Nano: 8 trunk * (528 + 132) FP8 + 1 MTP * (256+256+128) * 4 + 32 * 4 = 7,968 B/tok
+        // Flash: 12 trunk * (528 + 132) FP8 + 32 * 4 = 8,048 B/tok
+        return maxContext * (selectedModel == .nano ? 7_968 : 8_048)
     }
 
     public var backendConfiguration: BackendConfiguration {
@@ -1876,7 +1876,8 @@ public final class AppState {
             let E = cfg.nRoutedExperts
             if let nonStreamed = try? PackedExperts.nonStreamedBytes(in: modelPath, streamedLayers: streamed) {
                 let headroom = PackedExperts.headroomBytes(forKVCacheBytes: cfg.kvCacheBytes(
-                    maxContext: maxContext, includeMTP: cfg.mtp != nil, maxRows: 32))
+                    maxContext: maxContext, includeMTP: cfg.mtp != nil, maxRows: 32,
+                    fp8: cfg.supportsFP8Cache))
                 if let m = manifest, !m.layers.isEmpty {
                     let sharedCold = m.layers.values.allSatisfy { $0.mode == "oqh2" }
                     let cold = sharedCold ? PackedExperts.sharedColdSlots(config: cfg)
