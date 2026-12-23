@@ -178,6 +178,12 @@ up to 32 GiB. If you used **Browse**, turn on **Stream experts from SSD (LFRU)**
 and leave the cache folder empty. Flash is a poor fit for 16 GB Macs because
 the shared weights alone take about 11.6 GiB.
 
+### Dictate messages
+
+Open **Chat → Download Models…**, turn on **Dictation** under Voxtral Mini and click **Download**. It fetches 8.9 GB
+from Mistral and keeps 3.0 GiB. Then press the microphone next to **Send**, or ⌘D, and talk. The text appears as you
+speak, and nothing is sent until you send it. The audio stays on your Mac.
+
 ### Local API
 
 On a fresh install, the API is off. To enable it, open **Inspector → Local API

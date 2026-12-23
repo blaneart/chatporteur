@@ -77,6 +77,9 @@ struct ChatporteurApp: App {
                     .keyboardShortcut("a", modifiers: [.command, .shift])
                 Button("Paste Image") { ImageAttachmentActions.pasteImageIfPresent(into: state, explicit: true) }
                     .keyboardShortcut("v", modifiers: [.command, .option])
+                Button(state.dictation.isActive ? "Stop Dictation" : "Start Dictation") { state.toggleDictation() }
+                    .keyboardShortcut("d", modifiers: .command)
+                    .disabled(!state.showsMicrophone || state.dictation.phase == .finishing)
                 Divider()
                 Button("Stop Generation") { state.stop() }
                     .keyboardShortcut(".", modifiers: .command)

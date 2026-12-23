@@ -287,7 +287,8 @@ CLI flags as a benchmark control.
 ## Transcribing speech with Voxtral
 
 `transcribe` runs [Voxtral Mini 4B Realtime](https://huggingface.co/mistralai/Voxtral-Mini-4B-Realtime-2602) in its own
-[engine](../swift/Sources/ChatporteurCore/Voxtral/VoxtralEngine.swift). The app doesn't use it yet.
+[engine](../swift/Sources/ChatporteurCore/Voxtral/VoxtralEngine.swift). In the app it powers
+[dictation](../swift/Sources/ChatporteurAppCore/Dictation/Dictation.swift), which is off until you turn it on.
 
 ```bash
 chatporteur-swift convert-voxtral <mistral download> models/voxtral
@@ -304,6 +305,10 @@ decoder. The attention caches wrap around at that size.
 - **Weights.** The converter keeps the audio encoder and the embedding, which is also the output head, at 8 bits and
   the decoder at 4, for 3.0 GiB. With 4 bits everywhere, French speech drifted into English more often at short delays.
 - **Memory.** Voxtral has its own command queue and pins nothing. Next to Nano on a 48 GB Mac there isn't room to pin both.
+- **Sharing the GPU.** When memory is tight, dictation takes the chat model's lock for every two seconds of audio, so it
+  never runs beside a reply, an API request or the preparation of the next turn. The microphone keeps recording while
+  it waits. With enough memory both run at once. The limit is an estimate, measured only on a 48 GB Mac.
+- **Known issue.** On a 48 GB Mac, Nano's first reply after a dictation can start 20 to 40 seconds late.
 - **Checks.** With the full-size weights, all seven sample clips of [voxtral.c](https://github.com/antirez/voxtral.c)
   give the same text as that program.
 

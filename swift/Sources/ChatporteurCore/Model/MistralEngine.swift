@@ -1257,6 +1257,14 @@ public final class MistralEngine: @unchecked Sendable {
         discardState(ifLoRAChangedFrom: oldKey)
     }
 
+    /// Runs other GPU work while no reply, API request or preparation uses the model, and keeps them waiting meanwhile.
+    /// Blocks until a running reply ends, so never call it on the main thread.
+    public func withExclusiveGPU<T>(_ body: () throws -> T) rethrows -> T {
+        generationLock.lock()
+        defer { generationLock.unlock() }
+        return try body()
+    }
+
     /// State computed with another adapter or strength can't be continued, and neither can the snapshots made from it.
     private func discardState(ifLoRAChangedFrom oldKey: String) {
         guard currentLoRAKey != oldKey else { return }

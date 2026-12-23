@@ -78,7 +78,7 @@ public enum VoxtralConverter {
         try handle.write(contentsOf: Data(bytes: &length, count: 8) + head)
         var done = 0
         let total = reader.totalBytes
-        for (name, b, parts) in plan {
+        for (name, b, _) in plan {
             try Task.checkCancellation()
             let t = try reader.info(name)
             let raw = try reader.rawPointer(name)

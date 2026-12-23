@@ -59,6 +59,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+    <key>NSMicrophoneUsageDescription</key><string>Chatporteur types what you say. The audio stays on this Mac.</string>
     <key>NSPrincipalClass</key><string>NSApplication</string>
     <key>NSHumanReadableCopyright</key><string>Local Mistral 5 inference on Apple Silicon.</string>
     <key>NSAppTransportSecurity</key>
