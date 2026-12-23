@@ -96,7 +96,7 @@ final class ModelDownloadTests: XCTestCase {
             XCTAssertNoThrow(try item.checkSpace(available: model.requiredGiB << 30))
             XCTAssertEqual(model.files.filter { $0.name.hasSuffix(".safetensors") }.count, model == .nano ? 8 : 40)
             XCTAssertEqual(Set(model.files.map(\.name)).count, model.files.count)
-            XCTAssertTrue(model.files.allSatisfy { $0.sha256.count == 64 && $0.size > 0 && $0.url.path.contains($0.source.revision) })
+            XCTAssertTrue(model.files.allSatisfy { $0.sha256.count == 64 && $0.size > 0 && $0.url.path.contains($0.source!.revision) })
             XCTAssertEqual(model.files.first { $0.name == "tokenizer.json" }?.source, .nano)
         }
     }
@@ -333,7 +333,7 @@ final class ModelDownloadTests: XCTestCase {
         var names = Set<URL>()
         for file in ChatModel.allCases.flatMap(\.files) where !file.name.hasSuffix(".safetensors") {
             guard names.insert(file.url).inserted else { continue }
-            let target = root.appendingPathComponent(file.source.rawValue + "-" + file.name)
+            let target = root.appendingPathComponent(file.source!.rawValue + "-" + file.name)
             try await CheckpointTransfer.fetch(file, to: target) { _ in }
             XCTAssertEqual(target.byteCount, file.size)
             if file.name == "tokenizer.json" {

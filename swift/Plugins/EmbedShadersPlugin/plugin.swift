@@ -8,6 +8,7 @@ struct EmbedShadersPlugin: BuildToolPlugin {
     static let shaders = [
         (file: "MistralShaders", type: "MistralShaderSource"),
         (file: "FP8CacheShaders", type: "FP8CacheShaderSource"),
+        (file: "VoxtralShaders", type: "VoxtralShaderSource"),
     ]
 
     func createBuildCommands(context: PluginContext, target: Target) throws -> [Command] {

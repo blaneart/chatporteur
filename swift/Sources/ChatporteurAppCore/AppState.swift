@@ -328,6 +328,8 @@ public final class AppState {
 
     public let downloads: ModelDownloads
     public let adapters: AdapterDownloads
+    public let voxtral: VoxtralDownload
+    public let dictation: Dictation
     public var activeTab: WorkspaceTab = .chat
 
     public func openWardrobe() { activeTab = .wardrobe }
@@ -528,12 +530,18 @@ public final class AppState {
     public let store: ConversationStore
     private let defaults: UserDefaults
     private var backend: (any InferenceBackend)?
-    private var attachedEngine: (engine: MistralEngine, modelName: String)?
+    private var attachedEngine: (engine: MistralEngine, modelName: String)? {
+        didSet { speech.setChatEngine(attachedEngine?.engine) }
+    }
+    @ObservationIgnored private let speech = SpeechHost()
     private var apiServer: LocalHTTPServer?
     private var apiServerRequestedPort: Int?
     private let liveAPIOptions = LiveAPIOptionsBox()
     private var generationTask: Task<Void, Never>?
     private let preparation = NextTurnPreparation()
+    /// What the last finished reply had the app prepare, to start over after a dictation interrupted it.
+    @ObservationIgnored private var lastPreparation: (chat: UUID, apiRequests: Int)?
+    @ObservationIgnored private var sendsAfterDictation = false
     /// How long the app stays quiet after a reply before it prepares the next turn. Requests that are already waiting for
     /// the model go first, and so does a quick Retry.
     @ObservationIgnored var preparationDelay: Duration = .milliseconds(300)
@@ -571,7 +579,8 @@ public final class AppState {
 
     public init(store: ConversationStore = ConversationStore(), defaults: UserDefaults = .standard,
                 sampleMemory: Bool = true, downloads: ModelDownloads? = nil,
-                adapters: AdapterDownloads? = nil,
+                adapters: AdapterDownloads? = nil, voxtral: VoxtralDownload? = nil,
+                dictation: Dictation? = nil,
                 systemMemoryGiB: Double = MemorySampler.systemTotalGiB,
                 gpuSafeBudgetGiB: Double = MemorySampler.gpuSafeBudgetGiB,
                 diskSessionCacheDirectory: URL = DiskSessionStore.defaultDirectory,
@@ -583,10 +592,15 @@ public final class AppState {
         self.packedRoot = packedRoot ?? AppStoragePaths.root
         self.downloads = downloads ?? ModelDownloads()
         self.adapters = adapters ?? AdapterDownloads()
+        self.voxtral = voxtral ?? VoxtralDownload(root: self.downloads.root)
+        let speech = speech
+        self.dictation = dictation ?? Dictation(source: Microphone()) { try speech.transcriber(model: $0) }
         self.store = store
         self.defaults = defaults
         self.makeBackend = backendFactory
         restoreSettings()
+        self.dictation.onText = { [weak self] in self?.appendDictated($0) }
+        self.dictation.onEnd = { [weak self] in self?.dictationEnded(error: $0) }
         syncLiveAPIOptions()
         conversations = store.loadAll()
         selectedConversationID = conversations.first?.id
@@ -1103,10 +1117,72 @@ public final class AppState {
             errorBanner = "The loaded model does not support image inputs. Switch to Nano for vision."
             return
         }
+        if dictation.isActive {
+            // The last words are still on their way.
+            sendsAfterDictation = true
+            dictation.stop()
+            return
+        }
         activeTab = .chat
         composerText = ""
         pendingAttachments = []
         send(text, attachments: attachments)
+    }
+
+    // MARK: Dictation
+
+    /// Voxtral is opt-in. Turning it off keeps its files.
+    public var dictationEnabled = false {
+        didSet {
+            persist()
+            if !dictationEnabled { dictation.cancel(); speech.unload() }
+        }
+    }
+
+    public var showsMicrophone: Bool { dictationEnabled && voxtral.isInstalled }
+
+    /// Starts recording into the message box, or stops.
+    public func toggleDictation() {
+        if dictation.isActive { return dictation.stop() }
+        guard showsMicrophone, let model = voxtral.installedURL else { return }
+        errorBanner = nil
+        preparation.cancel()
+        let speech = speech
+        dictation.start(model: model) { speech.takeTurn($0) }
+    }
+
+    /// What the message box says next to the microphone, or nil.
+    public var dictationStatus: String? {
+        switch dictation.phase {
+        case .idle: return nil
+        case .starting: return "Starting…"
+        case .listening: return isGenerating && !modelsFitTogether ? "Recording. Text appears after the reply" : "Listening…"
+        case .finishing: return isGenerating && !modelsFitTogether ? "Waiting for the reply to end" : "Finishing…"
+        }
+    }
+
+    private var modelsFitTogether: Bool {
+        SpeechHost.fitsTogether(allocated: Int(gpuAllocatedGiB * 1_073_741_824), limit: Int((gpuSafeBudgetGiB + 2) * 1_073_741_824))
+    }
+
+    public func removeVoxtralFiles() {
+        dictationEnabled = false
+        voxtral.removeFiles()
+    }
+
+    private func appendDictated(_ text: String) {
+        // Voxtral starts most words with a space. The first one only needs it after other text.
+        let atStart = composerText.isEmpty || composerText.last!.isWhitespace
+        composerText += atStart ? String(text.drop { $0.isWhitespace }) : text
+    }
+
+    private func dictationEnded(error: String?) {
+        if let error { errorBanner = error }
+        let send = sendsAfterDictation
+        sendsAfterDictation = false
+        if send && error == nil { sendComposer() }
+        // This also brings the chat model's memory back, which macOS may have moved out while Voxtral worked.
+        if !isGenerating, let last = lastPreparation { prepareNextTurn(in: last.chat, since: last.apiRequests) }
     }
 
     public func useStarter(_ s: StarterPrompt) {
@@ -1222,7 +1298,9 @@ public final class AppState {
     /// Let the model read the finished answer in the background while the user does. The next prompt contains it without
     /// its reasoning, so none of the work done while writing it can be reused.
     private func prepareNextTurn(in id: UUID, since apiRequests: Int) {
-        guard usePrefixCache, loadState.isReady, !isApplyingAdapter, let backend, let i = index(of: id) else { return }
+        lastPreparation = (id, apiRequests)
+        guard usePrefixCache, loadState.isReady, !isApplyingAdapter, !dictation.isActive,
+              let backend, let i = index(of: id) else { return }
         let request = request(for: conversations[i]), delay = preparationDelay
         preparation.start(in: id, since: apiRequests) {
             try? await Task.sleep(for: delay)
@@ -1233,6 +1311,7 @@ public final class AppState {
 
     private func startAssistantTurn(in i: Int, backend: any InferenceBackend) {
         preparation.cancel()
+        lastPreparation = nil
         let apiRequests = preparation.apiRequests
         let request = request(for: conversations[i])
         let adapter = activeAdapter
@@ -2038,6 +2117,8 @@ public final class AppState {
     public func shutdown() {
         downloads.pause()
         adapters.cancelDownload()
+        voxtral.pause()
+        dictation.cancel()
         generationTask?.cancel()
         preparation.cancel()
         loadTask?.cancel()
@@ -2081,6 +2162,7 @@ public final class AppState {
         static let treeMTP = "opt.treeMTP"
         static let diskCacheEnabled = "diskSessionCache.enabled"
         static let diskCacheGB = "diskSessionCache.gb"
+        static let dictation = "dictation.enabled"
         static let adapterID = "lora.adapterID"
         static let adapterScale = "lora.scale"
         /// Set while the model loads at launch.
@@ -2137,6 +2219,7 @@ public final class AppState {
         if d.object(forKey: Key.treeMTP) != nil { treeMTP = d.bool(forKey: Key.treeMTP) }
         if d.object(forKey: Key.diskCacheEnabled) != nil { diskSessionCacheEnabled = d.bool(forKey: Key.diskCacheEnabled) }
         if d.object(forKey: Key.diskCacheGB) != nil { diskSessionCacheGB = d.double(forKey: Key.diskCacheGB) }
+        dictationEnabled = d.bool(forKey: Key.dictation)
         d.removeObject(forKey: Key.retiredFlashTurbo)
         if d.object(forKey: Key.autoCollapse) != nil { autoCollapseReasoning = d.bool(forKey: Key.autoCollapse) }
     }
@@ -2145,6 +2228,7 @@ public final class AppState {
         guard !restoring else { return }
         let d = defaults
         d.set(selectedModel.rawValue, forKey: Key.selection)
+        d.set(dictationEnabled, forKey: Key.dictation)
         d.set(modelPath, forKey: modelKey(Key.model))
         d.set(packedExpertsPath, forKey: modelKey(Key.packed))
         d.set(useNVMeStreaming, forKey: modelKey(Key.useNVMe))

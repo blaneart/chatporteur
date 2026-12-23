@@ -215,6 +215,7 @@ struct PromptComposerView: View {
                     if state.selectedConversation?.messages.isEmpty == false {
                         TabbyView(model: state.selectedModel, placement: .composer, thinking: state.isAnsweringSelectedChat, costume: state.activeTabbyCostume.sprite)
                     }
+                    if state.showsMicrophone { DictationButton() }
                     if state.isAnsweringSelectedChat { stopButton }
                     if !state.isAnsweringSelectedChat || state.canSend { sendButton }
                 }
@@ -268,6 +269,7 @@ struct PromptComposerView: View {
     }
 
     private var placeholder: String {
+        if state.dictation.isActive { return "Speak now…" }
         switch state.loadState {
         case .ready:
             if !state.pendingAttachments.isEmpty { return "Ask about the attached image…" }
@@ -303,6 +305,32 @@ struct PromptComposerView: View {
         .buttonStyle(.plain)
         .disabled(!state.canSend)
         .help(state.isGenerating ? "Send when the current reply ends (↩) · New line (⇧↩)" : "Send (↩) · New line (⇧↩)")
+    }
+}
+
+/// The microphone left of the send button. Pressing it again ends the recording. The text is never sent by itself.
+private struct DictationButton: View {
+    @Environment(AppState.self) private var state
+
+    var body: some View {
+        let phase = state.dictation.phase
+        HStack(spacing: 4) {
+            if let status = state.dictationStatus {
+                Text(status).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).fixedSize()
+            }
+            Button { state.toggleDictation() } label: {
+                Image(systemName: phase == .listening ? "mic.fill" : "mic")
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(phase == .listening ? Color.white : Theme.ink.opacity(phase == .idle ? 0.85 : 0.4))
+                    .frame(width: 36, height: 36)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(phase == .listening ? Theme.ember : .clear))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(phase == .finishing)
+            .help(phase == .idle ? "Dictate (⌘D)" : "Stop dictating (⌘D)")
+            .accessibilityLabel(phase == .idle ? "Dictate" : "Stop dictating")
+        }
     }
 }
 

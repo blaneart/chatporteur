@@ -3,20 +3,23 @@ import Foundation
 /// Only these revision-pinned data files are installed. LFS digests come from the
 /// Hugging Face model API. Small files are hashed from the same revision.
 struct CheckpointFile: Sendable {
-    let source: ChatModel
+    /// nil for files that don't belong to a chat model.
+    let source: ChatModel?
+    let url: URL
     let name: String
     let size: Int
     let sha256: String
 
     init(_ source: ChatModel, _ name: String, _ size: Int, _ sha256: String) {
+        self.init(source.repository, revision: source.revision, name, size, sha256, source: source)
+    }
+
+    init(_ repository: URL, revision: String, _ name: String, _ size: Int, _ sha256: String, source: ChatModel? = nil) {
         self.source = source
+        url = repository.appending(path: "resolve/\(revision)/\(name)")
         self.name = name
         self.size = size
         self.sha256 = sha256
-    }
-
-    var url: URL {
-        source.repository.appending(path: "resolve/\(source.revision)/\(name)")
     }
 }
 

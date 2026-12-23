@@ -19,6 +19,7 @@ struct ModelDownloadsView: View {
             ForEach(ChatModel.allCases, id: \.self) { model in
                 ModelDownloadCard(model: model)
             }
+            VoxtralDownloadCard()
             HStack {
                 Image(systemName: "folder")
                 Text(downloads.root.path.replacingOccurrences(of: NSHomeDirectory(), with: "~"))
@@ -119,6 +120,80 @@ private struct ModelDownloadCard: View {
             }
             .buttonStyle(.borderedProminent)
             .disabled(downloads.active != nil)
+        }
+    }
+}
+
+/// Voxtral is off until the user turns it on. Turning it on offers the download and never starts it.
+private struct VoxtralDownloadCard: View {
+    @Environment(AppState.self) private var state
+    @State private var confirmDiscard = false
+    @State private var confirmRemove = false
+    private var voxtral: VoxtralDownload { state.voxtral }
+
+    var body: some View {
+        @Bindable var state = state
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Image(systemName: "mic").font(.system(size: 17)).frame(width: 24)
+                Text("Voxtral Mini · 4B").font(.headline)
+                Spacer()
+                Toggle("Dictation", isOn: $state.dictationEnabled).toggleStyle(.switch).controlSize(.small)
+            }
+            Text("Adds a microphone to the message box and types what you say, on this Mac, in 13 languages.")
+                .fixedSize(horizontal: false, vertical: true)
+            if state.dictationEnabled || voxtral.isInstalled || voxtral.canResume {
+                Text(voxtral.isInstalled ? "\(VoxtralDownload.installedGiB) GiB installed"
+                     : "\(VoxtralDownload.downloadGB) GB download · \(VoxtralDownload.installedGiB) GiB installed · Allow \(VoxtralDownload.requiredGiB) GiB free")
+                    .font(.callout).foregroundStyle(.secondary)
+                if let error = voxtral.error {
+                    Label(error, systemImage: "exclamationmark.triangle")
+                        .font(.callout).foregroundStyle(.red).textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let status = voxtral.progress {
+                    ProgressView(value: status.fraction)
+                    HStack {
+                        Text(status.message).lineLimit(1).truncationMode(.middle)
+                        Spacer()
+                        Text(String(format: "%.2f / %.2f GiB", Double(status.received) / 1073741824,
+                                    Double(status.total) / 1073741824)).monospacedDigit()
+                    }
+                    .font(.caption)
+                }
+                HStack {
+                    Link("Hugging Face ↗", destination: VoxtralDownload.repository)
+                    Spacer()
+                    actions
+                }
+                .font(.callout)
+            }
+        }
+        .padding(16)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.separator))
+        .confirmationDialog("Discard the incomplete Voxtral download?", isPresented: $confirmDiscard, titleVisibility: .visible) {
+            Button("Discard Download", role: .destructive) { voxtral.discardPartial() }
+        }
+        .confirmationDialog("Remove Voxtral's files?", isPresented: $confirmRemove, titleVisibility: .visible) {
+            Button("Remove \(VoxtralDownload.installedGiB) GiB", role: .destructive) { state.removeVoxtralFiles() }
+        } message: {
+            Text("To dictate again you would have to download \(VoxtralDownload.downloadGB) GB.")
+        }
+    }
+
+    @ViewBuilder private var actions: some View {
+        if voxtral.isActive {
+            if voxtral.progress == nil { ProgressView().controlSize(.small) }
+            Button(voxtral.isPausing ? "Pausing…" : "Pause") { voxtral.pause() }.disabled(voxtral.isPausing)
+        } else if voxtral.isInstalled {
+            Label("Ready", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+            Button("Remove Files…") { confirmRemove = true }
+        } else {
+            if voxtral.canResume { Button("Discard…") { confirmDiscard = true } }
+            if state.dictationEnabled {
+                Button(voxtral.canResume ? "Resume" : "Download") { voxtral.start() }.buttonStyle(.borderedProminent)
+            }
         }
     }
 }

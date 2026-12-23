@@ -30,10 +30,12 @@ let package = Package(
         ),
         .target(
             name: "ChatporteurCore",
-            exclude: ["Metal/MistralShaders.metal", "Metal/FP8CacheShaders.metal"],
+            exclude: ["Metal/MistralShaders.metal", "Metal/FP8CacheShaders.metal",
+                      "Metal/VoxtralShaders.metal"],
             linkerSettings: [
                 .linkedFramework("Metal"),
                 .linkedFramework("Accelerate"),
+                .linkedFramework("AudioToolbox"),
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("ImageIO"),
             ],
@@ -50,7 +52,8 @@ let package = Package(
         // Testable, UI-free app logic: persistence, markdown, telemetry, inference backends, root state.
         .target(
             name: "ChatporteurAppCore",
-            dependencies: ["ChatporteurCore"]
+            dependencies: ["ChatporteurCore"],
+            linkerSettings: [.linkedFramework("AVFoundation")]
         ),
         // Native macOS SwiftUI chat app (packaged into dist/Chatporteur.app by Scripts/build_app.sh).
         .executableTarget(
