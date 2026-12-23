@@ -353,6 +353,7 @@ struct AdapterSection: View {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack {
                         Text("Strength").font(.system(size: 12))
+                        InfoButton(.strength)
                         Spacer()
                         Text("\(Format.num(state.adapterScale, 2))×")
                             .font(.system(size: 11.5)).monospacedDigit().foregroundStyle(.secondary)
@@ -402,14 +403,17 @@ struct APIServerSection: View {
     var body: some View {
         @Bindable var state = state
         InspectorSection(title: "Local API server", symbol: "network") {
-            Toggle(isOn: $state.apiServerEnabled) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Serve OpenAI & Anthropic API").font(.system(size: 12))
-                    Text("Shares the loaded model · stays on when the window closes")
-                        .font(.system(size: 10)).foregroundStyle(.tertiary)
+            HStack(alignment: .top, spacing: 4) {
+                Toggle(isOn: $state.apiServerEnabled) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Serve OpenAI & Anthropic API").font(.system(size: 12))
+                        Text("Shares the loaded model · stays on when the window closes")
+                            .font(.system(size: 10)).foregroundStyle(.tertiary)
+                    }
                 }
+                .toggleStyle(.switch).controlSize(.small)
+                InfoButton(.api)
             }
-            .toggleStyle(.switch).controlSize(.small)
 
             if state.apiServerEnabled {
                 LabeledContent("Port") {
@@ -514,6 +518,7 @@ struct ContextWindowControl: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text("Context window").font(.system(size: 12))
+                InfoButton(.contextWindow)
                 Spacer()
                 Text("up to ~\(Format.mem(state.estimatedKVCacheBytes)) KV")
                     .font(.system(size: 10.5)).monospacedDigit().foregroundStyle(.secondary)
@@ -539,15 +544,18 @@ struct NVMeStreamingControls: View {
     var body: some View {
         @Bindable var state = state
         VStack(alignment: .leading, spacing: 8) {
-            Toggle(isOn: $state.useNVMeStreaming) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Stream experts from SSD (LFRU)").font(.system(size: 12))
-                    Text("Packed MoE experts on NVMe + hot-expert GPU cache; cuts resident RAM")
-                        .font(.system(size: 10)).foregroundStyle(.tertiary)
+            HStack(alignment: .top, spacing: 4) {
+                Toggle(isOn: $state.useNVMeStreaming) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Stream experts from SSD (LFRU)").font(.system(size: 12))
+                        Text("Packed MoE experts on NVMe + hot-expert GPU cache; cuts resident RAM")
+                            .font(.system(size: 10)).foregroundStyle(.tertiary)
+                    }
                 }
+                .toggleStyle(.switch).controlSize(.small)
+                .disabled(state.loadState.isLoading)
+                InfoButton(.streaming)
             }
-            .toggleStyle(.switch).controlSize(.small)
-            .disabled(state.loadState.isLoading)
 
             if state.useNVMeStreaming {
                 budgetSlider
@@ -654,14 +662,17 @@ struct DiskSessionCacheControls: View {
         @Bindable var state = state
         let hasData = state.diskSessionCacheEntries > 0 || state.diskSessionCacheBytes > 0
         VStack(alignment: .leading, spacing: 8) {
-            Toggle(isOn: $state.diskSessionCacheEnabled) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Disk session cache (NVMe)").font(.system(size: 12))
-                    Text("Keeps chats ready on this Mac. Turning it off deletes them.")
-                        .font(.system(size: 10)).foregroundStyle(.tertiary)
+            HStack(alignment: .top, spacing: 4) {
+                Toggle(isOn: $state.diskSessionCacheEnabled) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Disk session cache (NVMe)").font(.system(size: 12))
+                        Text("Long chats continue faster after a restart")
+                            .font(.system(size: 10)).foregroundStyle(.tertiary)
+                    }
                 }
+                .toggleStyle(.switch).controlSize(.small)
+                InfoButton(.diskCache)
             }
-            .toggleStyle(.switch).controlSize(.small)
 
             if state.diskSessionCacheEnabled || hasData {
                 VStack(alignment: .leading, spacing: 2) {
@@ -739,6 +750,7 @@ struct SamplingSection: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack {
                     Text("Temperature").font(.system(size: 12))
+                    InfoButton(.temperature)
                     Spacer()
                     Text(state.temperature == 0 ? "greedy" : Format.num(state.temperature, 2))
                         .font(.system(size: 11.5)).monospacedDigit().foregroundStyle(.secondary)

@@ -10,8 +10,8 @@ SWIFT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_DIR="$(cd "$SWIFT_DIR/.." && pwd)"
 DIST_DIR="${DIST_DIR:-$REPO_DIR/dist}"
 APP="$DIST_DIR/Chatporteur.app"
-# Keep the original preferences domain for existing installs.
-BUNDLE_ID="com.mistralfast.mac"
+# Changing this resets people's settings unless LegacySettings.swift copies them.
+BUNDLE_ID="io.github.blaneart.chatporteur"
 VERSION="${VERSION:-0.3.0}"
 BUILD_NUMBER="${BUILD_NUMBER:-$(date +%Y%m%d%H%M)}"
 MIN_MACOS="15.0"

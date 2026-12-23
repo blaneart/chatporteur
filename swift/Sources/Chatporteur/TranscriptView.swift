@@ -101,11 +101,19 @@ struct EmptyStateView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 10) {
-                TabbyView(model: state.selectedModel, placement: .welcome, costume: state.activeTabbyCostume.sprite)
-                Text("Chatporteur")
-                    .font(.system(size: 28, weight: .semibold)).tracking(-1)
-                Text("\(state.selectedModel.name) · \(state.selectedModel.parameters)")
-                    .font(.system(size: 12, design: .monospaced)).foregroundStyle(.secondary)
+                if state.setupStage == nil {
+                    TabbyView(model: state.selectedModel, placement: .welcome, costume: state.activeTabbyCostume.sprite)
+                    Text("Chatporteur")
+                        .font(.system(size: 28, weight: .semibold)).tracking(-1)
+                    Text("\(state.selectedModel.name) · \(state.selectedModel.parameters)")
+                        .font(.system(size: 12, design: .monospaced)).foregroundStyle(.secondary)
+                } else {
+                    // Smaller, so that all three steps fit in the smallest window.
+                    HStack(spacing: 10) {
+                        TabbyView(model: .nano, placement: .avatar)
+                        Text("Welcome to Chatporteur").font(.system(size: 22, weight: .semibold)).tracking(-0.6)
+                    }
+                }
                 if let adapter = state.activeAdapter {
                     HStack(spacing: 5) {
                         Image(systemName: adapter.costume.symbol)
@@ -117,23 +125,22 @@ struct EmptyStateView: View {
                     .padding(.horizontal, 9).padding(.vertical, 3)
                     .background(Capsule().fill(Theme.selection))
                 }
-                if state.needsModelFolder {
-                    Button("Download Models…") { state.downloads.isPresented = true }
-                        .buttonStyle(.borderedProminent)
-                        .tint(Theme.ember)
-                }
-                if !state.loadState.isReady {
+                if let stage = state.setupStage {
+                    SetupGuide(stage: stage).padding(.top, 6)
+                } else if !state.loadState.isReady {
                     Button { state.isInspectorVisible = true } label: {
                         statusLine.font(.system(size: 12)).foregroundStyle(Theme.accentText)
                     }
                     .buttonStyle(.plain)
                 }
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) { starters }.fixedSize()
-                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) { starters }
-                        .frame(maxWidth: 350)
+                if state.setupStage == nil {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) { starters }.fixedSize()
+                        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) { starters }
+                            .frame(maxWidth: 350)
+                    }
+                    .padding(.top, 14)
                 }
-                .padding(.top, 14)
             }
             .padding(.vertical, 30)
             .padding(.horizontal, 24)
@@ -164,7 +171,7 @@ struct EmptyStateView: View {
         case .ready: EmptyView()
         case .loading(let message): Text(message)
         case .failed: Text("Check the model settings in the inspector")
-        case .idle: Text(state.needsModelFolder ? "Choose a model folder in the inspector" : "Load the model in the inspector to start chatting")
+        case .idle: Text("Load the model in the inspector to start chatting")
         }
     }
 }
