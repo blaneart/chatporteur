@@ -1,0 +1,20 @@
+docs/SERVER.md
+  h_ca21110fe80032 117-122
+swift/Sources/ChatporteurCore/Model/TekkenTokenizer.swift
+  h_ca21110fe80032 64-66,81-82,85,88-89,91,93,99-100,103,111,122,467-469,481-483
+swift/Sources/ChatporteurCore/Server/APIProtocol.swift
+  h_ca21110fe80032 213-222,227-238,240-241,243-247,250-253,346-389,405-407,411-412,417-422,427-429,431-432,434,437,446-454,473-480,512-524
+swift/Tests/ChatporteurAppTests/ServerProtocolTests.swift
+  h_ca21110fe80032 344-443
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "01d7be38b1d0f2b701168c69916510657656e805",
+  "prompts": {},
+  "humans": {
+    "h_ca21110fe80032": {
+      "author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
