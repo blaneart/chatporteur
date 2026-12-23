@@ -86,6 +86,7 @@ struct ChatporteurApp: App {
                     .disabled(!state.canRegenerate)
                 Divider()
                 Button("Download Models…") { state.downloads.isPresented = true }
+                Button("LoRA Adapters") { state.openWardrobe() }
                 Button(state.loadState.isReady ? "Reload Model" : "Load Model") { state.load() }
                     .keyboardShortcut("l", modifiers: [.command, .shift])
                 Button("Unload Model") { state.unload() }

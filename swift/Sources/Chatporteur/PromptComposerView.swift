@@ -213,7 +213,7 @@ struct PromptComposerView: View {
                     ContextWindowPill()
                     Spacer(minLength: 6)
                     if state.selectedConversation?.messages.isEmpty == false {
-                        TabbyView(model: state.selectedModel, placement: .composer, thinking: state.isAnsweringSelectedChat)
+                        TabbyView(model: state.selectedModel, placement: .composer, thinking: state.isAnsweringSelectedChat, costume: state.activeTabbyCostume.sprite)
                     }
                     if state.isAnsweringSelectedChat { stopButton }
                     if !state.isAnsweringSelectedChat || state.canSend { sendButton }

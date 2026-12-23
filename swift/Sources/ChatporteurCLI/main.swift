@@ -1125,6 +1125,15 @@ func generate(_ dir: String, _ args: [String]) throws {
     if args.contains("--no-shared-cold") { eo.sharedColdSlab = false }
     if let eb = flagValue(args, "--early-boost").flatMap(Double.init) { eo.earlyLayerBoost = eb }
     let engine = try MistralEngine.load(modelDirectory: dir, options: eo)
+    if let loraPath = flagValue(args, "--lora") {
+        let loraScale = flagValue(args, "--lora-scale").flatMap(Float.init) ?? 1.0
+        let tl = Date()
+        let adapter = try LoadedLoRAAdapter.load(directory: loraPath, config: engine.config, context: engine.context)
+        try engine.setLoRA(adapter, scale: loraScale)
+        print(String(format: "LoRA loaded from %@ in %.0f ms (r=%d, alpha=%.1f, %d projections, %.1f MB, scale=%.2f)",
+                     loraPath, Date().timeIntervalSince(tl) * 1000, adapter.rank, adapter.alpha,
+                     adapter.matchedCount, Double(adapter.totalBytes) / 1e6, loraScale))
+    }
     if let wc = flagValue(args, "--warm-cache"), FileManager.default.fileExists(atPath: wc) {
         let tw = Date()
         try engine.loadWarmExperts(from: wc)
@@ -1371,6 +1380,15 @@ func evalFlash(_ dir: String, _ args: [String]) throws {
     if args.contains("--no-shared-cold") { eo.sharedColdSlab = false }
     if let eb = flagValue(args, "--early-boost").flatMap(Double.init) { eo.earlyLayerBoost = eb }
     let engine = try MistralEngine.load(modelDirectory: dir, options: eo)
+    if let loraPath = flagValue(args, "--lora") {
+        let loraScale = flagValue(args, "--lora-scale").flatMap(Float.init) ?? 1.0
+        let tl = Date()
+        let adapter = try LoadedLoRAAdapter.load(directory: loraPath, config: engine.config, context: engine.context)
+        try engine.setLoRA(adapter, scale: loraScale)
+        print(String(format: "LoRA loaded from %@ in %.0f ms (r=%d, alpha=%.1f, %d projections, %.1f MB, scale=%.2f)",
+                     loraPath, Date().timeIntervalSince(tl) * 1000, adapter.rank, adapter.alpha,
+                     adapter.matchedCount, Double(adapter.totalBytes) / 1e6, loraScale))
+    }
     print(String(format: "loaded Flash in %.1f s (%d hot / %d shared-cold, %.2f GB GPU alloc, noCache=%@, boost=%.2f)",
                  Date().timeIntervalSince(t0), engine.plannedHotSlots, engine.plannedColdSlots,
                  Double(engine.context.device.currentAllocatedSize) / 1e9,
@@ -1608,6 +1626,7 @@ usage: chatporteur-swift <command>
   quality <model_dir> [--flash-turbo]  Read benchmark cases as JSON lines on stdin (benchmarks/quality.py).
   trace <model_dir> [--prompt TEXT | --ids 1,2,3] [--dump DIR]
   generate <model_dir> (--prompt TEXT | --prompt-file F) [--image PATH ...] [--max-tokens N] [--max-context 32768] [--effort low|high|max]
+           [--lora ADAPTER_DIR] [--lora-scale FLOAT]
            [--modes baseline,mtp,opt | --baseline | --mtp-only] [--repeat N] [--warmup] [--diag-draft-head]
            [--no-mtp] [--no-fast-draft-head] [--no-fast-moe] [--no-pld] [--no-adaptive-mtp] [--no-low-latency]
            [--min-continue-prob P] [--draft-bits 2|4] [--draft-passes N] [--draft-cands C] [--history-rows N]

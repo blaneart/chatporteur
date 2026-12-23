@@ -101,11 +101,22 @@ struct EmptyStateView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 10) {
-                TabbyView(model: state.selectedModel, placement: .welcome)
+                TabbyView(model: state.selectedModel, placement: .welcome, costume: state.activeTabbyCostume.sprite)
                 Text("Chatporteur")
                     .font(.system(size: 28, weight: .semibold)).tracking(-1)
                 Text("\(state.selectedModel.name) · \(state.selectedModel.parameters)")
                     .font(.system(size: 12, design: .monospaced)).foregroundStyle(.secondary)
+                if let adapter = state.activeAdapter {
+                    HStack(spacing: 5) {
+                        Image(systemName: adapter.costume.symbol)
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text(adapter.name)
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .foregroundStyle(Theme.accentText)
+                    .padding(.horizontal, 9).padding(.vertical, 3)
+                    .background(Capsule().fill(Theme.selection))
+                }
                 if state.needsModelFolder {
                     Button("Download Models…") { state.downloads.isPresented = true }
                         .buttonStyle(.borderedProminent)
@@ -321,8 +332,15 @@ struct AssistantTurnView: View {
         let metrics = isStreaming ? state.liveMetrics : message.metrics
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                TabbyView(model: model, placement: .avatar)
+                TabbyView(model: model, placement: .avatar, costume: (message.adapterCostume ?? .none).sprite)
                 Text(model.name).font(.system(size: 14, weight: .semibold))
+                if let name = message.adapterName, !name.isEmpty {
+                    Text(name)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Theme.accentText)
+                        .padding(.horizontal, 6).padding(.vertical, 1.5)
+                        .background(Capsule().fill(Theme.selection))
+                }
                 Spacer()
                 if let speed = metrics?.decodeTokensPerSecond, speed > 0 {
                     Text("\(Format.num(speed)) tok/s")

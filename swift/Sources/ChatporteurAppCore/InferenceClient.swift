@@ -439,12 +439,15 @@ public protocol InferenceBackend: AnyObject, Sendable {
     func keepRetryState()
     /// Returns the live in-process engine when loaded (used to attach the shared Local API Server; nil for mocks).
     func loadedEngine() async -> (engine: MistralEngine, modelName: String)?
+    /// Hot-swap a runtime PEFT LoRA adapter without reloading the base model. Passing `nil` disables LoRA.
+    func applyLoRA(path: String?, scale: Float) async throws -> LoadedLoRASummary?
 }
 
 public extension InferenceBackend {
     func loadedEngine() async -> (engine: MistralEngine, modelName: String)? { nil }
     func prepareNextTurn(_ request: InferenceRequest) async {}
     func keepRetryState() {}
+    func applyLoRA(path: String?, scale: Float) async throws -> LoadedLoRASummary? { nil }
 }
 
 /// Keeps Retry fast in a chat whose next turn was prepared.
@@ -805,6 +808,21 @@ public actor NativeMetalInferenceClient: InferenceBackend {
     }
 
     public nonisolated func keepRetryState() { retryState.keep(for: nil) }
+
+    public func applyLoRA(path: String?, scale: Float) async throws -> LoadedLoRASummary? {
+        guard let engine else { return nil }
+        guard let path, !path.isEmpty else {
+            try engine.setLoRA(nil, scale: 0)
+            return nil
+        }
+        let cfg = engine.config
+        let ctx = engine.context
+        let adapter = try await Task.detached(priority: .userInitiated) {
+            try LoadedLoRAAdapter.load(directory: path, config: cfg, context: ctx)
+        }.value
+        try engine.setLoRA(adapter, scale: scale)
+        return adapter.summary
+    }
 
     /// Markdown rendering of a model tool call for the chat transcript (nothing is dropped: malformed arguments
     /// are shown as repaired / raw JSON).

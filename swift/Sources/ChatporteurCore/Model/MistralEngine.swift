@@ -219,8 +219,9 @@ public struct PrefixStateProfile: Equatable, Sendable {
     let expertBlockExactJ: Int
     let denseShadowSharedBits: Int
     let denseShadowGDPBits: Int
+    let loraKey: String
 
-    public init(_ o: GenerationOptions) {
+    public init(_ o: GenerationOptions, loraKey: String = "") {
         fastMoEKernel = o.fastMoEKernel
         fastHalfMath = o.fastHalfMath
         routerTopP = o.routerTopP; routerMinK = o.routerMinK; routerMaxK = o.routerMaxK
@@ -229,13 +230,14 @@ public struct PrefixStateProfile: Equatable, Sendable {
         expertCacheRefreshEvery = o.expertCacheRefreshEvery
         expertBlockBias = o.expertBlockBias; expertBlockExactJ = o.expertBlockExactJ
         denseShadowSharedBits = o.denseShadowSharedBits; denseShadowGDPBits = o.denseShadowGDPBits
+        self.loraKey = loraKey
     }
 
     private static func bits(_ v: Float) -> UInt32 { (v == 0 ? 0 : v).bitPattern }
 
     /// Locale-independent canonical serialization of every field (uses `.bitPattern` for floats).
     public var canonicalKey: String {
-        [
+        var parts = [
             "moe=\(fastMoEKernel ? 1 : 0)",
             "hm=\(fastHalfMath ? 1 : 0)",
             "rtp=\(Self.bits(routerTopP))",
@@ -249,7 +251,9 @@ public struct PrefixStateProfile: Equatable, Sendable {
             "ebj=\(expertBlockExactJ)",
             "dss=\(denseShadowSharedBits)",
             "dsg=\(denseShadowGDPBits)",
-        ].joined(separator: ",")
+        ]
+        if !loraKey.isEmpty { parts.append("lora=\(loraKey)") }
+        return parts.joined(separator: ",")
     }
 }
 
@@ -436,6 +440,18 @@ public final class MistralEngine: @unchecked Sendable {
     private var shadowBuffers: [MTLBuffer] = []
     /// Gates whether loaded dense shadows are active in the current forward pass (false during exact self-spec verify).
     private var useDenseShadows = true
+    /// Optional hot-swappable runtime PEFT LoRA adapter (BF16 Metal buffers, zero base-weight mutation).
+    private var activeLoRA: LoadedLoRAAdapter?
+    private var activeLoRAScale: Float = 1.0
+    /// Strength set by `setLoRAScale` that `lockEngine` has yet to apply. Guarded by `loraScaleLock`.
+    private var requestedLoRAScale: Float?
+    private let loraScaleLock = NSLock()
+    private var loraMidBuf: MTLBuffer?
+    private var currentLoRAKey: String {
+        guard let lora = activeLoRA, activeLoRAScale != 0 else { return "" }
+        let s = activeLoRAScale == 0 ? Float(0) : activeLoRAScale
+        return "\(lora.fingerprint)@\(s.bitPattern)"
+    }
     /// Lazily allocated GPU checkpoint buffers for exact GDP state during Resident-Expert Self-Speculation (~58 MB on 422B).
     private var selfSpecStateBuf: MTLBuffer?
     private var selfSpecConvBuf: MTLBuffer?
@@ -903,6 +919,9 @@ public final class MistralEngine: @unchecked Sendable {
         releaseFastDraftHead()
         releaseCertifiedVerifyHead()
         releaseDenseShadows()
+        activeLoRA = nil
+        activeLoRAScale = 1.0
+        loraMidBuf = nil
         visionEncoder?.clearCache()
         activeVisionEmbeds = nil
         activeVisionPosMap.removeAll()
@@ -1191,6 +1210,74 @@ public final class MistralEngine: @unchecked Sendable {
     }
 
     deinit { releaseResources() }
+
+    // MARK: Runtime PEFT LoRA
+
+    /// Currently attached runtime LoRA adapter and scale (nil when running the base model).
+    public var loadedLoRA: (adapter: LoadedLoRAAdapter, scale: Float)? {
+        lockEngine(); defer { generationLock.unlock() }
+        return activeLoRA.map { ($0, activeLoRAScale) }
+    }
+
+    /// Hot-swap a runtime PEFT LoRA adapter without reloading the base model weights.
+    /// Pass `nil` to return to the untouched base model. Waits for a running generation, so call it off the main thread.
+    public func setLoRA(_ adapter: LoadedLoRAAdapter?, scale: Float = 1.0) throws {
+        lockEngine(); defer { generationLock.unlock() }
+        let oldKey = currentLoRAKey
+        if let adapter {
+            let needed = maxRows * max(1, adapter.maxRank) * 4
+            if loraMidBuf == nil || loraMidBuf!.length < needed {
+                loraMidBuf = try context.makeBuffer(length: needed, label: "lora.mid")
+            }
+            activeLoRA = adapter
+            activeLoRAScale = scale
+        } else {
+            activeLoRA = nil
+            activeLoRAScale = 1.0
+        }
+        discardState(ifLoRAChangedFrom: oldKey)
+    }
+
+    /// Change the adapter's strength from the next request on, without reloading any weights. Returns at once, even during a
+    /// generation, so the main thread can call it.
+    public func setLoRAScale(_ scale: Float) {
+        loraScaleLock.withLock { requestedLoRAScale = scale }
+    }
+
+    /// Take `generationLock` and apply a strength that was set since it was last taken.
+    private func lockEngine() {
+        generationLock.lock()
+        let requested = loraScaleLock.withLock {
+            defer { requestedLoRAScale = nil }
+            return requestedLoRAScale
+        }
+        guard let requested else { return }
+        let oldKey = currentLoRAKey
+        activeLoRAScale = requested
+        discardState(ifLoRAChangedFrom: oldKey)
+    }
+
+    /// State computed with another adapter or strength can't be continued, and neither can the snapshots made from it.
+    private func discardState(ifLoRAChangedFrom oldKey: String) {
+        guard currentLoRAKey != oldKey else { return }
+        sessionPool.removeAll()
+        livePrefixStateProfile = nil
+        reset()
+    }
+
+    @inline(__always)
+    private func encodeLoRA(_ ke: KernelEncoder, _ target: LoRATarget, x: BufferRef, out: BufferRef,
+                            rows: Int, xStride: Int? = nil, outStride: Int? = nil, outOffset: Int = 0) throws {
+        guard let lora = activeLoRA, activeLoRAScale != 0, let mid = loraMidBuf,
+              let pair = lora.projections[target] else { return }
+        let effScale = pair.baseScale * activeLoRAScale
+        guard effScale != 0 else { return }
+        try ke.loraDownBF16(x: x, a: BufferRef(pair.a), mid: ref(mid), rows: rows,
+                            inDim: pair.inDim, rank: pair.rank, xStride: xStride)
+        try ke.loraUpAddBF16(mid: ref(mid), b: BufferRef(pair.b), out: out, rows: rows,
+                             rank: pair.rank, outDim: pair.outDim, outStride: outStride,
+                             outOffset: outOffset, scale: effScale)
+    }
 
     // MARK: State
 
@@ -1611,14 +1698,15 @@ public final class MistralEngine: @unchecked Sendable {
 
     /// FNV-1a of the model config + learned weights + MTP presence + active prefix state profile.
     var sessionChecksum: UInt64 {
-        sessionChecksum(for: livePrefixStateProfile ?? PrefixStateProfile(GenerationOptions()))
+        lockEngine(); defer { generationLock.unlock() }
+        return sessionChecksum(for: livePrefixStateProfile ?? PrefixStateProfile(GenerationOptions(), loraKey: currentLoRAKey))
     }
 
     /// Serialize the live session (tokens + full GPU state) to a `.m5session` file (atomic write).
     public func saveSession(to path: String, profile: PrefixStateProfile? = nil) throws {
-        generationLock.lock(); defer { generationLock.unlock() }
+        lockEngine(); defer { generationLock.unlock() }
         guard !liveTokens.isEmpty else { throw SessionFileError.noLiveSession }
-        let saveProfile = profile ?? livePrefixStateProfile ?? PrefixStateProfile(GenerationOptions())
+        let saveProfile = profile ?? livePrefixStateProfile ?? PrefixStateProfile(GenerationOptions(), loraKey: currentLoRAKey)
         let s = try captureSnapshot(kind: .session, tokens: liveTokens, mediaSpans: liveMediaSpans, mtpAligned: liveMTPAligned)
         try SessionFile.encode(s, checksum: sessionChecksum(for: saveProfile)).write(to: URL(fileURLWithPath: path), options: .atomic)
     }
@@ -1627,8 +1715,8 @@ public final class MistralEngine: @unchecked Sendable {
     /// The current live session is kept in the pool when compatible. Returns the restored token sequence.
     @discardableResult
     public func loadSession(from path: String, profile: PrefixStateProfile? = nil) throws -> [Int] {
-        generationLock.lock(); defer { generationLock.unlock() }
-        let expectedProfile = profile ?? livePrefixStateProfile ?? PrefixStateProfile(GenerationOptions())
+        lockEngine(); defer { generationLock.unlock() }
+        let expectedProfile = profile ?? livePrefixStateProfile ?? PrefixStateProfile(GenerationOptions(), loraKey: currentLoRAKey)
         let expectedChecksum = sessionChecksum(for: expectedProfile)
         let s = try SessionFile.decode(try Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe),
                                        checksum: expectedChecksum)
@@ -1785,7 +1873,7 @@ public final class MistralEngine: @unchecked Sendable {
                                   roundConvBranch: roundConvBranch, roundOldWideBank: roundOldWideBank,
                                   roundNewWideBank: roundNewWideBank, discardGDPState: discardGDPState)
                 } else if let a = layer.mqa {
-                    try encodeMQA(s, a, x: ref(sc.mixIn), out: ref(sc.mixOut), rows: T, base: position, sharedSel: &sharedSel, treeSplit: treeSplit)
+                    try encodeMQA(s, a, layerIdx: layer.spec.index, x: ref(sc.mixIn), out: ref(sc.mixOut), rows: T, base: position, sharedSel: &sharedSel, treeSplit: treeSplit)
                 }
                 try s.ke.wideWrite(streams: ref(sc.streams), update: ref(sc.mixOut), writeLogit: layer.attnWR.write,
                                    retentionLogit: layer.attnWR.retention, rows: T, streamsCount: S, dim: D,
@@ -1813,12 +1901,15 @@ public final class MistralEngine: @unchecked Sendable {
                                     slotHits: st.slotHitsRef)
                 if layer.spec.index < 64 { zeroSyncRanMask |= (UInt64(1) << UInt64(layer.spec.index)) }
                 try m.down.encode(s.ke, x: ref(sc.shortIn), out: ref(sc.routedIn), rows: T)
+                try encodeLoRA(s.ke, .moeDown(layer.spec.index), x: ref(sc.shortIn), out: ref(sc.routedIn), rows: T)
                 try s.ke.oqhHadamard256(x: ref(sc.routedIn), signs: sgn1, out: ref(sc.routedRot), rows: T, dim: L)
                 let shW1 = (useDenseShadows ? shadowSharedW1[layer.spec.index] : nil) ?? m.sharedW1
                 let shW2 = (useDenseShadows ? shadowSharedW2[layer.spec.index] : nil) ?? m.sharedW2
                 try shW1.encode(s.ke, x: ref(sc.ffnIn), out: ref(sc.sharedH), rows: T)
+                try encodeLoRA(s.ke, .sharedW1(layer.spec.index), x: ref(sc.ffnIn), out: ref(sc.sharedH), rows: T)
                 try s.ke.clampedReLU2(x: ref(sc.sharedH), out: ref(sc.sharedH), count: T * shW1.outDim, clamp: lim)
                 try shW2.encode(s.ke, x: ref(sc.sharedH), out: ref(sc.ffnOut), rows: T, accumulate: false)
+                try encodeLoRA(s.ke, .sharedW2(layer.spec.index), x: ref(sc.sharedH), out: ref(sc.ffnOut), rows: T)
                 var table: MoEGroupTable?
                 if fastMoEKernel && T > 1 {
                     try s.ke.moeExpertGroup(indices: ref(sc.moeIds), scores: ref(sc.moeW), table: moeTable,
@@ -1840,6 +1931,7 @@ public final class MistralEngine: @unchecked Sendable {
                 try s.ke.moeWSumRMSNorm(part: ref(sc.moePart), scores: ref(sc.moeW), weight: m.expertNorm,
                                         raw: ref(sc.routedOut), out: ref(sc.routedNormed), rows: T, dim: L, topK: K, eps: eps)
                 try m.up.encode(s.ke, x: ref(sc.routedNormed), out: ref(sc.ffnOut), rows: T, accumulate: true)
+                try encodeLoRA(s.ke, .moeUp(layer.spec.index), x: ref(sc.routedNormed), out: ref(sc.ffnOut), rows: T)
                 try s.ke.wideWrite(streams: ref(sc.streams), update: ref(sc.ffnOut), writeLogit: fwr.write,
                                    retentionLogit: fwr.retention, rows: T, streamsCount: S, dim: D,
                                    maxForget: c.wideResidualMaxForget, precomputed: true)
@@ -1910,7 +2002,7 @@ public final class MistralEngine: @unchecked Sendable {
                                       roundConvBranch: roundConvBranch, roundOldWideBank: roundOldWideBank,
                                       roundNewWideBank: roundNewWideBank, discardGDPState: discardGDPState)
                     } else if let a = layer.mqa {
-                        try encodeMQA(s, a, x: ref(sc.mixIn), out: ref(sc.mixOut), rows: T, base: position, sharedSel: &sharedSel, treeSplit: treeSplit)
+                        try encodeMQA(s, a, layerIdx: layer.spec.index, x: ref(sc.mixIn), out: ref(sc.mixOut), rows: T, base: position, sharedSel: &sharedSel, treeSplit: treeSplit)
                     }
                     try s.ke.wideWrite(streams: ref(sc.streams), update: ref(sc.mixOut), writeLogit: layer.attnWR.write,
                                        retentionLogit: layer.attnWR.retention, rows: T, streamsCount: S, dim: D,
@@ -1918,12 +2010,15 @@ public final class MistralEngine: @unchecked Sendable {
                     try s.ke.wideReadRMS(streams: ref(sc.streams), readLogit: fwr.read, weight: pn, out: ref(sc.ffnIn),
                                          rows: T, streamsCount: S, dim: D, eps: eps, precomputed: true)
                     try m.down.encode(s.ke, x: ref(sc.shortIn), out: ref(sc.routedIn), rows: T)
+                    try encodeLoRA(s.ke, .moeDown(layer.spec.index), x: ref(sc.shortIn), out: ref(sc.routedIn), rows: T)
                     try s.ke.oqhHadamard256(x: ref(sc.routedIn), signs: sgn1, out: ref(sc.routedRot), rows: T, dim: L)
                     let shW1 = (useDenseShadows ? shadowSharedW1[layer.spec.index] : nil) ?? m.sharedW1
                     let shW2 = (useDenseShadows ? shadowSharedW2[layer.spec.index] : nil) ?? m.sharedW2
                     try shW1.encode(s.ke, x: ref(sc.ffnIn), out: ref(sc.sharedH), rows: T)
+                    try encodeLoRA(s.ke, .sharedW1(layer.spec.index), x: ref(sc.ffnIn), out: ref(sc.sharedH), rows: T)
                     try s.ke.clampedReLU2(x: ref(sc.sharedH), out: ref(sc.sharedH), count: T * shW1.outDim, clamp: lim)
                     try shW2.encode(s.ke, x: ref(sc.sharedH), out: ref(sc.ffnOut), rows: T, accumulate: false)
+                    try encodeLoRA(s.ke, .sharedW2(layer.spec.index), x: ref(sc.sharedH), out: ref(sc.ffnOut), rows: T)
                 }
 
                 func encodeOqhWave(passIndicesToHadamard: Bool) throws {
@@ -2039,6 +2134,7 @@ public final class MistralEngine: @unchecked Sendable {
                     try s.ke.moeWSumRMSNorm(part: ref(sc.moePart), scores: ref(sc.moeW), weight: m.expertNorm,
                                             raw: ref(sc.routedOut), out: ref(sc.routedNormed), rows: T, dim: L, topK: K, eps: eps)
                     try m.up.encode(s.ke, x: ref(sc.routedNormed), out: ref(sc.ffnOut), rows: T, accumulate: true)
+                    try encodeLoRA(s.ke, .moeUp(layer.spec.index), x: ref(sc.routedNormed), out: ref(sc.ffnOut), rows: T)
                     try s.ke.wideWrite(streams: ref(sc.streams), update: ref(sc.ffnOut), writeLogit: fwr.write,
                                        retentionLogit: fwr.retention, rows: T, streamsCount: S, dim: D,
                                        maxForget: c.wideResidualMaxForget, precomputed: true)
@@ -2078,6 +2174,7 @@ public final class MistralEngine: @unchecked Sendable {
                     try s.ke.moeWSumRMSNorm(part: ref(sc.moePart), scores: ref(sc.moeW), weight: m.expertNorm,
                                             raw: ref(sc.routedOut), out: ref(sc.routedNormed), rows: T, dim: L, topK: K, eps: eps)
                     try m.up.encode(s.ke, x: ref(sc.routedNormed), out: ref(sc.ffnOut), rows: T, accumulate: true)
+                    try encodeLoRA(s.ke, .moeUp(layer.spec.index), x: ref(sc.routedNormed), out: ref(sc.ffnOut), rows: T)
                     try s.ke.wideWrite(streams: ref(sc.streams), update: ref(sc.ffnOut), writeLogit: fwr.write,
                                        retentionLogit: fwr.retention, rows: T, streamsCount: S, dim: D,
                                        maxForget: c.wideResidualMaxForget, precomputed: true)
@@ -2099,7 +2196,7 @@ public final class MistralEngine: @unchecked Sendable {
                               roundConvBranch: roundConvBranch, roundOldWideBank: roundOldWideBank,
                               roundNewWideBank: roundNewWideBank, discardGDPState: discardGDPState)
             } else if let a = layer.mqa {
-                try encodeMQA(s, a, x: ref(sc.mixIn), out: ref(sc.mixOut), rows: T, base: position, sharedSel: &sharedSel, treeSplit: treeSplit)
+                try encodeMQA(s, a, layerIdx: layer.spec.index, x: ref(sc.mixIn), out: ref(sc.mixOut), rows: T, base: position, sharedSel: &sharedSel, treeSplit: treeSplit)
             }
             try s.ke.wideWrite(streams: ref(sc.streams), update: ref(sc.mixOut), writeLogit: layer.attnWR.write,
                                retentionLogit: layer.attnWR.retention, rows: T, streamsCount: S, dim: D,
@@ -2130,8 +2227,10 @@ public final class MistralEngine: @unchecked Sendable {
                              rows: T, streamsCount: S, dim: D, eps: eps, precomputed: true)
         if let (w1, w2) = layer.dense {
             try w1.encode(s.ke, x: ref(sc.ffnIn), out: ref(sc.denseH), rows: T)
+            try encodeLoRA(s.ke, .denseW1(layer.spec.index), x: ref(sc.ffnIn), out: ref(sc.denseH), rows: T)
             try s.ke.clampedReLU2(x: ref(sc.denseH), out: ref(sc.denseH), count: T * w1.outDim, clamp: c.activationTanhClampScale)
             try w2.encode(s.ke, x: ref(sc.denseH), out: ref(sc.ffnOut), rows: T)
+            try encodeLoRA(s.ke, .denseW2(layer.spec.index), x: ref(sc.denseH), out: ref(sc.ffnOut), rows: T)
         } else if let m = layer.moe {
             try encodeMoE(s, m, ffnIn: ref(sc.ffnIn), shortIn: ref(m.shortcutRead != nil ? sc.shortIn : sc.ffnIn),
                           out: ref(sc.ffnOut), rows: T, layerIdx: layer.spec.index, treeSplit: treeSplit)
@@ -2156,6 +2255,17 @@ public final class MistralEngine: @unchecked Sendable {
         let prevDB = roundPrevReplay.map { ref(g.wideDB, floats: (roundOldWideBank * wideHalfRows + $0.startRow) * DB) }
         let wqkvg = (useDenseShadows ? shadowGDPWqkvg[layerIdx] : nil) ?? g.wqkvg
         try wqkvg.encode(s.ke, x: ref(sc.mixIn), out: ref(sc.gdpQKVG), rows: T)
+        if activeLoRA != nil {
+            // Adapters can target separate projections even though the base model
+            // stores Q, K, V and the output gate consecutively in each row.
+            let input = ref(sc.mixIn), output = ref(sc.gdpQKVG)
+            try encodeLoRA(s.ke, .gdpQKVGate(layerIdx), x: input, out: output, rows: T)
+            try encodeLoRA(s.ke, .gdpQKV(layerIdx), x: input, out: output, rows: T, outStride: W)
+            try encodeLoRA(s.ke, .gdpQ(layerIdx), x: input, out: output, rows: T, outStride: W)
+            try encodeLoRA(s.ke, .gdpK(layerIdx), x: input, out: output, rows: T, outStride: W, outOffset: c.gdpQDim)
+            try encodeLoRA(s.ke, .gdpV(layerIdx), x: input, out: output, rows: T, outStride: W, outOffset: c.gdpQDim + c.gdpKDim)
+            try encodeLoRA(s.ke, .gdpGate(layerIdx), x: input, out: output, rows: T, outStride: W, outOffset: C)
+        }
         try g.wdb.encode(s.ke, x: ref(sc.mixIn), out: db, rows: T)
         let convFlags: UInt32 = (discardGDPState ? 1 : 0)
             | ((!discardGDPState && capture) ? 2 : 0)
@@ -2175,6 +2285,7 @@ public final class MistralEngine: @unchecked Sendable {
         try s.ke.rmsNormGated64(x: ref(sc.gdpY), gate: ref(sc.gdpQKVG, floats: C), weight: g.oNorm, out: ref(sc.gdpNormed),
                                 rows: T, groups: OD / 64, eps: eps, xStride: OD, gateStride: W, outStride: OD)
         try g.oProj.encode(s.ke, x: ref(sc.gdpNormed), out: ref(sc.mixOut), rows: T)
+        try encodeLoRA(s.ke, .gdpO(layerIdx), x: ref(sc.gdpNormed), out: ref(sc.mixOut), rows: T)
     }
 
     func gdpParams(seqLen T: Int, store: UInt32, treeSplit: Int = 0,
@@ -2261,7 +2372,7 @@ public final class MistralEngine: @unchecked Sendable {
         }
     }
 
-    func encodeMQA(_ s: GPUSession, _ a: MQALayer, x: BufferRef, out: BufferRef, rows T: Int, base: Int,
+    func encodeMQA(_ s: GPUSession, _ a: MQALayer, layerIdx: Int = -1, x: BufferRef, out: BufferRef, rows T: Int, base: Int,
                    sharedSel: inout Int?, lastRowOnly: Bool = false, treeSplit: Int = 0) throws {
         let c = config
         let sc = scratch
@@ -2269,6 +2380,12 @@ public final class MistralEngine: @unchecked Sendable {
         let kvLen = base + T
         guard kvLen <= contextCapacity else { throw MetalError.unsupported("context overflow (\(kvLen) > \(contextCapacity))") }
         try a.qkv.encode(s.ke, x: x, out: ref(sc.mqaQKV), rows: T)
+        if layerIdx >= 0 {
+            try encodeLoRA(s.ke, .mqaQKV(layerIdx), x: x, out: ref(sc.mqaQKV), rows: T, outStride: QS, outOffset: 0)
+            try encodeLoRA(s.ke, .mqaQ(layerIdx), x: x, out: ref(sc.mqaQKV), rows: T, outStride: QS, outOffset: 0)
+            try encodeLoRA(s.ke, .mqaK(layerIdx), x: x, out: ref(sc.mqaQKV), rows: T, outStride: QS, outOffset: c.mqaQSize)
+            try encodeLoRA(s.ke, .mqaV(layerIdx), x: x, out: ref(sc.mqaQKV), rows: T, outStride: QS, outOffset: c.mqaQSize + c.numKeyValueHeads * HD)
+        }
         try s.ke.copyRows(src: ref(sc.mqaQKV, floats: c.mqaQSize), dst: ref(a.kCache, floats: base * HD), rows: T, cols: HD,
                           srcStride: QS, dstStride: HD)
         try s.ke.copyRows(src: ref(sc.mqaQKV, floats: c.mqaQSize + HD), dst: ref(a.vCache, floats: base * VD), rows: T,
@@ -2357,6 +2474,9 @@ public final class MistralEngine: @unchecked Sendable {
         }
         let oOut = onlyLast ? out.advanced(byBytes: (T - 1) * c.hiddenSize * 4) : out
         try a.o.encode(s.ke, x: ref(sc.mqaAttn), out: oOut, rows: sdpaRows)
+        if layerIdx >= 0 {
+            try encodeLoRA(s.ke, .mqaO(layerIdx), x: ref(sc.mqaAttn), out: oOut, rows: sdpaRows, outStride: c.hiddenSize)
+        }
     }
 
     /// CPU exact top-k per row (ties -> lower index), -inf entries sort last.
@@ -2431,6 +2551,9 @@ public final class MistralEngine: @unchecked Sendable {
                             blockExactJ: layerJ, maxK: layerMaxK, treeSplit: isMTP ? 0 : treeSplit,
                             trueMaxK: layerTrueMaxK, routerStats: statsRef, slotHits: hitsRef)
         try m.down.encode(s.ke, x: shortIn, out: ref(sc.routedIn), rows: T)
+        if !isMTP && layerIdx >= 0 {
+            try encodeLoRA(s.ke, .moeDown(layerIdx), x: shortIn, out: ref(sc.routedIn), rows: T)
+        }
         let lim = c.activationTanhClampScale
 
         // Fast path: 2-bit affine experts (resident or streamed); oQh2 always emits per-slot partials for moeWSumRMSNorm.
@@ -2649,11 +2772,20 @@ public final class MistralEngine: @unchecked Sendable {
             try s.ke.rmsNorm(x: ref(sc.routedOut), weight: m.expertNorm, out: ref(sc.routedNormed), rows: T, dim: L, eps: eps)
         }
         try m.up.encode(s.ke, x: ref(sc.routedNormed), out: out, rows: T)
+        if !isMTP && layerIdx >= 0 {
+            try encodeLoRA(s.ke, .moeUp(layerIdx), x: ref(sc.routedNormed), out: out, rows: T)
+        }
         let shW1 = (useDenseShadows && !isMTP && layerIdx >= 0) ? (shadowSharedW1[layerIdx] ?? m.sharedW1) : m.sharedW1
         let shW2 = (useDenseShadows && !isMTP && layerIdx >= 0) ? (shadowSharedW2[layerIdx] ?? m.sharedW2) : m.sharedW2
         try shW1.encode(s.ke, x: ffnIn, out: ref(sc.sharedH), rows: T)
+        if !isMTP && layerIdx >= 0 {
+            try encodeLoRA(s.ke, .sharedW1(layerIdx), x: ffnIn, out: ref(sc.sharedH), rows: T)
+        }
         try s.ke.clampedReLU2(x: ref(sc.sharedH), out: ref(sc.sharedH), count: T * shW1.outDim, clamp: lim)
         try shW2.encode(s.ke, x: ref(sc.sharedH), out: out, rows: T, accumulate: true)
+        if !isMTP && layerIdx >= 0 {
+            try encodeLoRA(s.ke, .sharedW2(layerIdx), x: ref(sc.sharedH), out: out, rows: T)
+        }
     }
 
     /// Collects every token whose exact logit may lie within `margin` of its row's largest one (rows <= 8).
@@ -2956,7 +3088,7 @@ public final class MistralEngine: @unchecked Sendable {
     /// `layerN [T, S, D]` (wide-residual streams after every block), `hidden [T, D]` and the last row's FP32
     /// `logits [V]`. Earlier rows are prefilled normally. Leaves the engine reset.
     public func debugTrace(tokens: [Int]) throws -> [(name: String, values: [Float])] {
-        generationLock.lock(); defer { generationLock.unlock() }
+        lockEngine(); defer { generationLock.unlock() }
         guard !tokens.isEmpty else { throw MetalError.unsupported("debugTrace needs at least one token") }
         reset()
         defer { reset() }
@@ -2999,7 +3131,7 @@ public final class MistralEngine: @unchecked Sendable {
     /// Teacher-forced full FP32 logit evaluation on `tokens[evalStart..<tokens.count]`: returns one `[V]` logit
     /// vector per evaluated position (for exact KL-divergence / Top-1 quality auditing across routing & math modes).
     public func evalLogits(tokens: [Int], evalStart: Int, options o: GenerationOptions) throws -> [[Float]] {
-        generationLock.lock(); defer { generationLock.unlock() }
+        lockEngine(); defer { generationLock.unlock() }
         guard !isReleased else { throw MetalError.unsupported("engine unloaded") }
         guard evalStart >= 0 && evalStart < tokens.count else { throw MetalError.unsupported("invalid evalStart") }
         fastMoEKernel = o.fastMoEKernel
@@ -3062,7 +3194,7 @@ public final class MistralEngine: @unchecked Sendable {
     public func measureMTPTopKRecall(prompt: [Int], generated: [Int], options o: GenerationOptions)
         throws -> (total: Int, top1: Double, top2: Double, top3: Double, top4: Double, top8: Double)
     {
-        generationLock.lock(); defer { generationLock.unlock() }
+        lockEngine(); defer { generationLock.unlock() }
         guard !isReleased, mtp != nil else { return (0, 0, 0, 0, 0, 0) }
         fastMoEKernel = o.fastMoEKernel; lowLatency = o.lowLatencyScheduling; fastHalfMath = o.fastHalfMath
         routerTopP = o.routerTopP; routerMinK = o.routerMinK; routerMaxK = o.routerMaxK
@@ -3124,7 +3256,7 @@ public final class MistralEngine: @unchecked Sendable {
     }
     /// Prints exact ms breakdown across every component plus unique-expert count and `nm` histogram across all 36 MoE layers.
     public func profileDecodeBlock(prompt: [Int], rows T: Int, options o: GenerationOptions) throws {
-        generationLock.lock(); defer { generationLock.unlock() }
+        lockEngine(); defer { generationLock.unlock() }
         guard !isReleased else { throw MetalError.unsupported("engine unloaded") }
         fastMoEKernel = o.fastMoEKernel
         lowLatency = o.lowLatencyScheduling
@@ -3413,7 +3545,7 @@ public final class MistralEngine: @unchecked Sendable {
 
     func generateCore(prompt: [Int], scheduledImages: [ScheduledImage] = [], options o: GenerationOptions,
                       cancel: (() -> Bool)?, emit: (GenerationEvent) -> Void) throws -> (tokens: [Int], telemetry: TelemetrySnapshot) {
-        generationLock.lock(); defer { generationLock.unlock() }
+        lockEngine(); defer { generationLock.unlock() }
         guard !isReleased else { throw MetalError.unsupported("engine unloaded") }
         guard !prompt.isEmpty else { throw MetalError.unsupported("empty prompt") }
         if !scheduledImages.isEmpty && visionEncoder == nil { throw VisionImageError.visionUnsupported }
@@ -3428,7 +3560,7 @@ public final class MistralEngine: @unchecked Sendable {
             emit(.finished(reason: .cancelled, telemetry: tel))
             return ([], tel)
         }
-        let requestedPrefixStateProfile = PrefixStateProfile(o)
+        let requestedPrefixStateProfile = PrefixStateProfile(o, loraKey: currentLoRAKey)
         let requestedChecksum = sessionChecksum(for: requestedPrefixStateProfile)
         let requestDiskPeriod = currentDiskPeriod()
         if let prior = livePrefixStateProfile, prior != requestedPrefixStateProfile {

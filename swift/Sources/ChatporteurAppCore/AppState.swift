@@ -312,6 +312,12 @@ private final class NextTurnPreparation: @unchecked Sendable {
     func apiRequestArrived() { lock.withLock { _apiRequests += 1; task?.cancel(); task = nil } }
 }
 
+/// Top-level center workspace view in the main Chatporteur window.
+public enum WorkspaceTab: String, Sendable, Equatable {
+    case chat
+    case wardrobe
+}
+
 /// Root observable state for the whole app (unified pure Swift 6 + Metal engine + shared embedded API server).
 @Observable @MainActor
 public final class AppState {
@@ -321,6 +327,34 @@ public final class AppState {
     public var searchText = ""
 
     public let downloads: ModelDownloads
+    public let adapters: AdapterDownloads
+    public var activeTab: WorkspaceTab = .chat
+
+    public func openWardrobe() { activeTab = .wardrobe }
+    public func showChat(for model: ChatModel? = nil) {
+        if let model, model != selectedModel {
+            guard canSwitchModels else { return }
+            selectModel(model)
+        }
+        activeTab = .chat
+    }
+
+    // MARK: Runtime LoRA adapters (per-model, persisted)
+    public private(set) var selectedAdapterID: String? = nil
+    public var adapterScale: Double = 1.0 {
+        didSet {
+            let clamped = min(max(adapterScale, 0.0), 1.5)
+            if adapterScale != clamped {
+                adapterScale = clamped
+                return
+            }
+            guard !restoring, oldValue != adapterScale else { return }
+            persist()
+            applySelectedAdapterScale()
+        }
+    }
+    public private(set) var activeLoRASummary: LoadedLoRASummary?
+    public private(set) var isApplyingAdapter = false
 
     // MARK: Layout
     public var isSidebarVisible = true
@@ -535,6 +569,7 @@ public final class AppState {
 
     public init(store: ConversationStore = ConversationStore(), defaults: UserDefaults = .standard,
                 sampleMemory: Bool = true, downloads: ModelDownloads? = nil,
+                adapters: AdapterDownloads? = nil,
                 systemMemoryGiB: Double = MemorySampler.systemTotalGiB,
                 gpuSafeBudgetGiB: Double = MemorySampler.gpuSafeBudgetGiB,
                 diskSessionCacheDirectory: URL = DiskSessionStore.defaultDirectory,
@@ -543,6 +578,7 @@ public final class AppState {
         self.gpuSafeBudgetGiB = gpuSafeBudgetGiB
         self.diskSessionCacheDirectory = diskSessionCacheDirectory
         self.downloads = downloads ?? ModelDownloads()
+        self.adapters = adapters ?? AdapterDownloads()
         self.store = store
         self.defaults = defaults
         self.makeBackend = backendFactory
@@ -553,6 +589,91 @@ public final class AppState {
         if sampleMemory { startMemorySampling() }
         refreshPackedCacheStatus()
         refreshDiskSessionCacheUsage()
+    }
+
+    // MARK: LoRA adapters & tabby costumes
+
+    public var adaptersForSelectedModel: [LoRAAdapterDescriptor] {
+        adapters.adapters(for: selectedModel)
+    }
+
+    public var activeAdapter: LoRAAdapterDescriptor? {
+        guard let id = selectedAdapterID else { return nil }
+        return adaptersForSelectedModel.first { $0.id == id }
+    }
+
+    public var activeTabbyCostume: TabbyCostume {
+        activeAdapter?.costume ?? .none
+    }
+
+    /// Equip an installed adapter, or return to the base model. Downloads never change the selection.
+    public func selectAdapter(_ adapter: LoRAAdapterDescriptor?) {
+        guard canSwitchModels, selectedAdapterID != adapter?.id else { return }
+        let path: String?
+        if let adapter {
+            guard adapter.model == selectedModel, let url = adapters.installedURL(for: adapter) else { return }
+            path = url.path
+        } else {
+            path = nil
+        }
+
+        let previousID = selectedAdapterID
+        let previousSummary = activeLoRASummary
+        selectedAdapterID = adapter?.id
+        activeLoRASummary = nil
+        persist()
+
+        guard loadState.isReady, let backend else { return }
+        preparation.cancel()   // it uses the old adapter, and equipping would wait for it
+        let scale = path == nil ? 0 : Float(adapterScale)
+        isApplyingAdapter = true
+        Task { [weak self] in
+            guard let self, self.backend === backend else { return }
+            defer {
+                if self.backend === backend { self.isApplyingAdapter = false }
+            }
+            do {
+                let summary = try await backend.applyLoRA(path: path, scale: scale)
+                guard self.backend === backend else { return }
+                self.activeLoRASummary = summary
+            } catch {
+                guard self.backend === backend else { return }
+                // Failed loads leave the previous adapter in the engine.
+                self.selectedAdapterID = previousID
+                self.activeLoRASummary = previousSummary
+                self.persist()
+                let action = adapter.map { "equip \($0.name)" } ?? "unequip the adapter"
+                self.errorBanner = "Could not \(action). \(error.localizedDescription)"
+            }
+        }
+    }
+
+    public func deleteAdapter(_ adapter: LoRAAdapterDescriptor) {
+        guard !isApplyingAdapter else { return }
+        if selectedAdapterID == adapter.id {
+            guard canSwitchModels else { return }
+            selectAdapter(nil)
+        }
+        let key = modelKey(Key.adapterID, for: adapter.model)
+        if defaults.string(forKey: key) == adapter.id {
+            defaults.removeObject(forKey: key)
+        }
+        adapters.delete(adapter)
+    }
+
+    public func applySelectedAdapterScale() {
+        guard loadState.isReady, let backend, activeAdapter != nil else { return }
+        preparation.cancel()   // it uses the old strength
+        let scale = Float(adapterScale)
+        if let engine = attachedEngine?.engine {
+            engine.setLoRAScale(scale)
+            return
+        }
+        guard let path = activeAdapter.flatMap({ adapters.installedURL(for: $0)?.path }) else { return }
+        Task { @MainActor [weak self] in
+            guard let self, self.backend === backend else { return }
+            self.activeLoRASummary = try? await backend.applyLoRA(path: path, scale: scale)
+        }
     }
 
     // MARK: Derived
@@ -888,6 +1009,7 @@ public final class AppState {
 
     @discardableResult
     public func newConversation() -> UUID {
+        activeTab = .chat
         if let cur = selectedConversation, cur.messages.isEmpty, queuedMessages(in: cur.id).isEmpty { return cur.id }
         let rec = (try? store.create()) ?? ConversationRecord()
         conversations.insert(rec, at: 0)
@@ -895,7 +1017,10 @@ public final class AppState {
         return rec.id
     }
 
-    public func select(_ id: UUID) { selectedConversationID = id }
+    public func select(_ id: UUID) {
+        activeTab = .chat
+        selectedConversationID = id
+    }
 
     public func rename(_ id: UUID, to title: String) {
         guard let i = conversations.firstIndex(where: { $0.id == id }) else { return }
@@ -942,12 +1067,14 @@ public final class AppState {
             errorBanner = "The loaded model does not support image inputs. Switch to Nano for vision."
             return
         }
+        activeTab = .chat
         composerText = ""
         pendingAttachments = []
         send(text, attachments: attachments)
     }
 
     public func useStarter(_ s: StarterPrompt) {
+        activeTab = .chat
         if loadState.isReady { send(s.prompt) } else { composerText = s.prompt }
     }
 
@@ -1071,7 +1198,10 @@ public final class AppState {
         preparation.cancel()
         let apiRequests = preparation.apiRequests
         let request = request(for: conversations[i])
-        let msg = ChatMessage(role: .assistant, content: "", model: selectedModel)
+        let adapter = activeAdapter
+        let msg = ChatMessage(role: .assistant, content: "", model: selectedModel,
+                              adapterID: adapter?.id, adapterName: adapter?.name,
+                              adapterCostume: adapter?.costume)
         let convID = conversations[i].id
         conversations[i].append(msg)
         save(conversations[i])
@@ -1193,7 +1323,7 @@ public final class AppState {
 
     // MARK: Model lifecycle
 
-    public var canSwitchModels: Bool { !isGenerating && !loadState.isLoading && !isPacking }
+    public var canSwitchModels: Bool { !isGenerating && !loadState.isLoading && !isPacking && !isApplyingAdapter }
 
     public func selectModel(_ model: ChatModel) {
         guard model != selectedModel, canSwitchModels else { return }
@@ -1315,7 +1445,7 @@ public final class AppState {
     }
 
     public func load() {
-        guard !loadState.isLoading else { return }
+        guard !loadState.isLoading, !isApplyingAdapter else { return }
         if needsModelFolder && !nativeDemoMode {
             loadState = .failed("Choose the \(selectedModel.label) model folder in the inspector.")
             isInspectorVisible = true
@@ -1356,6 +1486,18 @@ public final class AppState {
                     return
                 }
                 self.attachedEngine = engine
+                if let adapter = self.activeAdapter, let url = self.adapters.installedURL(for: adapter) {
+                    do {
+                        self.activeLoRASummary = try await b.applyLoRA(path: url.path, scale: Float(self.adapterScale))
+                    } catch {
+                        self.selectedAdapterID = nil
+                        self.activeLoRASummary = nil
+                        self.persist()
+                        self.errorBanner = "Could not load LoRA adapter \(adapter.name): \(error.localizedDescription)"
+                    }
+                } else {
+                    self.activeLoRASummary = nil
+                }
                 self.loadState = .ready(info)
                 self.persist()   // the next launch loads this model, even if no setting was ever changed
                 self.streamingMetrics = info.streaming
@@ -1449,6 +1591,8 @@ public final class AppState {
         backend = nil
         loadState = .idle
         loadedConfiguration = nil
+        activeLoRASummary = nil
+        isApplyingAdapter = false
         streamingMetrics = nil
         let prev = pendingUnload
         let t = Task { await prev?.value; await b?.unload() }
@@ -1850,6 +1994,7 @@ public final class AppState {
     /// Synchronous teardown for app termination (releases the embedded HTTP listener socket immediately).
     public func shutdown() {
         downloads.pause()
+        adapters.cancelDownload()
         generationTask?.cancel()
         preparation.cancel()
         loadTask?.cancel()
@@ -1893,6 +2038,8 @@ public final class AppState {
         static let treeMTP = "opt.treeMTP"
         static let diskCacheEnabled = "diskSessionCache.enabled"
         static let diskCacheGB = "diskSessionCache.gb"
+        static let adapterID = "lora.adapterID"
+        static let adapterScale = "lora.scale"
         /// Set while the model loads at launch.
         static let autoLoading = "autoLoad.running"
         /// Flash Turbo left the app on 2026-12-22. The key is only used to clear what earlier versions saved.
@@ -1900,8 +2047,8 @@ public final class AppState {
     }
 
     // Keep Nano's original keys so upgrades retain existing paths and cache settings.
-    private func modelKey(_ key: String) -> String {
-        selectedModel == .nano ? key : "flash." + key
+    private func modelKey(_ key: String, for model: ChatModel? = nil) -> String {
+        (model ?? selectedModel) == .nano ? key : "flash." + key
     }
 
     private func restoreModelSettings() {
@@ -1915,6 +2062,11 @@ public final class AppState {
         ramBudgetGB = min(savedRam, gpuSafeBudgetGiB)
         let savedCtx = d.object(forKey: modelKey(Key.maxContext)) as? Int ?? defaultContext(for: selectedModel)
         maxContext = max(1024, savedCtx)
+        selectedAdapterID = d.string(forKey: modelKey(Key.adapterID)).flatMap { id in
+            adapters.installedIDs.contains(id) ? id : nil
+        }
+        let savedScale = d.object(forKey: modelKey(Key.adapterScale)) as? Double ?? 1.0
+        adapterScale = min(max(savedScale, 0.0), 1.5)
     }
 
     private func restoreSettings() {
@@ -1956,6 +2108,12 @@ public final class AppState {
         d.set(nvmePackScope.rawValue, forKey: modelKey(Key.packScope))
         d.set(ramBudgetGB, forKey: modelKey(Key.ram))
         d.set(maxContext, forKey: modelKey(Key.maxContext))
+        if let id = selectedAdapterID {
+            d.set(id, forKey: modelKey(Key.adapterID))
+        } else {
+            d.removeObject(forKey: modelKey(Key.adapterID))
+        }
+        d.set(adapterScale, forKey: modelKey(Key.adapterScale))
         d.set(apiServerEnabled, forKey: Key.apiEnabled)
         d.set(apiServerPort, forKey: Key.apiPort)
         d.set(reasoningEffort.rawValue, forKey: Key.effort)

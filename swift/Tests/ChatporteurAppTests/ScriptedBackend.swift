@@ -16,6 +16,9 @@ final class ScriptedBackend: InferenceBackend, @unchecked Sendable {
     var cancelledPreparations: Int { lock.withLock { _cancelledPreparations } }
     private var _keptRetryStates = 0
     var keptRetryStates: Int { lock.withLock { _keptRetryStates } }
+    private var _appliedLoRAs: [(path: String?, scale: Float)] = []
+    var appliedLoRAs: [(path: String?, scale: Float)] { lock.withLock { _appliedLoRAs } }
+    var applyLoRAError: Error?
     let supportsVision: Bool
     /// Lets the app start its API server. The replies in the app still come from the test.
     var engine: MistralEngine?
@@ -30,6 +33,13 @@ final class ScriptedBackend: InferenceBackend, @unchecked Sendable {
     func unload() async {}
     func loadedEngine() async -> (engine: MistralEngine, modelName: String)? { engine.map { ($0, "scripted") } }
     func keepRetryState() { lock.withLock { _keptRetryStates += 1 } }
+    func applyLoRA(path: String?, scale: Float) async throws -> LoadedLoRASummary? {
+        if let err = applyLoRAError { throw err }
+        lock.withLock { _appliedLoRAs.append((path, scale)) }
+        guard path != nil else { return nil }
+        return LoadedLoRASummary(rank: 24, alpha: 48, matchedCount: 32, skippedCount: 0,
+                                 totalBytes: 16_000_000, fingerprint: "deadbeef")
+    }
     func prepareNextTurn(_ request: InferenceRequest) async {
         lock.withLock { _prepared.append(request) }
         while !Task.isCancelled { try? await Task.sleep(for: .seconds(60)) }
@@ -53,13 +63,14 @@ final class ScriptedApp {
     private(set) var backends: [ScriptedBackend] = []
     var backend: ScriptedBackend { backends.last! }
 
-    init(supportsVision: Bool = false, engine: MistralEngine? = nil) {
+    init(supportsVision: Bool = false, engine: MistralEngine? = nil, adapters: AdapterDownloads? = nil) {
         dir = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         final class Box { weak var app: ScriptedApp? }
         let box = Box()
         state = AppState(store: ConversationStore(directory: dir.appendingPathComponent("chats")),
                          defaults: UserDefaults(suiteName: suite)!, sampleMemory: false,
+                         adapters: adapters,
                          diskSessionCacheDirectory: dir.appendingPathComponent("sessions")) {
             let b = ScriptedBackend(supportsVision: supportsVision)
             b.engine = engine
