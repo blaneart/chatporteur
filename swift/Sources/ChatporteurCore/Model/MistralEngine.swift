@@ -3722,6 +3722,7 @@ public final class MistralEngine: @unchecked Sendable {
         let cacheBeforePrefill = expertCacheMetrics
         promptExpertFloor = o.promptExpertFloor
         defer { promptExpertFloor = 0 }
+        emit(.promptProgress(processed: resume, total: prompt.count))
         while i < prompt.count {
             let prefixMedia = mediaSpans.filter { $0.position + $0.count <= i }
             if cancel?() == true {
@@ -3838,6 +3839,7 @@ public final class MistralEngine: @unchecked Sendable {
                 }
             }
             i = end
+            if !isLast { emit(.promptProgress(processed: i, total: prompt.count)) }
         }
         tel.prefillSeconds = Double(now() - t0) / 1e9
         tel.prefixCacheSeconds = Double(cacheNs) / 1e9
