@@ -168,7 +168,7 @@ struct FP8CopyParams {
     uint row_words;
 };
 
-// Copy whole rows as integers (`copy_rows_f32` would flush codes that look like FP32 subnormals).
+// Copy whole rows as integers (`copy_rows_f32` may flush codes that look like FP32 subnormals; see copy_u32).
 // Source and destination rows must not overlap. Grid: threads (row_words, rows).
 kernel void fp8_copy_rows(device const uint* src [[buffer(0)]],
                           device uint* dst [[buffer(1)]],

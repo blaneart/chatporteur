@@ -70,8 +70,8 @@ MTP layer (3003).
    `DiskSessionStore.swift` hold opaque pages and need none either.
 
 6. **`encodePendingMQATreeCopy`** (2303-2322). Main layers only. Use
-   `fp8CopyRows(src:dst:rows:rowBytes:)` for the K+V rows and for the indexer rows. **Do not use `copyRows`:** it copies as FP32, and
-   the GPU flushes codes that look like subnormals to zero.
+   `fp8CopyRows(src:dst:rows:rowBytes:)` for the K+V rows and for the indexer rows. **Do not use `copyRows`:** it copies as FP32,
+   which can flush codes that look like subnormals to zero (see `copy_u32`).
 
 7. **`encodeMQA`, writing** (2389-2418). Offsets are `base * rowBytes`.
    - The two `copyRows` calls become one `fp8KVWrite(k:v:cache:rows:srcStride:)` with `k` at float `mqaQSize` of `sc.mqaQKV`, `v` at
@@ -126,4 +126,20 @@ MTP layer (3003).
 
 ## Timings
 
-TIMINGS
+GPU milliseconds, FP32 → FP8, on the M4 Pro: the middle of three runs, each a median of 21 dispatches with cold caches. Attention
+reads 2,048 selected keys per row from synthetic data. One attention layer; the engine has 8 with FP8.
+
+| Rows | Indexer, 16K | Attention, 16K | Indexer, 100K | Attention, 100K | Writing the rows |
+|---|---|---|---|---|---|
+| 1 | 0.113 → 0.049 | 0.129 → 0.098 | 0.288 → 0.240 | 0.131 → 0.097 | 0.007 → 0.008 |
+| 3 | 0.095 → 0.068 | 0.191 → 0.188 | 0.382 → 0.344 | 0.191 → 0.192 | 0.007 → 0.008 |
+| 7 | 0.127 → 0.105 | 1.464 → 1.041 | 0.573 → 0.549 | 1.553 → 1.068 | 0.007 → 0.008 |
+| 32 | 0.196 → 0.189 | 1.460 → 1.125 | 1.047 → 1.054 | 1.553 → 1.141 | 0.008 → 0.009 |
+| 96 | 0.518 → 0.523 | 3.367 → 2.928 | 3.142 → 3.189 | 3.536 → 2.959 | 0.009 → 0.011 |
+
+Reading FP8 is up to 1.5 times as fast (more for the one-row indexer at 16K, where runs vary) and never more than 2% slower.
+Writing costs 1 to 3 microseconds more, including the query rounding. Whole replies have not been timed. To repeat:
+
+```bash
+FP8_BENCH=1 xcrun xctest -XCTest ChatporteurCoreTests.FP8CacheTests/testTimingAgainstFP32 .build/debug/ChatporteurCoreTests.xctest
+```
