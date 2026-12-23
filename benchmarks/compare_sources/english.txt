@@ -1,0 +1,133 @@
+=== en-harbour-letter
+Dear Ines,
+
+You asked what the harbour is like in winter, and I have been putting off answering because the honest reply is that it hardly seems like the same place. The cafés pull their shutters down in the second week of November. After that the only light on the front comes from the chandler's shop, which stays open because Mr Aldous has nowhere else he would rather sit, and from the ice plant, which hums all night whether there is fish to pack or not.
+
+I walk down most mornings before work. Last Tuesday the wind had gone round to the north-east and the boats were all leaning the same way, like people listening at a door. A man I didn't recognise was trying to start an outboard motor in a dinghy that was already half full of rain. He pulled the cord eleven times. I counted, because I had bet myself he would give up at ten. When it finally caught he looked round to see whether anyone had noticed, and I lifted my cup to him, and he bowed.
+
+The house is damp but no worse than last year. I have moved the piano away from the outside wall and put your father's barometer in the hall, where it disagrees with the radio every single day. So far the barometer is winning. The roof over the back bedroom needs three slates and a person willing to go up there, and I have found the slates.
+
+You would laugh at my evenings. I am reading the parish records from the 1840s, which the library lets me take home in a biscuit tin. Half the entries are about drainage. The other half are about a dispute over a pew that went on for nineteen years and ended only when the pew was eaten by beetles. I find I care very much about who was in the right.
+
+Come in March if you can. The light is thin but it goes on longer each day, and there are lambs on the headland by then, and the first of the cafés opens its door and pretends it was never shut.
+
+With love,
+Marguerite
+=== en-bridge-report
+The footbridge at Collier's Lane was closed to the public on Monday after an inspector found that two of its six main bolts had worked loose. Nobody was hurt. The council said the bridge, which carries about nine hundred people a day between the station and the industrial estate, would stay shut for at least three weeks while engineers decide whether to repair it or replace the whole deck.
+
+The fault came to light almost by accident. Priyanka Deol, who runs a bakery beside the northern ramp, had complained twice since the summer about a knocking sound when cyclists crossed. "I thought it was the drain cover," she said. "Then one morning I put my hand on the rail and I could feel it moving." The second complaint was passed to the bridges team, who had not been due to visit until next October.
+
+Inspection records seen by this newspaper show that the bridge was last examined in detail six years ago, two years later than the council's own schedule requires. A note from that visit recommends "tightening and monitoring" of the northern bolts. It is not clear whether either was done. The council's head of highways, Tomas Wray, said the team had lost four of its eleven posts since then and had been forced to put road bridges first.
+
+For now, pedestrians are being sent along Mill Street, a detour of just under a kilometre that has no pavement for part of its length. Traders on the estate say the closure is already costing them. Ms Deol reckons she sold a third fewer rolls on Tuesday than on a normal weekday. She has started delivering to the station by van, which she describes as "a very expensive way to cross thirty metres of railway".
+
+A public meeting will be held at the Methodist hall next Thursday at seven. Engineers are expected to present three options, the cheapest of which is thought to cost around £180,000. The most expensive, a new bridge with lifts at both ends, would need money from the regional transport fund, and the deadline for applications passed in September.
+=== en-soldering-guide
+How to replace a worn headphone jack
+
+You need a soldering iron with a fine tip, leaded or lead-free solder, a small flat screwdriver, side cutters and a multimeter. Set aside about forty minutes. If you have never soldered before, practise on a scrap of stripboard first: the pads on headphone boards lift easily if they are heated for too long.
+
+1. Open the housing. Most earcups are held by three or four screws hidden under the cushion. Pull the cushion off by its inner edge, not by the fabric. Keep the screws in the order you removed them, because one is often shorter than the rest.
+
+2. Photograph the wiring before you touch anything. Colours are not standard. Red is usually the right channel and copper is usually ground, but cheap cables sometimes swap green and blue.
+
+3. Cut the old jack free and strip about five millimetres from each wire. The strands are coated in enamel, so solder will not stick until the coating is burnt off. Hold a blob of fresh solder on the tip of the iron and dip each wire end in it for two or three seconds. The smoke is the enamel leaving. When the end turns silver, it is ready.
+
+4. Slide the new jack's cover on to the cable now. Everyone forgets this once.
+
+5. Tin the three tabs of the new jack, then join each wire by touching the tab with the iron and feeding the wire into the melted solder. Heat the metal, not the solder. A good joint is smooth and slightly concave. A dull, lumpy one is a cold joint and will crackle later.
+
+6. Before closing anything, test it. Set the multimeter to continuity and touch the tip, ring and sleeve in turn against their wires. Then check that no two of them are connected to each other. If the left and right channels are swapped, it is easier to fix now than after gluing.
+
+7. Bend the strain relief gently round the cable, screw on the cover, and refit the cushion.
+
+If the sound cuts out when you move the plug, the ground joint is the likely cause. If one side is quieter than the other, look for a stray strand bridging two tabs.
+=== en-night-bus
+The last bus out of Fennick left at ten past twelve, and by the time it reached the reservoir there were only three of them on it: Dov, the driver, and a woman with a cello.
+
+She had bought the cello its own ticket. Dov had watched her do it, counting coins into the tray while the driver protested that there was no need, that nobody had ever charged for an instrument, that he wouldn't know which button to press. "He takes up a seat," the woman said. The driver pressed the button for a child.
+
+Now the cello sat by the window with its strap done up and the woman sat beside it, and Dov sat across the aisle with his shoes in his lap. They were wet through. He had walked from the hospital without noticing the rain until it had stopped.
+
+"Did you go in through the front of a river?" said the woman.
+
+"I think so."
+
+She considered this, then opened the pocket of the cello case and took out a pair of thick grey socks. "They're for the spike," she said. "So it doesn't mark people's floors. But they're clean."
+
+He put them on. They had leather patches sewn to the heels, and they were warm from being against the case. Outside, the reservoir went by like a long dark table that somebody had just finished wiping. The driver was singing under his breath, something with a great many verses.
+
+"My sister had a baby," Dov said. It was the first time he had said it aloud. "Four hours ago. They let me hold her, and I was so afraid of dropping her that I forgot to look at her face. I got all the way to the bridge and realised I couldn't tell anybody what she looks like."
+
+The woman nodded, as though people often told her this. "What do you remember?"
+
+He thought. "Her hand," he said. "She had hold of my watch strap. She was very strong."
+
+"Well," said the woman, "there you are." And she reached over and turned the cello a little towards the glass, so that it could see the lights of the dam.
+=== en-composting
+People tend to treat a compost heap as a bin that happens to be outdoors, and are then surprised when it behaves like one. A heap is closer to a slow fire. It needs fuel, air and moisture in roughly the right proportions, and when one of them is missing it goes out.
+
+The fuel comes in two kinds. Green material, such as grass cuttings, vegetable peelings and coffee grounds, is rich in nitrogen and rots quickly. Brown material, such as dry leaves, straw and torn cardboard, is mostly carbon and rots slowly. Microbes need both: carbon for energy, nitrogen to build their own bodies. A mixture of about two parts brown to one part green by volume usually works. Too much green and the heap turns slimy and smells of ammonia, because the microbes are throwing away nitrogen they can't use. Too much brown and nothing happens at all.
+
+Air matters because the fast-working bacteria are the ones that breathe oxygen. When a heap is packed down or waterlogged, they die back, and other species take over that manage without it. Those are slower, and their waste products are what people mean when they say compost stinks. Turning the heap with a fork every week or two lets air back in. So does burying a few thick twigs in the middle as you build it.
+
+A heap that is working well gets hot. In the centre of a cubic metre of fresh material, fifty-five or sixty degrees is common within three days, which is enough to kill most weed seeds. A smaller heap loses heat through its sides as fast as it makes it, so it never gets there. That isn't a failure. Cold compost simply takes a year where hot compost takes three months, and the worms prefer it.
+
+The most useful tool is your own hand. Take a fistful from the middle and squeeze. If water runs out, add cardboard. If it crumbles like stale cake, add water. If it holds together and feels like a wrung-out sponge, leave it alone and go indoors.
+=== en-committee-minutes
+Minutes of the Allotment Association committee, 14 May
+
+Present: R. Okonjo (chair), L. Petrossian (treasurer), D. Hale, S. Whitcombe, M. Truscott (minutes). Apologies: J. Lindqvist.
+
+1. Minutes of the last meeting. Agreed, with one correction. Item 4 should say that the hedge will be cut in September, not that it was cut in September.
+
+2. Water. The second standpipe has been leaking since Easter. Mr Hale has tightened it twice and says the thread is worn. A plumber has quoted £140 to replace the tap and £385 to move it nearer to plots 30 to 41, whose holders carry water furthest. Ms Petrossian said the association could afford the larger sum if the new noticeboard waits until next year. Agreed by four votes to none, with one abstention.
+
+3. Plot 17. The holder has not been seen since October and the bindweed has reached plots 16 and 18. The secretary has written twice. Mrs Whitcombe said she had met the holder's daughter, who explained that he has been ill and hopes to return in the summer. The committee agreed not to end the tenancy. Volunteers will clear the boundary strips on the first Saturday in June, and Mrs Whitcombe will ask whether he would like someone to share the plot for a season.
+
+4. Bees. Two members have asked to keep hives beside the railway fence. Mr Truscott is allergic to stings and declared an interest. There was a long discussion. It was agreed to ask the county beekeepers for advice about distance and flight paths and to consult the holders of the nearest twelve plots before deciding.
+
+5. Accounts. The balance is £2,316.40. Nine rents are unpaid, of which six are from people who say they did not receive the letter. The treasurer will send reminders by email as well as by post.
+
+6. Any other business. Mr Hale asked who has the key to the big shed. Nobody knew. The chair has a key that does not fit it.
+
+Next meeting: 11 June, 7.30 p.m., in the small shed.
+=== en-tides
+Why are there two high tides a day and not one? The usual explanation starts well: the Moon's gravity pulls the sea towards it, so water piles up on the side of the Earth that faces the Moon. As the Earth turns, each coast passes through that bulge once a day. So far, that gives one high tide. The trouble is the second bulge, on the far side, where the water seems to be heaped up in exactly the wrong direction.
+
+The way out is to stop thinking of the Earth as fixed. The Moon pulls on the whole planet, not just on the water, and the pull weakens with distance. The near side of the Earth is pulled hardest, the centre somewhat less, and the far side least of all. The Earth as a whole falls towards the Moon at the rate set by its centre. Water on the near side is being pulled more strongly than that, so it runs a little ahead. Water on the far side is being pulled less strongly, so it lags a little behind. Seen from the ground, both look like water moving away from the middle of the Earth. What stretches the ocean is the difference in the pull from one side to the other.
+
+That also explains a fact that puzzles people when they first hear it. The Sun pulls on the Earth far more strongly than the Moon does, about a hundred and eighty times as much, and yet the Sun's tides are less than half the size of the Moon's. The Sun is so far away that its pull hardly changes across the width of our planet, and it is the change that counts. Halve the distance to a body and its tidal effect grows eightfold, while its pull grows only fourfold.
+
+Real coastlines complicate everything. Water can't slide freely round the globe to stay beneath the Moon; continents are in the way, and the oceans slosh in their basins like tea in a carried tray. Some places get one tide a day, some get four, and in a few bays the shape of the sea floor builds a modest swell into a wall of water twelve metres high.
+=== en-chess-review
+"The Quiet Move" is a chess novel by somebody who plainly loves chess, which is both its strength and the reason it took me three attempts to finish.
+
+The story is simple enough. Halina, once the best junior in her country, gave up the game at nineteen and now repairs lifts. When her old coach dies, he leaves her his notebooks and an unfinished game against an opponent he names only as "the dentist". The two men had been playing by post for thirty-one years. Halina decides to finish the game. The dentist, who doesn't know that the coach is dead, keeps sending moves.
+
+There is a wonderful book in that idea, and for about a hundred and fifty pages this is it. The scenes in the lift shafts are superb: you can smell the grease. Halina's way of thinking about machines, patient and slightly suspicious, turns out to be her way of thinking about people, and the author trusts us to notice without being told. The letters are funny. The dentist complains about his knees, his patients and the price of stamps, and you begin to dread the moment when he will find out who has been answering him.
+
+Then the tournament starts. I understand why it is there. Publishers like a tournament. But it brings with it a rival with cold blue eyes, a journalist who asks the questions the reader is supposed to be asking, and forty pages of move-by-move description that even I, who have played badly for most of my life, began to skip. Whenever we leave the postal game, the air goes out of the room.
+
+It recovers. The last chapter, in which nothing happens except that a woman takes a train and rings a doorbell, is as good as anything I have read this year. I only wish the author had believed, as the coach's notebooks keep insisting, that the strongest move on the board is often the one that doesn't threaten anything.
+=== en-tenancy-advice
+My landlord wants to keep my deposit because of a stain on the carpet that was there when I moved in. What can I do?
+
+Start by working out what evidence each of you has. The question a dispute service asks isn't whether there is a stain, but whether the carpet is in worse condition than when you moved in, allowing for ordinary wear. It is the landlord who has to show that. If there was a check-in inventory, find your copy and see what it says about that room. A line such as "carpet: some marking near window" may settle the matter by itself. If the inventory is silent, look for photographs. People often have them without realising: a picture sent to a friend on moving day will carry a date.
+
+Next, write to the landlord or agent. Keep it short and polite. Say that you don't accept the deduction, explain that the mark was present at the start, attach what you have, and ask for the money within fourteen days. Ask them, too, for the evidence they are relying on. Do this by email rather than by phone, so that there is a record of the date and the wording.
+
+If they refuse or don't answer, use the free dispute service run by the scheme that holds your deposit. You don't need a solicitor. Both sides send in their documents, and an adjudicator decides on the papers, normally within about a month. There is no hearing, so anything you leave out won't be considered.
+
+Even if the damage did happen while you lived there, the landlord can't charge you for a brand-new carpet. The adjudicator will look at the age and quality of the old one. If a carpet that should last ten years was already eight years old, the most you could be asked for is a small share of the cost of replacing it.
+
+Finally, check that the deposit was protected in the first place. If it wasn't, you may be able to claim compensation, whatever the state of the carpet.
+=== en-clockmaker
+My grandfather repaired clocks for a living and distrusted all of them. He said a clock was a machine for being wrong at a steady rate, and that the whole of his trade lay in finding out the rate. When a customer complained that a clock lost four minutes a week, he was pleased. When they said it was sometimes fast and sometimes slow, he sighed and cleared a space on the bench.
+
+I spent my Saturdays there from the age of seven. My job was to hold the lamp. Later I was allowed to wash the plates in ammonia and peg out the holes with sharpened sticks, turning each one until it came out clean. He never explained why anything was done. He would do it, slowly, and then hand me the tool, and if I did it wrong he would take the tool back and do it again at exactly the same speed.
+
+What I remember best is how he listened. He would set a movement going on the test stand and walk away to make tea, and from the kitchen, with the kettle on, he would call out that the escapement was out of beat. A clock in beat goes tick, tock, tick, tock. A clock out of beat goes tick-tock, tick-tock, like somebody with a stone in one shoe. I couldn't hear the difference for two years. Then one afternoon I could, and I have never since been able to sit in a room with a crooked clock without getting up to straighten it.
+
+He left the business to nobody, because by then there was no business. But he left me the lamp. It has a dent in the shade where I dropped it in 1979 and a flex that would horrify an electrician. I use it for reading. When I switch it on, I still find that I hold my breath for a moment, waiting to be told which way to tilt it.

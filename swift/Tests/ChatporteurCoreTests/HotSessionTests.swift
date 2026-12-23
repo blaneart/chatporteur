@@ -153,10 +153,10 @@ final class HotSessionTests: XCTestCase {
         guard let a = hot.mtp?.mqa, let b = ref.mtp?.mqa, hot.mtpPosition == ref.mtpPosition else { return }
         let n = hot.mtpPosition * Self.cfg.headDim
         XCTAssertGreaterThan(n, 0)
-        TS.assertClose(TS.read(BufferRef(a.kCache), n), TS.read(BufferRef(b.kCache), n), rtol: 1e-3, atol: 1e-4,
+        TS.assertClose(TS.read(BufferRef(a.rowBuffers[0].buffer), n), TS.read(BufferRef(b.rowBuffers[0].buffer), n), rtol: 1e-3, atol: 1e-4,
                        "\(msg): MTP K cache", file: file, line: line)
-        TS.assertClose(TS.read(BufferRef(a.vCache), hot.mtpPosition * Self.cfg.vHeadDim),
-                       TS.read(BufferRef(b.vCache), hot.mtpPosition * Self.cfg.vHeadDim), rtol: 1e-3, atol: 1e-4,
+        TS.assertClose(TS.read(BufferRef(a.rowBuffers[1].buffer), hot.mtpPosition * Self.cfg.vHeadDim),
+                       TS.read(BufferRef(b.rowBuffers[1].buffer), hot.mtpPosition * Self.cfg.vHeadDim), rtol: 1e-3, atol: 1e-4,
                        "\(msg): MTP V cache", file: file, line: line)
     }
 

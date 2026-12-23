@@ -6,13 +6,19 @@ public struct EngineOptions: Sendable {
     public var maxContext: Int = 32_768
     /// Context caches are sized in multiples of this many tokens (`>= maxContext` allocates everything at load).
     public var contextGrowthStep: Int = 8_192
+    /// Store the main layers' context caches as FP8 rows, the format Mistral runs them with, at about a third of the
+    /// memory (`MistralModelConfig.supportsFP8Cache`; other shapes stay FP32). The MTP layer's cache is always FP32.
+    public var fp8Cache: Bool = true
     /// Scratch rows = widest verify block (anchor + up to 31 PLD drafts). Activation scratch is tiny
     /// (32 x 3072 x 4 B per buffer); GDP rollback for blocks wider than `historyRows` uses snapshot + replay,
     /// so this does not scale the 786 KB-per-row GDP history.
     public var maxBatchRows: Int = 32
-    /// Rows per prefill chunk (resident mode uses up to 32 with Metal 3 simdgroup_matrix prefill;
-    /// NVMe streaming caps at 8 to stay within the cold-expert slab budget).
-    public var prefillChunkRows: Int = 32
+    /// Prompt tokens read per chunk (up to 512), separate from `maxBatchRows` so that a longer chunk doesn't enlarge verify
+    /// blocks. Longer chunks are faster because more tokens share each expert's weights, and give bit-identical results
+    /// (see `MistralEngine.blockRows`). On Nano 512 is only 2% faster than 256, and Stop waits for the chunk to finish.
+    /// Streamed experts cap it at 32 (oQh2) or 8 to stay within the cold-expert slab budget, and so does a `maxBatchRows`
+    /// below 32.
+    public var prefillChunkRows: Int = 256
     /// Verify blocks of up to this many rows roll GDP state back from a per-row history (786 KB/row/layer, CPU
     /// memcpy); wider blocks snapshot the block-start state and replay the accepted prefix on the GPU (exact: same
     /// kernel, inputs and order). 0 = always snapshot + replay: same speed on the 95B and ~200 MB less memory.
@@ -286,9 +292,21 @@ public final class MistralEngine: @unchecked Sendable {
         let qkv: Linear, o: Linear
         let indexer: Indexer?
         let useSparse: Bool
-        let kRows, vRows: ContextRowBuffer
-        var kCache: MTLBuffer { kRows.buffer }
-        var vCache: MTLBuffer { vRows.buffer }
+        let kv: KVRows
+        /// Every context cache of this layer: keys and values, then indexer keys.
+        var rowBuffers: [ContextRowBuffer] {
+            let ix = indexer.map { [$0.keyRows] } ?? []
+            switch kv {
+            case .fp32(let k, let v): return [k, v] + ix
+            case .fp8(let rows): return [rows] + ix
+            }
+        }
+    }
+
+    enum KVRows {
+        case fp32(k: ContextRowBuffer, v: ContextRowBuffer)
+        /// Keys and values in one `FP8Cache.kvRowBytes` row; the layer's indexer keys are FP8 too.
+        case fp8(ContextRowBuffer)
     }
 
     enum Experts {
@@ -336,7 +354,7 @@ public final class MistralEngine: @unchecked Sendable {
         let denseH, moeLogits, moeIds, moeW, moeSlotIds, routedIn, routedRot, moeH, routedOut, routedNormed, sharedH: MTLBuffer
         let partMax, partIdx, partSum, outIdx, outProb, logits: MTLBuffer
         let verifyCand, lmHeadGroups, draftLogits: MTLBuffer
-        let moeGroup, moePart, routerStats: MTLBuffer
+        let moeGroup, moeTiles, moePart, routerStats: MTLBuffer
         let mtpE, mtpCat, mtpX, mtpResid, mtpTmp, mtpOut, mtpPrev, mtpRootPrev: MTLBuffer
         let visionRowMap, mtpVisionRowMap: MTLBuffer
     }
@@ -368,13 +386,24 @@ public final class MistralEngine: @unchecked Sendable {
     let readout: BufferRef
     let mtp: MTPHead?
     let scratch: Scratch
-    /// Scratch rows / widest verify block.
+    /// Widest verify block.
     let maxRows: Int
-    /// Prefill / `forwardArgmax` chunk rows.
+    /// Prefill / `forwardArgmax` chunk rows. May exceed `maxRows`.
     let chunkRows: Int
+    /// Whether the main layers' context caches are FP8 (`EngineOptions.fp8Cache`).
+    public let usesFP8Cache: Bool
+    /// Rows in every activation buffer.
+    let scratchRows: Int
+    /// Prompts are read in whole blocks of this many tokens, one or more per chunk. With resident 2-bit experts, every kernel
+    /// a chunk of whole blocks takes computes a row the same way whatever else is in the chunk, so the chunk size doesn't
+    /// change the results by even a bit.
+    /// The sparse-attention indexer also scores one block at a time: its buffer has a float per row and context token,
+    /// which `MistralModelConfig.kvCacheBytes` counts for 32 rows.
+    public static let blockRows = 32
     let historyRows: Int
     let eps: Float
     let moeTable: MoEGroupTable
+    let moeTiles: MoETileTable
 
     // Per-request kernel & routing selections (set from GenerationOptions by `generateCore`).
     /// Fast multi-row / grouped 2-bit MoE kernels (also used by `forwardArgmax` / `debugTrace`).
@@ -568,11 +597,12 @@ public final class MistralEngine: @unchecked Sendable {
         self.maxRows = max(1, min(32, options.maxBatchRows))
         self.historyRows = max(0, min(options.historyRows, maxRows))
         self.eps = config.rmsNormEps
+        self.usesFP8Cache = options.fp8Cache && config.supportsFP8Cache
         // Snapshots hold a copy of the context caches in RAM. Whatever `maxContext` is, together they may use no more
         // than full slots would at 32k tokens; past that, the least recently used conversation is dropped.
         let gdpFloats = config.gdpOutDim * config.linearKeyHeadDim
             + max(1, config.linearConvKernelDim - 1) * config.gdpConvDim
-        let snapshotBytes = config.kvCacheBytes(maxContext: 32_768, maxRows: 0)
+        let snapshotBytes = config.kvCacheBytes(maxContext: 32_768, maxRows: 0, fp8: usesFP8Cache)
             + config.layerSpecs.filter(\.isLinear).count * gdpFloats * 4 + 32_768 * 8 + maxRows * config.hiddenSize * 4
         self.sessionPool = HotSessionPool(maxSessionSlots: options.sessionSlots,
                                           maxBytes: (max(0, options.sessionSlots) + 1) * snapshotBytes)
@@ -619,8 +649,12 @@ public final class MistralEngine: @unchecked Sendable {
         }
         self.streamer = streamer
         let allOqh2 = streamer.map { !$0.manifest.layers.isEmpty && $0.manifest.layers.values.allSatisfy { $0.mode == "oqh2" } } ?? false
-        let streamerChunkCap = (streamer == nil || allOqh2) ? 32 : 8
-        self.chunkRows = max(1, min(streamerChunkCap, options.prefillChunkRows, maxRows))
+        // The grouped oQh2 kernels take 1,024 slots, i.e. 102 rows of 10 experts.
+        let resident = w.tensorNames.contains { $0.hasSuffix(".w1.rscale") } ? 1_024 / max(1, config.numExpertsPerTok) : 512
+        let chunkCap = streamer == nil ? resident : (allOqh2 ? 32 : 8)
+        let rows = max(1, min(chunkCap, options.prefillChunkRows, maxRows < Self.blockRows ? maxRows : .max))
+        self.chunkRows = rows > Self.blockRows ? rows / Self.blockRows * Self.blockRows : rows
+        self.scratchRows = max(maxRows, chunkRows)
         let useSharedCold = options.sharedColdSlab && allOqh2
         let coldSlots: Int
         if let cs = options.coldSlots {
@@ -651,7 +685,8 @@ public final class MistralEngine: @unchecked Sendable {
                 return acc + shape.reduce(1, *) * dt.byteSize
             }
             let willLoadMTP = options.loadMTP && config.mtp != nil && w.has("mtp.eagle_linear.weight")
-            let kvBytes = config.kvCacheBytes(maxContext: maxCtx, includeMTP: willLoadMTP, maxRows: maxRows)
+            let kvBytes = config.kvCacheBytes(maxContext: maxCtx, includeMTP: willLoadMTP, maxRows: maxRows,
+                                              fp8: usesFP8Cache)
             let headroom = PackedExperts.headroomBytes(forKVCacheBytes: kvBytes)
             guard let plan = PackedExperts.feasiblePerLayerHotSlots(
                 ramBudgetGB: budget, config: config, manifest: st.manifest,
@@ -680,7 +715,8 @@ public final class MistralEngine: @unchecked Sendable {
         self.plannedHotSlots = streamer == nil ? 0 : avgHotSlots
         self.plannedColdSlots = streamer == nil ? 0 : coldSlots
 
-        func mqa(_ p: String, hasIndexer: Bool, sparse: Bool, topK: Int?, heads: Int, dim: Int, ieps: Float) throws -> MQALayer {
+        func mqa(_ p: String, hasIndexer: Bool, sparse: Bool, topK: Int?, heads: Int, dim: Int, ieps: Float,
+                 fp8: Bool) throws -> MQALayer {
             var ix: Indexer?
             if hasIndexer, let k = topK {
                 let q = "\(p).self_attn.indexer"
@@ -692,15 +728,19 @@ public final class MistralEngine: @unchecked Sendable {
                              wk: hasFused ? nil : try lin("\(q).wk"),
                              wProj: hasFused ? nil : try lin("\(q).weights_proj"),
                              heads: heads, dim: dim, topK: k, eps: ieps,
-                             keyRows: try ContextRowBuffer(context: ctx, rows: startRows, rowFloats: dim,
+                             keyRows: try ContextRowBuffer(context: ctx, rows: startRows,
+                                                           rowBytes: fp8 ? FP8Cache.indexerRowBytes : dim * 4,
                                                            label: "\(p).indexer.kcache"))
             }
             return MQALayer(qkv: try lin("\(p).self_attn.qkv_proj"), o: try lin("\(p).self_attn.o_proj"), indexer: ix,
                             useSparse: sparse,
-                            kRows: try ContextRowBuffer(context: ctx, rows: startRows, rowFloats: config.headDim,
-                                                        label: "\(p).kcache"),
-                            vRows: try ContextRowBuffer(context: ctx, rows: startRows, rowFloats: config.vHeadDim,
-                                                        label: "\(p).vcache"))
+                            kv: fp8
+                                ? .fp8(try ContextRowBuffer(context: ctx, rows: startRows, rowBytes: FP8Cache.kvRowBytes,
+                                                            label: "\(p).kvcache"))
+                                : .fp32(k: try ContextRowBuffer(context: ctx, rows: startRows, rowBytes: config.headDim * 4,
+                                                                label: "\(p).kcache"),
+                                        v: try ContextRowBuffer(context: ctx, rows: startRows, rowBytes: config.vHeadDim * 4,
+                                                                label: "\(p).vcache")))
         }
 
         func moe(_ p: String, layerIdx: Int?, wideShortcut: Bool) throws -> MoELayer {
@@ -785,7 +825,8 @@ public final class MistralEngine: @unchecked Sendable {
                                wideDB: try zeros(maxRows * config.gdpDecayBetaDim, "\(p).gdp_wide_db"))
             } else {
                 mq = try mqa(p, hasIndexer: spec.hasIndexer, sparse: spec.useSparse, topK: config.indexTopk,
-                             heads: config.indexNHeads, dim: config.indexHeadDim, ieps: config.indexerNormEps)
+                             heads: config.indexNHeads, dim: config.indexHeadDim, ieps: config.indexerNormEps,
+                             fp8: usesFP8Cache)
             }
             var dense: (Linear, Linear)?
             var mo: MoELayer?
@@ -811,18 +852,20 @@ public final class MistralEngine: @unchecked Sendable {
                           inputNorm: try f32("\(lp).input_layernorm.weight"),
                           postNorm: try f32("\(lp).post_attention_layernorm.weight"),
                           mqa: try mqa(lp, hasIndexer: m.dsaTopK != nil, sparse: m.dsaTopK != nil, topK: m.dsaTopK,
-                                       heads: m.dsaHeads, dim: m.dsaHeadDim, ieps: m.dsaNormEps),
+                                       heads: m.dsaHeads, dim: m.dsaHeadDim, ieps: m.dsaNormEps, fp8: false),
                           moe: try moe(lp, layerIdx: nil, wideShortcut: false), shortcut: m.shortcutMoE,
                           depth: max(1, min(m.depth, maxRows - 1)))
         } else {
             mtp = nil
         }
         self.sessionChecksumBase = Self.computeSessionChecksumBase(config: config, weightsID: weightsID,
-                                                                   hasMTP: mtp != nil, layerCount: layers.count)
+                                                                   hasMTP: mtp != nil, layerCount: layers.count,
+                                                                   fp8Cache: usesFP8Cache)
 
         // Scratch
-        let R = maxRows
+        let R = scratchRows
         let kTop = config.numExpertsPerTok
+        let groupRows = min(R, 1_024 / max(1, kTop))   // the grouped expert kernels take 1,024 slots
         let maxIdxTop = max(config.indexTopk ?? 1, config.mtp?.dsaTopK ?? 1)
         let idxQ = max(config.indexNHeads * config.indexHeadDim, (config.mtp?.dsaHeads ?? 1) * (config.mtp?.dsaHeadDim ?? 1))
         let bitsList = [4, 6, 8]
@@ -847,7 +890,7 @@ public final class MistralEngine: @unchecked Sendable {
             mqaSplitL: try b(mqaSplitCap, "mqaSplitL"),
             idxNormed: try b(R * D, "idxNormed"), idxQ: try b(R * idxQ, "idxQ"),
             idxW: try b(R * max(8, config.indexNHeads, config.mtp?.dsaHeads ?? 8), "idxW"),
-            idxScores: try b(R * maxCtx, "idxScores"), sel: try b(R * maxIdxTop, "sel"),
+            idxScores: try b(min(R, Self.blockRows) * maxCtx, "idxScores"), sel: try b(R * maxIdxTop, "sel"),
             denseH: try b(R * max(config.intermediateSize, 1), "denseH"), moeLogits: try b(R * config.nRoutedExperts, "moeLogits"),
             moeIds: try b(R * kTop, "moeIds"), moeW: try b(R * kTop, "moeW"), moeSlotIds: try b(R * kTop, "moeSlots"),
             routedIn: try b(R * config.moeLatentSize, "routedIn"), routedRot: try b(R * config.moeLatentSize, "routedRot"),
@@ -857,14 +900,16 @@ public final class MistralEngine: @unchecked Sendable {
             partMax: try b(partsN, "pmax"), partIdx: try b(partsN, "pidx"), partSum: try b(partsN, "psum"),
             outIdx: try b(2 * R, "outIdx"), outProb: try b(2 * R, "outProb"), logits: try b(config.vocabSize, "logits"),
             verifyCand: try b(8 * 4096, "verifyCand"), lmHeadGroups: try b(128, "lmHeadGroups"), draftLogits: try b(R, "draftLogits"),
-            moeGroup: try b(MoEGroupTable.byteCount(maxSlots: R * kTop, maxTok: R) / 4 + 1, "moeGroup"),
+            moeGroup: try b(MoEGroupTable.byteCount(maxSlots: groupRows * kTop, maxTok: groupRows) / 4 + 1, "moeGroup"),
+            moeTiles: try b(MoETileTable.byteCount(maxSlots: R * kTop) / 4, "moeTiles"),
             moePart: try b(R * kTop * config.moeLatentSize, "moePart"),
             routerStats: try zeros(max(1, config.numHiddenLayers) * 192, "routerStats"),
             mtpE: try b(R * D, "mtpE"), mtpCat: try b(R * 2 * D, "mtpCat"), mtpX: try b(R * D, "mtpX"),
             mtpResid: try b(R * D, "mtpResid"), mtpTmp: try b(R * D, "mtpTmp"), mtpOut: try b(R * D, "mtpOut"),
             mtpPrev: try b(D, "mtpPrev"), mtpRootPrev: try b(D, "mtpRootPrev"),
             visionRowMap: try b(R, "visionRowMap"), mtpVisionRowMap: try b(R, "mtpVisionRowMap"))
-        moeTable = MoEGroupTable.carve(scratch.moeGroup, maxSlots: R * kTop, maxTok: R)
+        moeTable = MoEGroupTable.carve(scratch.moeGroup, maxSlots: groupRows * kTop, maxTok: groupRows)
+        moeTiles = MoETileTable.carve(scratch.moeTiles, maxSlots: R * kTop)
         if let st = weights as? SafetensorsWeightStore {
             visionEncoder = PixtralVisionEncoder(config: config, source: .safetensors(st.reader), context: ctx)
         } else {
@@ -1225,7 +1270,7 @@ public final class MistralEngine: @unchecked Sendable {
         lockEngine(); defer { generationLock.unlock() }
         let oldKey = currentLoRAKey
         if let adapter {
-            let needed = maxRows * max(1, adapter.maxRank) * 4
+            let needed = scratchRows * max(1, adapter.maxRank) * 4
             if loraMidBuf == nil || loraMidBuf!.length < needed {
                 loraMidBuf = try context.makeBuffer(length: needed, label: "lora.mid")
             }
@@ -1336,9 +1381,7 @@ public final class MistralEngine: @unchecked Sendable {
         // Buffers are never smaller than `contextCapacity`, even if an allocation fails part-way.
         contextCapacity = min(contextCapacity, rows)
         for a in layers.compactMap(\.mqa) + (mtp.map { [$0.mqa] } ?? []) {
-            try a.kRows.resize(context: context, rows: rows)
-            try a.vRows.resize(context: context, rows: rows)
-            try a.indexer?.keyRows.resize(context: context, rows: rows)
+            for b in a.rowBuffers { try b.resize(context: context, rows: rows) }
         }
         contextCapacity = rows
     }
@@ -1498,10 +1541,8 @@ public final class MistralEngine: @unchecked Sendable {
         let c = config
         var out: [SnapshotBufferEntry] = []
         func kv(_ a: MQALayer, _ n: Int, isMTP: Bool) {
-            out.append(SnapshotBufferEntry(buf: a.kCache, bytes: n * c.headDim * 4, rowBytes: c.headDim * 4, isMTP: isMTP))
-            out.append(SnapshotBufferEntry(buf: a.vCache, bytes: n * c.vHeadDim * 4, rowBytes: c.vHeadDim * 4, isMTP: isMTP))
-            if let ix = a.indexer {
-                out.append(SnapshotBufferEntry(buf: ix.keyCache, bytes: n * ix.dim * 4, rowBytes: ix.dim * 4, isMTP: isMTP))
+            for b in a.rowBuffers {
+                out.append(SnapshotBufferEntry(buf: b.buffer, bytes: n * b.rowBytes, rowBytes: b.rowBytes, isMTP: isMTP))
             }
         }
         for l in layers {
@@ -1593,7 +1634,7 @@ public final class MistralEngine: @unchecked Sendable {
     /// Whether this engine can hold a snapshot. Another one with the same weights may use larger batches or contexts.
     private func canRestore(_ s: SessionSnapshot) -> Bool {
         guard s.tokens.count < options.maxContext, s.mtpPosition <= s.tokens.count,
-              s.pendingMTPRows <= maxRows, !s.mtpAligned || mtp != nil else { return false }
+              s.pendingMTPRows <= scratchRows, !s.mtpAligned || mtp != nil else { return false }
         let layout = snapshotLayout(rows: s.tokens.count, mtpRows: s.mtpPosition, pendingRows: s.pendingMTPRows)
         return layout.count == s.pagedBlobs.count && zip(layout, s.pagedBlobs).allSatisfy { $0.0.bytes == $0.1.byteCount }
     }
@@ -1684,11 +1725,14 @@ public final class MistralEngine: @unchecked Sendable {
     }
 
     private static func computeSessionChecksumBase(config: MistralModelConfig, weightsID: String, hasMTP: Bool,
-                                                   layerCount: Int) -> UInt64 {
+                                                   layerCount: Int, fp8Cache: Bool) -> UInt64 {
         let enc = JSONEncoder()
         enc.outputFormatting = .sortedKeys
         let cfg = (try? enc.encode(config)) ?? Data()
-        return SessionFile.fnv1a(Array(cfg) + Array("|weights=\(weightsID)|mtp=\(hasMTP)|layers=\(layerCount)|profile=".utf8))
+        // Saved rows are only valid for the cache format they were written in.
+        let cache = fp8Cache ? "|cache=fp8-e4m3-128" : ""
+        return SessionFile.fnv1a(Array(cfg)
+            + Array("|weights=\(weightsID)|mtp=\(hasMTP)|layers=\(layerCount)\(cache)|profile=".utf8))
     }
 
     /// FNV-1a of the model config + learned weights + MTP presence + layer count + `PrefixStateProfile`.
@@ -2304,19 +2348,10 @@ public final class MistralEngine: @unchecked Sendable {
     func encodePendingMQATreeCopy(_ s: GPUSession) throws {
         guard let copy = pendingMQATreeCopy else { return }
         pendingMQATreeCopy = nil
-        let HD = config.headDim, VD = config.vHeadDim
         for l in layers {
-            guard let a = l.mqa else { continue }
-            try s.ke.copyRows(src: ref(a.kCache, floats: (copy.base + copy.srcOff) * HD),
-                              dst: ref(a.kCache, floats: (copy.base + 1) * HD),
-                              rows: copy.count, cols: HD, srcStride: HD, dstStride: HD)
-            try s.ke.copyRows(src: ref(a.vCache, floats: (copy.base + copy.srcOff) * VD),
-                              dst: ref(a.vCache, floats: (copy.base + 1) * VD),
-                              rows: copy.count, cols: VD, srcStride: VD, dstStride: VD)
-            if let ix = a.indexer {
-                try s.ke.copyRows(src: ref(ix.keyCache, floats: (copy.base + copy.srcOff) * ix.dim),
-                                  dst: ref(ix.keyCache, floats: (copy.base + 1) * ix.dim),
-                                  rows: copy.count, cols: ix.dim, srcStride: ix.dim, dstStride: ix.dim)
+            for b in l.mqa?.rowBuffers ?? [] {
+                try s.ke.fp8CopyRows(src: b.row(copy.base + copy.srcOff), dst: b.row(copy.base + 1),
+                                     rows: copy.count, rowBytes: b.rowBytes)
             }
         }
     }
@@ -2387,10 +2422,17 @@ public final class MistralEngine: @unchecked Sendable {
             try encodeLoRA(s.ke, .mqaK(layerIdx), x: x, out: ref(sc.mqaQKV), rows: T, outStride: QS, outOffset: c.mqaQSize)
             try encodeLoRA(s.ke, .mqaV(layerIdx), x: x, out: ref(sc.mqaQKV), rows: T, outStride: QS, outOffset: c.mqaQSize + c.numKeyValueHeads * HD)
         }
-        try s.ke.copyRows(src: ref(sc.mqaQKV, floats: c.mqaQSize), dst: ref(a.kCache, floats: base * HD), rows: T, cols: HD,
-                          srcStride: QS, dstStride: HD)
-        try s.ke.copyRows(src: ref(sc.mqaQKV, floats: c.mqaQSize + HD), dst: ref(a.vCache, floats: base * VD), rows: T,
-                          cols: VD, srcStride: QS, dstStride: VD)
+        let newK = ref(sc.mqaQKV, floats: c.mqaQSize), newV = ref(sc.mqaQKV, floats: c.mqaQSize + HD)
+        let fp8: Bool
+        switch a.kv {
+        case .fp32(let k, let v):
+            fp8 = false
+            try s.ke.copyRows(src: newK, dst: k.row(base), rows: T, cols: HD, srcStride: QS, dstStride: HD)
+            try s.ke.copyRows(src: newV, dst: v.row(base), rows: T, cols: VD, srcStride: QS, dstStride: VD)
+        case .fp8(let rows):
+            fp8 = true
+            try s.ke.fp8KVWrite(k: newK, v: newV, cache: rows.row(base), rows: T, srcStride: QS)
+        }
         var nSel = 0
         if let ix = a.indexer {
             let D = c.hiddenSize
@@ -2400,48 +2442,60 @@ public final class MistralEngine: @unchecked Sendable {
             if needScores {
                 try s.ke.layerNorm(x: x, weight: ix.qNormW, bias: ix.qNormB, out: ref(sc.idxNormed), rows: T, dim: D, eps: ix.eps)
                 try ix.wqB.encode(s.ke, x: ref(sc.idxNormed), out: ref(sc.idxQ), rows: T)
+                // Mistral's FP8 indexer rounds its queries as well as its keys.
+                if fp8 { try s.ke.fp8RoundInPlace(x: ref(sc.idxQ), count: T * ix.heads * ix.dim) }
+            }
+            func writeKeys(stride: Int) throws {
+                if fp8 {
+                    try s.ke.fp8IndexerKeyWrite(x: ref(sc.idxNormed), norm: (ix.kNormW, ix.kNormB, ix.eps),
+                                                cache: ix.keyRows.row(base), rows: T, srcStride: stride)
+                } else {
+                    try s.ke.layerNorm(x: ref(sc.idxNormed), weight: ix.kNormW, bias: ix.kNormB, out: ix.keyRows.row(base),
+                                       rows: T, dim: ix.dim, eps: ix.eps, inStride: stride, outStride: ix.dim)
+                }
             }
             if let fused = ix.wkWProj {
                 let fuseDim = ix.dim + ix.heads
                 try fused.encode(s.ke, x: x, out: ref(sc.idxNormed), rows: T, outStride: fuseDim)
-                try s.ke.layerNorm(x: ref(sc.idxNormed), weight: ix.kNormW, bias: ix.kNormB,
-                                   out: ref(ix.keyCache, floats: base * ix.dim),
-                                   rows: T, dim: ix.dim, eps: ix.eps, inStride: fuseDim, outStride: ix.dim)
+                try writeKeys(stride: fuseDim)
                 if needScores {
                     try s.ke.copyRows(src: ref(sc.idxNormed, floats: ix.dim), dst: ref(sc.idxW),
                                       rows: T, cols: ix.heads, srcStride: fuseDim, dstStride: ix.heads)
                 }
             } else {
                 try ix.wk!.encode(s.ke, x: x, out: ref(sc.idxNormed), rows: T, outStride: ix.dim)
-                try s.ke.layerNorm(x: ref(sc.idxNormed), weight: ix.kNormW, bias: ix.kNormB,
-                                   out: ref(ix.keyCache, floats: base * ix.dim),
-                                   rows: T, dim: ix.dim, eps: ix.eps, inStride: ix.dim, outStride: ix.dim)
+                try writeKeys(stride: ix.dim)
                 if needScores {
                     try ix.wProj!.encode(s.ke, x: x, out: ref(sc.idxW), rows: T)
                 }
             }
             if needScores {
                 let ws = 1 / (Float(ix.dim).squareRoot() * Float(ix.heads).squareRoot())
-                let idxParams = IndexerParams(nHeads: UInt32(ix.heads), headDim: UInt32(ix.dim),
-                                              kvLen: UInt32(kvLen), qLen: UInt32(T), kvStride: UInt32(ix.dim),
-                                              qStride: UInt32(ix.heads * ix.dim), wStride: UInt32(ix.heads),
-                                              wScale: ws, treeSplit: UInt32(treeSplit))
-                if fastMoEKernel && ix.dim == 128 && T >= 8 {
-                    try s.ke.indexerScoresTiled(q: ref(sc.idxQ), keys: ref(ix.keyCache), weights: ref(sc.idxW),
-                                                out: ref(sc.idxScores), params: idxParams)
-                } else if fastMoEKernel && ix.dim == 128 && T >= 1 && T < 8 {
-                    try s.ke.indexerScoresSmallT(q: ref(sc.idxQ), keys: ref(ix.keyCache), weights: ref(sc.idxW),
-                                                 out: ref(sc.idxScores), params: idxParams)
-                } else {
-                    try s.ke.indexerScores(q: ref(sc.idxQ), keys: ref(ix.keyCache), weights: ref(sc.idxW),
-                                           out: ref(sc.idxScores), params: idxParams)
-                }
-                if fastMoEKernel {
-                    try s.ke.indexerTopKRadix(scores: ref(sc.idxScores), outSel: ref(sc.sel), rows: T, kvLen: kvLen, topK: ix.topK)
-                } else {
-                    try s.sync()
-                    selectTopK(scores: sc.idxScores.contents().assumingMemoryBound(to: Float.self), rows: T, kvLen: kvLen,
-                               k: ix.topK, out: sc.sel.contents().assumingMemoryBound(to: Int32.self))
+                // Each block sees the keys up to its own last row. Later ones are masked for it anyway.
+                for r0 in stride(from: 0, to: T, by: Self.blockRows) {
+                    let n = min(Self.blockRows, T - r0), seen = base + r0 + n
+                    let q = ref(sc.idxQ, floats: r0 * ix.heads * ix.dim), w = ref(sc.idxW, floats: r0 * ix.heads)
+                    let sel = ref(sc.sel, floats: r0 * ix.topK)
+                    let idxParams = IndexerParams(nHeads: UInt32(ix.heads), headDim: UInt32(ix.dim),
+                                                  kvLen: UInt32(seen), qLen: UInt32(n), kvStride: UInt32(ix.dim),
+                                                  qStride: UInt32(ix.heads * ix.dim), wStride: UInt32(ix.heads),
+                                                  wScale: ws, treeSplit: UInt32(treeSplit))
+                    let keys = ref(ix.keyCache), scores = ref(sc.idxScores)
+                    switch (fastMoEKernel && ix.dim == 128, n >= 8, fp8) {
+                    case (true, true, false): try s.ke.indexerScoresTiled(q: q, keys: keys, weights: w, out: scores, params: idxParams)
+                    case (true, true, true): try s.ke.fp8IndexerScoresTiled(q: q, keys: keys, weights: w, out: scores, params: idxParams)
+                    case (true, false, false): try s.ke.indexerScoresSmallT(q: q, keys: keys, weights: w, out: scores, params: idxParams)
+                    case (true, false, true): try s.ke.fp8IndexerScoresSmallT(q: q, keys: keys, weights: w, out: scores, params: idxParams)
+                    case (false, _, false): try s.ke.indexerScores(q: q, keys: keys, weights: w, out: scores, params: idxParams)
+                    case (false, _, true): try s.ke.fp8IndexerScores(q: q, keys: keys, weights: w, out: scores, params: idxParams)
+                    }
+                    if fastMoEKernel {
+                        try s.ke.indexerTopKRadix(scores: ref(sc.idxScores), outSel: sel, rows: n, kvLen: seen, topK: ix.topK)
+                    } else {
+                        try s.sync()
+                        selectTopK(scores: sc.idxScores.contents().assumingMemoryBound(to: Float.self), rows: n, kvLen: seen,
+                                   k: ix.topK, out: sel.pointer(as: Int32.self))
+                    }
                 }
                 nSel = ix.topK
                 sharedSel = nSel
@@ -2458,20 +2512,36 @@ public final class MistralEngine: @unchecked Sendable {
                                     nSel: UInt32(nSel), scale: 1 / Float(HD).squareRoot(), qStride: UInt32(QS),
                                     outStride: UInt32(H * VD), kvStride: UInt32(HD), treeSplit: UInt32(onlyLast ? 0 : treeSplit))
         let activeKeys = nSel > 0 ? nSel : kvLen
+        let selected = nSel > 0 ? ref(sc.sel) : nil, attn = ref(sc.mqaAttn)
         if fastMoEKernel && H % 16 == 0 && HD == 256 && VD == 256 && sdpaRows >= 4 {
-            try s.ke.mqaSDPASimdgroup(q: sdpaQ, keys: ref(a.kCache), values: ref(a.vCache),
-                                      selected: nSel > 0 ? ref(sc.sel) : nil, out: ref(sc.mqaAttn), params: sdpaParams)
+            switch a.kv {
+            case .fp32(let k, let v):
+                try s.ke.mqaSDPASimdgroup(q: sdpaQ, keys: k.row(0), values: v.row(0), selected: selected, out: attn, params: sdpaParams)
+            case .fp8(let rows):
+                try s.ke.fp8MQASDPASimdgroup(q: sdpaQ, cache: rows.row(0), selected: selected, out: attn, params: sdpaParams)
+            }
         } else if fastMoEKernel && H % 16 == 0 && HD == 256 && VD == 256 && sdpaRows < 4 && activeKeys >= 128 {
             let baseTGs = sdpaRows * (H / 16)
             let maxSplits = min(16, max(1, (activeKeys + 63) / 64))
             let nSplits = min(maxSplits, max(1, (40 + baseTGs - 1) / baseTGs))
-            try s.ke.mqaSDPASimdgroupSplitK(q: sdpaQ, keys: ref(a.kCache), values: ref(a.vCache),
-                                            selected: nSel > 0 ? ref(sc.sel) : nil,
-                                            partO: ref(sc.mqaSplitO), partM: ref(sc.mqaSplitM), partL: ref(sc.mqaSplitL),
-                                            out: ref(sc.mqaAttn), params: sdpaParams, nSplits: nSplits)
+            let partO = ref(sc.mqaSplitO), partM = ref(sc.mqaSplitM), partL = ref(sc.mqaSplitL)
+            switch a.kv {
+            case .fp32(let k, let v):
+                try s.ke.mqaSDPASimdgroupSplitK(q: sdpaQ, keys: k.row(0), values: v.row(0), selected: selected,
+                                                partO: partO, partM: partM, partL: partL, out: attn, params: sdpaParams,
+                                                nSplits: nSplits)
+            case .fp8(let rows):
+                try s.ke.fp8MQASDPASimdgroupSplitK(q: sdpaQ, cache: rows.row(0), selected: selected,
+                                                   partO: partO, partM: partM, partL: partL, out: attn, params: sdpaParams,
+                                                   nSplits: nSplits)
+            }
         } else {
-            try s.ke.mqaSDPA(q: sdpaQ, keys: ref(a.kCache), values: ref(a.vCache),
-                             selected: nSel > 0 ? ref(sc.sel) : nil, out: ref(sc.mqaAttn), params: sdpaParams)
+            switch a.kv {
+            case .fp32(let k, let v):
+                try s.ke.mqaSDPA(q: sdpaQ, keys: k.row(0), values: v.row(0), selected: selected, out: attn, params: sdpaParams)
+            case .fp8(let rows):
+                try s.ke.fp8MQASDPA(q: sdpaQ, cache: rows.row(0), selected: selected, out: attn, params: sdpaParams)
+            }
         }
         let oOut = onlyLast ? out.advanced(byBytes: (T - 1) * c.hiddenSize * 4) : out
         try a.o.encode(s.ke, x: ref(sc.mqaAttn), out: oOut, rows: sdpaRows)
@@ -2573,6 +2643,16 @@ public final class MistralEngine: @unchecked Sendable {
         func fastExperts(n: Int, x: BufferRef, idx: BufferRef, sco: BufferRef, h: BufferRef, part: BufferRef,
                          w1: (BufferRef, BufferRef, BufferRef), w2: (BufferRef, BufferRef, BufferRef),
                          s1: (Int, Int), s2: (Int, Int)) throws {
+            if n >= Self.blockRows {
+                // Streamed experts are numbered by slab slot, which can exceed the number of experts.
+                try s.ke.moeExpertTiles(indices: idx, scores: sco, table: moeTiles, nSlots: n * K, experts: 1_024,
+                                        latentDim: L, hiddenDim: I)
+                try s.ke.affine2Tiles(w1: true, x: x, weight: w1.0, scales: w1.1, biases: w1.2, out: h, inDim: L, outDim: I,
+                                      topK: K, limit: lim, wStride: s1.0, sStride: s1.1, table: moeTiles)
+                try s.ke.affine2Tiles(w1: false, x: h, weight: w2.0, scales: w2.1, biases: w2.2, out: part, inDim: I, outDim: L,
+                                      topK: K, limit: 0, wStride: s2.0, sStride: s2.1, table: moeTiles)
+                return
+            }
             var table: MoEGroupTable?
             if n > 1 {
                 try s.ke.moeExpertGroup(indices: idx, scores: sco, table: moeTable, nSlots: n * K, nTok: n)
@@ -3063,6 +3143,13 @@ public final class MistralEngine: @unchecked Sendable {
         pendingMQATreeCopy = (bs == ts && k > 0) ? (base: savedBase, srcOff: ts, count: k) : nil
     }
 
+    /// End of the prompt chunk that starts at `start`: whole blocks if one fits before `limit`, else what is left of this one.
+    func chunkEnd(from start: Int, limit: Int, chunk: Int) -> Int {
+        let block = min(chunk, Self.blockRows)
+        guard start % block == 0, start + block <= limit else { return min(limit, (start / block + 1) * block) }
+        return min((start / chunk + 1) * chunk, limit / block * block)
+    }
+
     // MARK: Public compute API
 
     /// Run the trunk over `tokens` (appended to the current state) and return greedy argmax per row.
@@ -3071,7 +3158,7 @@ public final class MistralEngine: @unchecked Sendable {
         var out: [Int] = []
         var i = 0
         while i < tokens.count {
-            let chunk = Array(tokens[i..<min(tokens.count, i + chunkRows)]).map { Int32($0) }
+            let chunk = tokens[i..<chunkEnd(from: i, limit: tokens.count, chunk: chunkRows)].map { Int32($0) }
             writeTokens(chunk, to: scratch.tokens)
             let s = try makeSession()
             try encodeForward(s, rows: chunk.count, capture: false)
@@ -3085,7 +3172,7 @@ public final class MistralEngine: @unchecked Sendable {
         return out
     }
 
-    /// Diagnostic forward from an empty state. For the final `T <= chunkRows` prompt rows returns `embed [T, D]`,
+    /// Diagnostic forward from an empty state. For the final `T <= blockRows` prompt rows returns `embed [T, D]`,
     /// `layerN [T, S, D]` (wide-residual streams after every block), `hidden [T, D]` and the last row's FP32
     /// `logits [V]`. Earlier rows are prefilled normally. Leaves the engine reset.
     public func debugTrace(tokens: [Int]) throws -> [(name: String, values: [Float])] {
@@ -3093,11 +3180,12 @@ public final class MistralEngine: @unchecked Sendable {
         guard !tokens.isEmpty else { throw MetalError.unsupported("debugTrace needs at least one token") }
         reset()
         defer { reset() }
-        // Prefill everything but the final chunk normally; trace the final (<= chunkRows) chunk.
-        let lastStart = (tokens.count - 1) / chunkRows * chunkRows
+        // Prefill everything but the final block normally; trace that one.
+        let block = min(chunkRows, Self.blockRows)
+        let lastStart = (tokens.count - 1) / block * block
         var i = 0
         while i < lastStart {
-            let chunk = tokens[i..<(i + chunkRows)].map { Int32($0) }
+            let chunk = tokens[i..<chunkEnd(from: i, limit: lastStart, chunk: chunkRows)].map { Int32($0) }
             writeTokens(chunk, to: scratch.tokens)
             let s = try makeSession()
             try encodeForward(s, rows: chunk.count, capture: false)
@@ -3156,7 +3244,7 @@ public final class MistralEngine: @unchecked Sendable {
         defer { promptExpertFloor = 0 }
         var i = 0
         while i < evalStart {
-            let end = min(evalStart, i + chunkRows)
+            let end = chunkEnd(from: i, limit: evalStart, chunk: chunkRows)
             writeTokens(tokens[i..<end].map(Int32.init), to: scratch.tokens)
             let s = try makeSession()
             try encodeForward(s, rows: end - i, capture: false)
@@ -3209,7 +3297,7 @@ public final class MistralEngine: @unchecked Sendable {
         // Prefill prompt
         var i = 0
         while i < prompt.count {
-            let end = min(prompt.count, i + chunkRows)
+            let end = chunkEnd(from: i, limit: prompt.count, chunk: chunkRows)
             writeTokens(prompt[i..<end].map(Int32.init), to: scratch.tokens)
             let s = try makeSession()
             try encodeForward(s, rows: end - i, capture: false)
@@ -3283,7 +3371,7 @@ public final class MistralEngine: @unchecked Sendable {
         let preLen = max(1, prompt.count - T)
         var i = 0
         while i < preLen {
-            let end = min(preLen, i + chunkRows)
+            let end = chunkEnd(from: i, limit: preLen, chunk: chunkRows)
             writeTokens(prompt[i..<end].map(Int32.init), to: scratch.tokens)
             let s = try makeSession()
             try encodeForward(s, rows: end - i, capture: false)
@@ -3903,7 +3991,7 @@ public final class MistralEngine: @unchecked Sendable {
             fedRows = n
         }
 
-        // ---- prefill (interior chunks up to `chunkRows`, while keeping the rewind snapshot aligned at 8-token
+        // ---- prefill (whole blocks in chunks of up to `chunkRows`, while keeping the rewind snapshot aligned at 8-token
         // granularity so Retry / edited history re-prefills at most 8 tokens)
         var first = 0
         var lastFeedRows = 0
@@ -3980,12 +4068,10 @@ public final class MistralEngine: @unchecked Sendable {
                         ?? resumedSnapshot
                 }
             }
-            var end = min(prompt.count, (i / prefillStep + 1) * prefillStep)
-            if o.usePrefixCache && i < lastStart && end > lastStart { end = lastStart }
+            var limit = o.usePrefixCache && i < lastStart ? lastStart : prompt.count
             while cpIdx < checkpointTargets.count && checkpointTargets[cpIdx] <= i { cpIdx += 1 }
-            if o.usePrefixCache && cpIdx < checkpointTargets.count && end > checkpointTargets[cpIdx] {
-                end = checkpointTargets[cpIdx]
-            }
+            if o.usePrefixCache && cpIdx < checkpointTargets.count { limit = min(limit, checkpointTargets[cpIdx]) }
+            let end = chunkEnd(from: i, limit: limit, chunk: prefillStep)
             let isCheckpointEnd = o.usePrefixCache && cpIdx < checkpointTargets.count && end == checkpointTargets[cpIdx]
             let chunk = prompt[i..<end].map { Int32($0) }
             let isLast = end == prompt.count

@@ -575,10 +575,12 @@ public final class AppState {
                 systemMemoryGiB: Double = MemorySampler.systemTotalGiB,
                 gpuSafeBudgetGiB: Double = MemorySampler.gpuSafeBudgetGiB,
                 diskSessionCacheDirectory: URL = DiskSessionStore.defaultDirectory,
+                packedRoot: URL? = nil,
                 backendFactory: @escaping @MainActor () -> any InferenceBackend = AppState.defaultBackend) {
         self.systemMemoryGiB = systemMemoryGiB
         self.gpuSafeBudgetGiB = gpuSafeBudgetGiB
         self.diskSessionCacheDirectory = diskSessionCacheDirectory
+        self.packedRoot = packedRoot ?? AppStoragePaths.root
         self.downloads = downloads ?? ModelDownloads()
         self.adapters = adapters ?? AdapterDownloads()
         self.store = store
@@ -1457,15 +1459,15 @@ public final class AppState {
         return nil
     }
 
-    /// Estimated FP32 KV + DSA-indexer cache bytes once a conversation fills the configured `maxContext`.
+    /// Estimated KV + DSA-indexer cache bytes once a conversation fills the configured `maxContext`.
     /// The engine starts with 8k tokens and grows on demand.
     public var estimatedKVCacheBytes: Int {
         if let e = attachedEngine?.engine {
-            return e.config.kvCacheBytes(maxContext: maxContext, includeMTP: e.hasMTP)
+            return e.config.kvCacheBytes(maxContext: maxContext, includeMTP: e.hasMTP, fp8: e.usesFP8Cache)
         }
-        // Nano: (8 trunk + 1 MTP) * (256+256+128) + 32 = 5,792 floats/tok (23,168 B/tok)
-        // Flash: 12 trunk * (256+256+128) + 32 = 7,712 floats/tok (30,848 B/tok)
-        return maxContext * (selectedModel == .nano ? 23_168 : 30_848)
+        // Nano: 8 trunk * (528 + 132) FP8 + 1 MTP * (256+256+128) * 4 + 32 * 4 = 7,968 B/tok
+        // Flash: 12 trunk * (528 + 132) FP8 + 32 * 4 = 8,048 B/tok
+        return maxContext * (selectedModel == .nano ? 7_968 : 8_048)
     }
 
     public var backendConfiguration: BackendConfiguration {
@@ -1813,11 +1815,13 @@ public final class AppState {
 
     // MARK: NVMe packed-experts cache
 
+    /// Folder that holds `packed/`: Application Support, or a temporary folder in tests.
+    private let packedRoot: URL
+
     /// `~/Library/Application Support/Chatporteur/packed/<model-folder-name>`.
-    public nonisolated static func defaultPackedDirectory(forModel modelPath: String) -> String {
-        let base = AppStoragePaths.root
+    private func defaultPackedDirectory(forModel modelPath: String) -> String {
         let name = URL(fileURLWithPath: modelPath).standardizedFileURL.lastPathComponent
-        return base.appendingPathComponent("packed/\(name.isEmpty ? "model" : name)").path
+        return packedRoot.appendingPathComponent("packed/\(name.isEmpty ? "model" : name)").path
     }
 
     public var resolvedPackedExpertsPath: String {
@@ -1825,7 +1829,7 @@ public final class AppState {
         if !p.isEmpty { return (p as NSString).expandingTildeInPath }
         let embedded = (modelPath as NSString).appendingPathComponent("packed_experts")
         if !modelPath.isEmpty && PackedExperts.hasPack(in: embedded) { return embedded }
-        return Self.defaultPackedDirectory(forModel: modelPath)
+        return defaultPackedDirectory(forModel: modelPath)
     }
 
     private func packedInputsChanged(_ changed: Bool) {
@@ -1886,7 +1890,8 @@ public final class AppState {
             let E = cfg.nRoutedExperts
             if let nonStreamed = try? PackedExperts.nonStreamedBytes(in: modelPath, streamedLayers: streamed) {
                 let headroom = PackedExperts.headroomBytes(forKVCacheBytes: cfg.kvCacheBytes(
-                    maxContext: maxContext, includeMTP: cfg.mtp != nil, maxRows: 32))
+                    maxContext: maxContext, includeMTP: cfg.mtp != nil, maxRows: 32,
+                    fp8: cfg.supportsFP8Cache))
                 if let m = manifest, !m.layers.isEmpty {
                     let sharedCold = m.layers.values.allSatisfy { $0.mode == "oqh2" }
                     let cold = sharedCold ? PackedExperts.sharedColdSlots(config: cfg)

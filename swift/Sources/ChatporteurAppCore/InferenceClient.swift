@@ -765,7 +765,7 @@ public actor NativeMetalInferenceClient: InferenceBackend {
         return MultimodalPrompt(tokens: next.tokens.dropLast(), images: next.images)   // ends with [INST], without [/INST]
     }
 
-    /// Where the engine's live state is left. The engine reads a prompt in chunks that end at multiples of `chunk`, and
+    /// Where the engine's live state is left. The engine reads a prompt in chunks that can end at any multiple of `chunk`, and
     /// treats the last tokens (from a multiple of 8) differently to keep a snapshot for Retry. Stopping at the last regular
     /// chunk end leaves exactly the state the next request would have had there, so its reply can't differ, and doesn't
     /// replace that snapshot.
@@ -793,7 +793,7 @@ public actor NativeMetalInferenceClient: InferenceBackend {
                     guard let prompt = try? Self.knownPrefix(ofTurnAfter: r.messages, tokenizer: tok, config: engine.config, options: &o),
                           let retry = try? Self.encode(asked, tokenizer: tok, config: engine.config, options: &ignored),
                           prompt.tokens.count < engine.options.maxContext else { return }
-                    let target = Self.preparedLength(prompt, chunk: engine.options.prefillChunkRows)
+                    let target = Self.preparedLength(prompt, chunk: MistralEngine.blockRows)
                     // The snapshot for Retry already covers a very short answer.
                     guard target > Self.preparedLength(retry, chunk: 8), !cancelled.isSet else { return }
                     retryState.set(engine.sessionPool, prompt: retry, requireMTP: o.useMTP && engine.hasMTP, owner: r.conversationID)

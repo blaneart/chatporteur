@@ -16,7 +16,7 @@ let package = Package(
         .executable(name: "Chatporteur", targets: ["Chatporteur"]),
     ],
     targets: [
-        // Tiny host tool that embeds `MistralShaders.metal` as a Swift string literal at build time,
+        // Tiny host tool that embeds the `.metal` files as Swift string literals at build time,
         // so the runtime never depends on resource-bundle lookup (works from `swift test`, the CLI,
         // copied binaries, and the SwiftUI app alike).
         .executableTarget(
@@ -30,7 +30,7 @@ let package = Package(
         ),
         .target(
             name: "ChatporteurCore",
-            exclude: ["Metal/MistralShaders.metal"],
+            exclude: ["Metal/MistralShaders.metal", "Metal/FP8CacheShaders.metal"],
             linkerSettings: [
                 .linkedFramework("Metal"),
                 .linkedFramework("Accelerate"),

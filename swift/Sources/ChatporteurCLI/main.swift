@@ -1102,6 +1102,7 @@ func describe(_ o: GenerationOptions, streamed: Bool = true) -> String {
 func generate(_ dir: String, _ args: [String]) throws {
     let t0 = Date()
     var eo = EngineOptions()
+    if args.contains("--fp32-cache") { eo.fp8Cache = false }
     if let b = flagValue(args, "--draft-bits").flatMap(Int.init) { eo.fastDraftHeadBits = b }
     if let b = flagValue(args, "--draft-passes").flatMap(Int.init) { eo.fastDraftHeadPasses = b }
     if let b = flagValue(args, "--draft-cands").flatMap(Int.init) { eo.fastDraftHeadCandidates = b }
@@ -1364,6 +1365,7 @@ func logitQualityMetrics(ref: [[Float]], test: [[Float]], targetTokens: [Int]) -
 func evalFlash(_ dir: String, _ args: [String]) throws {
     let t0 = Date()
     var eo = EngineOptions()
+    if args.contains("--fp32-cache") { eo.fp8Cache = false }
     let embedded = (dir as NSString).appendingPathComponent("packed_experts")
     if let pd = flagValue(args, "--packed-experts") { eo.packedExpertsDirectory = pd }
     else if PackedExperts.hasPack(in: embedded) {
@@ -1624,6 +1626,7 @@ usage: chatporteur-swift <command>
   test-tokenize <model_dir> <prompt>
   synthetic-generate [tokens]
   quality <model_dir> [--flash-turbo]  Read benchmark cases as JSON lines on stdin (benchmarks/quality.py).
+\(compareUsage)
   trace <model_dir> [--prompt TEXT | --ids 1,2,3] [--dump DIR]
   generate <model_dir> (--prompt TEXT | --prompt-file F) [--image PATH ...] [--max-tokens N] [--max-context 32768] [--effort low|high|max]
            [--lora ADAPTER_DIR] [--lora-scale FLOAT]
@@ -1642,6 +1645,7 @@ usage: chatporteur-swift <command>
         [--disk-cache-gb GiB] [--max-context N] [--effort low|high|max]
         [--greedy] [--default-max-tokens N] [--session-slots 3]
       --max-context: 65536 by default, or 32768 when experts stream from SSD.
+      --fp32-cache (also for generate and quality): keep the context cache in FP32 instead of Mistral's FP8 format.
       --disk-session-cache: persist prefix KV state in ~/Library/Caches/Chatporteur/Sessions (off by default).
       --disk-cache-gb: cap of that folder in GiB, also for the Mac app, which shares it (enables the cache unless
       --no-disk-session-cache is set). Without it, the folder keeps the cap it has, or gets 8 GiB.
@@ -1675,6 +1679,8 @@ do {
     case "quality":
         guard args.count >= 2 else { fail("quality <model_dir> [--flash-turbo]") }
         try quality(args[1], Array(args.dropFirst(2)))
+    case "record", "compare":
+        try compareCommand(cmd, Array(args.dropFirst()))
     case "eval-flash":
         guard args.count >= 2 else { fail("eval-flash <model_dir>") }
         try evalFlash(args[1], Array(args[2...]))

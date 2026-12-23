@@ -83,7 +83,7 @@ final class TurnReportingTests: XCTestCase {
         let short = try await run(String(repeating: "a", count: 100), maxTokens: 1)
         XCTAssertEqual(short.progress.first, 0)
         XCTAssertEqual(short.progress.last, short.total)
-        XCTAssertGreaterThan(short.progress.count, 3)
+        XCTAssertGreaterThan(short.progress.count, 2, "the start, each chunk and the end")
         XCTAssertEqual(short.progress, short.progress.sorted())
         XCTAssertEqual(short.reason, .maxTokens)
         // This context holds 256 tokens.

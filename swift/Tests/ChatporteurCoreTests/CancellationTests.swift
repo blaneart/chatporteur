@@ -8,6 +8,7 @@ final class CancellationTests: XCTestCase {
         var o = EngineOptions()
         o.maxContext = 512
         o.maxBatchRows = 32
+        o.prefillChunkRows = 32
         o.lmHeadPasses = 4
         o.pinResidency = false
         return try MistralEngine(config: EngineTests.cfg, weights: EngineTests.store, options: o, context: TS.ctx)

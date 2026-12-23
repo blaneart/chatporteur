@@ -361,6 +361,120 @@ the process peak RSS so far, current Metal allocation and system-wide swap
 usage where available. These memory counters measure different things and
 must not be added together.
 
+## Distance from the native 4-bit experts
+
+Pass/fail prompts can't resolve small differences: Nano with Mistral's own
+4-bit experts passes 85 of 102, the 2-bit Nano this project ships passes 81, and
+that gap could be chance. `chatporteur-swift record` and `compare` measure how
+far the predictions move instead, token by token. KL is the information lost
+when the 2-bit model's next-token probabilities stand in for the 4-bit
+model's; 0 means identical.
+
+Measured on 2026-12-23 over 71 documents and 30,712 scored tokens. Square
+brackets hold 95% intervals.
+
+| Text | Documents | Mean KL (nats) | Same top token | Perplexity, 4-bit | Perplexity, 2-bit |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| French prose | 10 | 0.293 [0.260, 0.329] | 75.3% [73.2%, 77.7%] | 6.05 | 7.64 |
+| English prose | 10 | 0.282 [0.237, 0.327] | 75.6% [73.4%, 77.5%] | 6.37 | 8.55 |
+| Chat, with and without reasoning | 12 | 0.245 [0.182, 0.303] | 83.2% [79.4%, 86.8%] | 1.82 | 2.30 |
+| Code | 12 | 0.160 [0.122, 0.206] | 89.1% [86.8%, 91.2%] | 2.26 | 2.60 |
+| Long documents | 7 | 0.138 [0.057, 0.222] | 87.9% [81.1%, 93.4%] | 2.59 | 2.94 |
+| Tool calls | 10 | 0.084 [0.062, 0.113] | 91.4% [87.6%, 94.2%] | 2.35 | 2.33 |
+| Maths | 10 | 0.074 [0.055, 0.097] | 91.5% [89.8%, 92.9%] | 2.04 | 2.18 |
+| **All** | 71 | **0.187 [0.167, 0.208]** | **84.8% [83.4%, 86.1%]** | 2.93 | 3.46 |
+
+The median token has a KL of 0.040, the 90th percentile 0.515 and the 99th
+1.718. The worst tenth of the tokens carries 55% of the total. Across all the
+text, 2-bit perplexity is 1.18 [1.15, 1.20] times the 4-bit one.
+
+| Position in the text | Documents | Mean KL (nats) | Same top token |
+| --- | ---: | ---: | ---: |
+| 0 to 255 | 60 | 0.201 [0.180, 0.223] | 82.8% [81.5%, 84.0%] |
+| 256 to 1023 | 61 | 0.191 [0.169, 0.215] | 85.7% [84.2%, 87.1%] |
+| 1024 to 2047 | 5 | 0.117 [0.010, 0.218] | 89.1% [83.4%, 94.1%] |
+| 2048 to 4095 | 3 | 0.149 [0.110, 0.216] | 84.8% [75.4%, 90.6%] |
+| 4096 and later | 7 | 0.145 [0.047, 0.244] | 88.3% [81.2%, 95.2%] |
+
+These rows mix different kinds of text. In the five documents scored both
+early and late, mean KL is 0.117 at positions 1,024 to 1,279 and 0.086 in the
+last 384 tokens, so there is no sign that the gap grows with length. Five
+documents are too few to rule it out.
+
+### Noise floor
+
+| Change | Mean KL (nats) | Same top token |
+| --- | ---: | ---: |
+| 2-bit, same build and settings | 0 | 100% |
+| 2-bit, scored in blocks of 4 tokens, as when writing a reply | 0.4 × 10⁻⁵ | 99.99% |
+| 2-bit, prompts read 8 tokens at a time | 1.3 × 10⁻⁵ | 99.96% |
+| Native 4-bit streamed from the SSD, same build and settings (4 documents) | 0 | 100% |
+
+The native model streams its experts and reads 8 tokens at a time, the 2-bit
+one 32. On the 2-bit model that difference is worth only 1.3 × 10⁻⁵, so it
+doesn't explain the gap above. An engine change that is meant to be harmless
+should land near the two middle rows. A KL of 0.001
+would be far above them and still about 1/187 of what 2-bit experts cost.
+
+### FP8 context cache
+
+The engine now stores the main layers' context cache as FP8, the format
+Mistral runs this model with. The same comparison, with only 2-bit Nano's cache
+and prompt chunk changed (256-token chunks are bit-identical to 32):
+
+| 2-bit Nano's cache | Mean KL to native 4-bit (nats) | Same top token | Perplexity |
+| --- | ---: | ---: | ---: |
+| FP32 | 0.1873 [0.1668, 0.2081] | 84.8% | 3.456 |
+| FP8 | 0.1879 [0.1675, 0.2085] | 84.8% | 3.458 |
+
+The reference was recorded with an FP32 cache, which favors FP32 slightly. Both
+formats pass 81 of the 102 prompts, and no prompt changes result. Ninety replies
+are token-identical and twelve are worded differently.
+
+### What the numbers can't show
+
+- **Not the distance from Mistral's original weights.** The 4-bit checkpoint
+  takes only its experts from Mistral. Everything else, including the 8-bit
+  output head, is the same data as in the 2-bit checkpoint, so its error is
+  invisible here.
+- **Not how much worse the replies are.** KL doesn't say whether a changed
+  token matters.
+- **Not comparable with other projects' figures.** OXIL reports a KL of 0.0704
+  and 90.0% top-1 for its 2.5-bit checkpoint, on its own text. KL depends
+  heavily on the text: it differs 4-fold between the categories above.
+- **Perplexity favors the 4-bit model on chat.** It wrote those replies. Without
+  the 14 documents it wrote, KL is 0.174.
+- **The set is small and partly synthetic.** Claude wrote the prose, maths and
+  tool calls. Intervals treat a document as the unit, and with about ten per
+  category they are somewhat too narrow.
+- **KL is slightly low.** It covers the reference's 1,024 most likely tokens
+  plus one entry for all others. On 284 positions with every probability kept,
+  that gives 0.1975 against 0.1987 exact.
+
+### Run it
+
+The [text set](../benchmarks/compare_texts.jsonl), its
+[sources](../benchmarks/compare_sources/) and the
+[script that builds it](../benchmarks/compare_texts.py) are in this repository.
+It covers English, French, code, maths, tool calls, chat and long documents, six
+of them past 7,000 tokens and four past 8,000. Nothing comes from the pass/fail
+suites. Only tokens the model would write itself are scored in chats and tool
+calls. The [full tables](../benchmarks/results/) are the `compare-*.json` files.
+
+```bash
+swift build --package-path swift -c release --product chatporteur-swift
+CLI=swift/.build/release/chatporteur-swift
+$CLI compare --self-check
+$CLI record models/nemochonk-nano-mxfp4 --out build/kl/ref-native
+$CLI compare models/nemochonk-nano-oq2e --ref build/kl/ref-native --out build/kl/2bit
+```
+
+To test an engine change, `record` the 2-bit model with the old build and
+`compare` it with the new one. `--prompt-rows` and `--eval-rows` ask for other
+chunk sizes. Both commands stop after 12 minutes and continue when run again.
+The native recording took about 50 minutes of model time, the 2-bit run about 10.
+A reference takes about 530 MB.
+
 ## Decode throughput
 
 These are tokens per second on one repeated 31-token prompt. Each mode's
@@ -483,6 +597,26 @@ token-for-token:
 
 Speculative decode averaged 3.50 tokens/round (54.8% MTP acceptance across 14
 rounds, 88.5% prompt-lookup acceptance across 4 rounds, 99% GPU utilization).
+
+Longer prompt chunks made reading faster on 2026-12-23 (M4 Pro, 48 GB, medians of two
+runs, or four for the last row, of a 15,829-token prompt with 128 tokens generated):
+
+| Nano, tokens per prompt chunk | Prompt tokens/s | Decode tokens/s | GPU memory after the reply |
+| --- | ---: | ---: | ---: |
+| 32 (before) | 220.6 | 41.3 | 34.80 GiB |
+| 96, same expert kernels | 276.2 | 41.2 | 34.84 GiB |
+| 256, tiled expert kernels | **337.4** (1.53×) | 41.1 | 34.94 GiB |
+
+Decode kernels didn't change. In a separate comparison on three 400-token
+replies, decode speed was within 2% of before. The 102 quality prompts
+gave token-identical replies in all three versions (81 passes). Prompts of 34 to 42
+tokens wait 17 to 24 ms longer for the first token, because a single block
+of 32 tokens shares few experts.
+
+With the [FP8 context cache](#fp8-context-cache), Nano read 139,888 tokens of this
+repository's source at 303 tokens/s (7 min 41 s), found all three facts hidden at 5%, 50%
+and 93% of the text, and wrote 221 tokens at 42.6 tokens/s. With an FP32 cache, a context
+of 131,072 tokens ran out of GPU memory on the same Mac. One run.
 
 ### Reproduce the comparison
 

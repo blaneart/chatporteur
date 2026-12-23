@@ -254,7 +254,7 @@ final class ModelDownloadTests: XCTestCase {
         defer { UserDefaults(suiteName: lowSuite)?.removePersistentDomain(forName: lowSuite) }
         let lowRAM = AppState(store: ConversationStore(directory: root.appendingPathComponent("chats-low")),
                               defaults: UserDefaults(suiteName: lowSuite)!, sampleMemory: false, downloads: downloads,
-                              systemMemoryGiB: 32, gpuSafeBudgetGiB: 22) { MockBackend() }
+                              systemMemoryGiB: 32, gpuSafeBudgetGiB: 22, packedRoot: root) { MockBackend() }
         defer { lowRAM.shutdown() }
         lowRAM.apiServerEnabled = false
         lowRAM.isInspectorVisible = false
