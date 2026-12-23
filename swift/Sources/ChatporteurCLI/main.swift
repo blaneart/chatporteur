@@ -1644,6 +1644,7 @@ usage: chatporteur-swift <command>
         [--disk-cache-gb GiB] [--max-context N] [--effort low|high|max]
         [--greedy] [--default-max-tokens N] [--session-slots 3]
       --max-context: 65536 by default, or 32768 when experts stream from SSD.
+      --fp32-cache (also for generate and quality): keep the context cache in FP32 instead of Mistral's FP8 format.
       --disk-session-cache: persist prefix KV state in ~/Library/Caches/Chatporteur/Sessions (off by default).
       --disk-cache-gb: cap of that folder in GiB, also for the Mac app, which shares it (enables the cache unless
       --no-disk-session-cache is set). Without it, the folder keeps the cap it has, or gets 8 GiB.

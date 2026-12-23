@@ -177,6 +177,18 @@ those allocations before copying checkpoint weights. The budget is a planning
 target. Other apps, system services and additional Metal allocations also need
 memory.
 
+The context cache uses the format Mistral runs these models with. The main
+attention layers store keys, values and indexer keys as
+[FP8 rows](../swift/Sources/ChatporteurCore/Metal/FP8Cache.swift): one byte per
+value and a power-of-two scale for every 128 values. The indexer's queries are
+rounded the same way. The MTP layer, which only drafts, keeps FP32 rows. Nano
+needs 7,840 bytes per token, against 23,040 with FP32 everywhere, or 0.96 GiB
+instead of 2.81 at 131,072 tokens. Mistral's configuration asks for this in
+`params.json`; converted checkpoints drop the flag, so the engine goes by the
+shape of the rows. Saved conversations record the format, and files with FP32
+rows are not reused. `--fp32-cache` on the command line keeps FP32 rows for
+comparisons.
+
 The [context cache](../swift/Sources/ChatporteurCore/Cache/ContextRowBuffer.swift)
 starts at 8,192 tokens and grows in steps of 8,192 up to the context window, so
 a large window costs memory only in long conversations. A much shorter
