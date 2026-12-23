@@ -35,6 +35,25 @@ public struct PendingImageAttachment: Sendable, Equatable, Identifiable {
     }
 }
 
+/// How much of the prompt of the running reply has been processed.
+public struct PromptProgress: Sendable, Equatable {
+    public let processed: Int
+    public let total: Int
+    /// Tokens that were in the prefix cache and took no time.
+    public let cached: Int
+
+    public init(processed: Int, total: Int, cached: Int) {
+        self.processed = processed; self.total = total; self.cached = cached
+    }
+
+    /// Done part of the work, so a mostly cached prompt starts at 0 as well.
+    public var fraction: Double {
+        total > cached ? min(1, max(0, Double(processed - cached) / Double(total - cached))) : 1
+    }
+    /// Shorter prompts are over before a progress bar could be read.
+    public var isWorthShowing: Bool { total - cached >= 128 && processed < total }
+}
+
 /// Live context window occupancy for the active conversation and unsent composer draft.
 public struct ContextWindowUsage: Sendable, Equatable {
     /// Tokens occupied by the active conversation (live prompt + generated while streaming, or retained history when idle).
@@ -386,6 +405,8 @@ public final class AppState {
     public private(set) var apiServerStatus: APIServerStatus = .stopped
     public private(set) var isGenerating = false
     public private(set) var streamingMessageID: UUID?
+    /// Set while the model reads the prompt of the running reply.
+    public private(set) var promptProgress: PromptProgress?
     public private(set) var liveMetrics: TurnMetrics?
     public private(set) var streamingMetrics: StreamingStats?
     public private(set) var processMemoryGiB: Double = 0
@@ -951,6 +972,7 @@ public final class AppState {
         streamingMessageID = msg.id
         isGenerating = true
         liveMetrics = nil
+        promptProgress = nil
         errorBanner = nil
 
         generationTask = Task { @MainActor [weak self] in
@@ -990,6 +1012,10 @@ public final class AppState {
                     case .content(let s): pendingContent += s
                     case .metrics(let m): pendingMetrics = m
                     case .streaming(let s): self?.streamingMetrics = s
+                    case .promptProgress(let done, let total):
+                        guard let self else { break }
+                        self.promptProgress = done >= total ? nil
+                            : PromptProgress(processed: done, total: total, cached: self.promptProgress?.cached ?? done)
                     case .finished(let m): finalMetrics = m; pendingMetrics = m
                     }
                     flush()
@@ -1028,6 +1054,7 @@ public final class AppState {
         if let metrics { liveMetrics = metrics }
         isGenerating = false
         streamingMessageID = nil
+        promptProgress = nil
         generationTask = nil
         refreshDiskSessionCacheUsage()
     }

@@ -410,6 +410,8 @@ public enum InferenceEvent: Sendable, Equatable {
     /// Live (possibly estimated) metrics.
     case metrics(TurnMetrics)
     case streaming(StreamingStats)
+    /// Prompt tokens in place so far, those from the prefix cache included. Reaches `total` when the reply begins.
+    case promptProgress(processed: Int, total: Int)
     /// Final metrics reported by the backend.
     case finished(TurnMetrics)
 }
@@ -678,6 +680,10 @@ public actor NativeMetalInferenceClient: InferenceBackend {
                             var m = Self.metrics(t, final: false)
                             m.reasoningSeconds = reasoningSeconds()
                             continuation.yield(.metrics(m))
+                        case .promptProgress(let processed, let total):
+                            continuation.yield(.promptProgress(processed: processed, total: total))
+                        case .promptProcessed(let tokens, _):
+                            continuation.yield(.promptProgress(processed: tokens, total: tokens))
                         case .finished(_, let t):
                             if let s = Self.streaming(t, totalExperts: totalExperts, layers: streamedLayers,
                                                       coldSlots: coldSlots) { continuation.yield(.streaming(s)) }

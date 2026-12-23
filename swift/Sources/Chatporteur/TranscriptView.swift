@@ -283,7 +283,11 @@ struct AssistantTurnView: View {
             }
             if message.content.isEmpty && message.reasoning.isEmpty && isStreaming {
                 let prevHasImages = state.selectedConversation?.messages.last(where: { $0.role == .user })?.attachments.isEmpty == false
-                ThinkingIndicator(label: prevHasImages ? "Encoding image…" : "Thinking…")
+                if let progress = state.promptProgress, progress.isWorthShowing {
+                    PromptProgressView(progress: progress)
+                } else {
+                    ThinkingIndicator(label: prevHasImages ? "Encoding image…" : "Thinking…")
+                }
             } else if !message.content.isEmpty {
                 MarkdownContentView(text: message.content)
             }
@@ -330,6 +334,27 @@ struct ThinkingIndicator: View {
             }
             Text(label).font(.system(size: 12.5, weight: .medium)).foregroundStyle(.secondary)
         }
+    }
+}
+
+/// Shown instead of "Thinking…" while the model reads a long prompt.
+struct PromptProgressView: View {
+    let progress: PromptProgress
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text("Reading the prompt").font(.system(size: 12.5, weight: .medium))
+                Text("\(Int(progress.fraction * 100))%").font(.system(size: 11.5, design: .monospaced))
+            }
+            .foregroundStyle(.secondary)
+            ProgressView(value: progress.fraction).progressViewStyle(.linear).tint(Theme.ember).frame(width: 220)
+        }
+        .help("\(Format.tokens(progress.processed)) of \(Format.tokens(progress.total)) tokens"
+              + (progress.cached > 0 ? ", \(Format.tokens(progress.cached)) from the cache" : ""))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Reading the prompt")
+        .accessibilityValue("\(Int(progress.fraction * 100)) percent")
     }
 }
 

@@ -103,6 +103,7 @@ final class SSEWireParsingTests: XCTestCase {
                 case .reasoning(let r): reasoning += r
                 case .content(let c): content += c
                 case .streaming(let s): streaming = s
+                case .promptProgress: break
                 case .metrics(let m): sawLiveMetrics = true; XCTAssertTrue(m.isEstimate)
                 case .finished(let m): final = m
                 }

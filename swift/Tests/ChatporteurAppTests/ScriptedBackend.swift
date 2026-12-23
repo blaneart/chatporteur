@@ -1,0 +1,89 @@
+import Foundation
+import ChatporteurCore
+import XCTest
+@testable import ChatporteurAppCore
+
+/// Backend whose replies the test writes: each request waits until the test yields events and finishes it.
+final class ScriptedBackend: InferenceBackend, @unchecked Sendable {
+    typealias Reply = AsyncThrowingStream<InferenceEvent, Error>.Continuation
+    private let lock = NSLock()
+    private var _requests: [InferenceRequest] = []
+    private var _replies: [Reply] = []
+    let supportsVision: Bool
+    var requests: [InferenceRequest] { lock.withLock { _requests } }
+    var replies: [Reply] { lock.withLock { _replies } }
+
+    init(supportsVision: Bool = false) { self.supportsVision = supportsVision }
+
+    func load(_ config: BackendConfiguration) async throws -> BackendInfo {
+        BackendInfo(modelName: "scripted", hasMTP: false, detail: "", supportsVision: supportsVision)
+    }
+    func unload() async {}
+    func stream(_ request: InferenceRequest) async -> AsyncThrowingStream<InferenceEvent, Error> {
+        AsyncThrowingStream { c in
+            lock.withLock { _requests.append(request); _replies.append(c) }
+        }
+    }
+}
+
+struct ScriptedError: Error, LocalizedError { var errorDescription: String? { "the engine failed" } }
+
+/// An `AppState` in a temporary folder, talking to `ScriptedBackend`s.
+@MainActor
+final class ScriptedApp {
+    let state: AppState
+    private let suite = "ScriptedApp.\(UUID().uuidString)"
+    private let dir: URL
+    private(set) var backends: [ScriptedBackend] = []
+    var backend: ScriptedBackend { backends.last! }
+
+    init(supportsVision: Bool = false) {
+        dir = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        final class Box { weak var app: ScriptedApp? }
+        let box = Box()
+        state = AppState(store: ConversationStore(directory: dir.appendingPathComponent("chats")),
+                         defaults: UserDefaults(suiteName: suite)!, sampleMemory: false,
+                         diskSessionCacheDirectory: dir.appendingPathComponent("sessions")) {
+            let b = ScriptedBackend(supportsVision: supportsVision)
+            box.app?.backends.append(b)
+            return b
+        }
+        box.app = self
+        state.modelPath = dir.path
+    }
+
+    func close() {
+        try? FileManager.default.removeItem(at: dir)
+        UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+    }
+
+    func load() async throws {
+        state.load()
+        try await until("the model is loaded") { self.state.loadState.isReady }
+    }
+
+    func until(_ what: String, file: StaticString = #filePath, line: UInt = #line, _ done: () -> Bool) async throws {
+        for _ in 0..<600 where !done() { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(done(), "waited in vain until \(what)", file: file, line: line)
+    }
+
+    /// Wait for request number `n` (from 1) and return its reply.
+    func reply(_ n: Int, file: StaticString = #filePath, line: UInt = #line) async throws -> ScriptedBackend.Reply {
+        try await until("request \(n) arrives", file: file, line: line) { self.backend.replies.count >= n }
+        return try XCTUnwrap(backend.replies.count >= n ? backend.replies[n - 1] : nil, file: file, line: line)
+    }
+
+    /// Answer request number `n` with `text` and wait until the app has taken it in.
+    func answer(_ n: Int, _ text: String, reasoning: String = "",
+                file: StaticString = #filePath, line: UInt = #line) async throws {
+        let r = try await reply(n, file: file, line: line)
+        if !reasoning.isEmpty { r.yield(.reasoning(reasoning)) }
+        r.yield(.content(text))
+        r.yield(.finished(TurnMetrics(generatedTokens: 5, promptTokens: 10)))
+        r.finish()
+        try await until("reply \(n) has landed", file: file, line: line) {
+            self.state.conversations.contains { $0.messages.contains { $0.role == .assistant && $0.content == text && $0.metrics != nil } }
+        }
+    }
+}
