@@ -288,6 +288,30 @@ private final class LiveAPIOptionsBox: @unchecked Sendable {
     }
 }
 
+/// The background work for the next turn, which any other request interrupts. API requests arrive on server threads.
+private final class NextTurnPreparation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: Task<Void, Never>?
+    private var chat: UUID?
+    private var _apiRequests = 0
+    /// API requests that have arrived so far.
+    var apiRequests: Int { lock.withLock { _apiRequests } }
+
+    /// Does nothing if API requests have arrived since `apiRequests` was read. An API client that is using the model would
+    /// lose more than the chat gains.
+    func start(in chat: UUID, since apiRequests: Int, _ work: @escaping @Sendable () async -> Void) {
+        lock.withLock {
+            guard apiRequests == _apiRequests else { return }
+            task?.cancel()
+            task = Task(operation: work)
+            self.chat = chat
+        }
+    }
+    func cancel() { lock.withLock { task?.cancel(); task = nil } }
+    func cancel(in id: UUID) { lock.withLock { if chat == id { task?.cancel(); task = nil } } }
+    func apiRequestArrived() { lock.withLock { _apiRequests += 1; task?.cancel(); task = nil } }
+}
+
 /// Root observable state for the whole app (unified pure Swift 6 + Metal engine + shared embedded API server).
 @Observable @MainActor
 public final class AppState {
@@ -473,6 +497,10 @@ public final class AppState {
     private var apiServerRequestedPort: Int?
     private let liveAPIOptions = LiveAPIOptionsBox()
     private var generationTask: Task<Void, Never>?
+    private let preparation = NextTurnPreparation()
+    /// How long the app stays quiet after a reply before it prepares the next turn. Requests that are already waiting for
+    /// the model go first, and so does a quick Retry.
+    @ObservationIgnored var preparationDelay: Duration = .milliseconds(300)
     private var loadTask: Task<Void, Never>?
     private var memoryTask: Task<Void, Never>?
     private var restoring = false
@@ -880,6 +908,7 @@ public final class AppState {
     public func delete(_ id: UUID) {
         queuedMessages.removeAll { $0.conversationID == id }
         if id == generatingConversationID { stop() }
+        preparation.cancel(in: id)
         try? store.delete(id: id)
         conversations.removeAll { $0.id == id }
         if selectedConversationID == id { selectedConversationID = conversations.first?.id }
@@ -1018,11 +1047,30 @@ public final class AppState {
         return out
     }
 
+    /// The request that continues a chat with the current settings.
+    private func request(for rec: ConversationRecord) -> InferenceRequest {
+        InferenceRequest(messages: promptMessages(for: rec), reasoningEffort: reasoningEffort,
+                         temperature: temperature, topP: topP, repetitionPenalty: repetitionPenalty,
+                         loopBreaker: loopBreaker, maxTokens: maxTokens, speculative: speculativeEnabled,
+                         optimizations: optimizations, conversationID: rec.id)
+    }
+
+    /// Let the model read the finished answer in the background while the user does. The next prompt contains it without
+    /// its reasoning, so none of the work done while writing it can be reused.
+    private func prepareNextTurn(in id: UUID, since apiRequests: Int) {
+        guard usePrefixCache, loadState.isReady, let backend, let i = index(of: id) else { return }
+        let request = request(for: conversations[i]), delay = preparationDelay
+        preparation.start(in: id, since: apiRequests) {
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            await backend.prepareNextTurn(request)
+        }
+    }
+
     private func startAssistantTurn(in i: Int, backend: any InferenceBackend) {
-        let request = InferenceRequest(messages: promptMessages(for: conversations[i]), reasoningEffort: reasoningEffort,
-                                       temperature: temperature, topP: topP, repetitionPenalty: repetitionPenalty,
-                                       loopBreaker: loopBreaker, maxTokens: maxTokens, speculative: speculativeEnabled,
-                                       optimizations: optimizations, conversationID: conversations[i].id)
+        preparation.cancel()
+        let apiRequests = preparation.apiRequests
+        let request = request(for: conversations[i])
         let msg = ChatMessage(role: .assistant, content: "", model: selectedModel)
         let convID = conversations[i].id
         conversations[i].append(msg)
@@ -1094,7 +1142,12 @@ public final class AppState {
                 }
             }
             flush(true)
-            self?.finishTurn(convID, msg.id, metrics: finalMetrics ?? self?.liveMetrics, note: note, failed: failed)
+            guard let self else { return }
+            self.finishTurn(convID, msg.id, metrics: finalMetrics ?? self.liveMetrics, note: note, failed: failed)
+            // After a stop or an error the user is likely to retry.
+            if !self.isGenerating, !failed, !Task.isCancelled, finalMetrics != nil {
+                self.prepareNextTurn(in: convID, since: apiRequests)
+            }
         }
     }
 
@@ -1274,6 +1327,7 @@ public final class AppState {
         }
         let cfg = backendConfiguration
         if isGenerating { stop() }
+        preparation.cancel()
         // Stop the shared API server & detach the old engine first so Reload never holds two ~35 GiB copies at once.
         stopAPIServer()
         attachedEngine = nil
@@ -1365,6 +1419,7 @@ public final class AppState {
     @discardableResult
     public func unload() -> Task<Void, Never> {
         stop()
+        preparation.cancel()
         loadTask?.cancel()
         loadTask = nil
         stopAPIServer()
@@ -1409,7 +1464,13 @@ public final class AppState {
             let server = try LocalHTTPServer(config: cfg)
             let box = liveAPIOptions
             server.configTransform = { c in box.apply(to: &c) }
-            server.optionsTransform = { o in box.apply(to: &o) }
+            let preparation = preparation, client = backend
+            // Runs for each request that will use the model, before it waits for its turn.
+            server.optionsTransform = { [weak client] o in
+                preparation.apiRequestArrived()
+                client?.keepRetryState()
+                box.apply(to: &o)
+            }
             server.onRequestCompleted = { [weak self] telemetry, count in
                 Task { @MainActor [weak self] in
                     self?.handleAPIRequestCompleted(telemetry: telemetry, count: count)
@@ -1769,6 +1830,7 @@ public final class AppState {
     public func shutdown() {
         downloads.pause()
         generationTask?.cancel()
+        preparation.cancel()
         loadTask?.cancel()
         defaults.removeObject(forKey: Key.autoLoading)   // quitting while the model loads is not a crash
         stopAPIServer()

@@ -9,7 +9,16 @@ final class ScriptedBackend: InferenceBackend, @unchecked Sendable {
     private let lock = NSLock()
     private var _requests: [InferenceRequest] = []
     private var _replies: [Reply] = []
+    private var _prepared: [InferenceRequest] = []
+    private var _cancelledPreparations = 0
+    /// Next turns the app asked to prepare. Each one runs until it is cancelled.
+    var prepared: [InferenceRequest] { lock.withLock { _prepared } }
+    var cancelledPreparations: Int { lock.withLock { _cancelledPreparations } }
+    private var _keptRetryStates = 0
+    var keptRetryStates: Int { lock.withLock { _keptRetryStates } }
     let supportsVision: Bool
+    /// Lets the app start its API server. The replies in the app still come from the test.
+    var engine: MistralEngine?
     var requests: [InferenceRequest] { lock.withLock { _requests } }
     var replies: [Reply] { lock.withLock { _replies } }
 
@@ -19,6 +28,13 @@ final class ScriptedBackend: InferenceBackend, @unchecked Sendable {
         BackendInfo(modelName: "scripted", hasMTP: false, detail: "", supportsVision: supportsVision)
     }
     func unload() async {}
+    func loadedEngine() async -> (engine: MistralEngine, modelName: String)? { engine.map { ($0, "scripted") } }
+    func keepRetryState() { lock.withLock { _keptRetryStates += 1 } }
+    func prepareNextTurn(_ request: InferenceRequest) async {
+        lock.withLock { _prepared.append(request) }
+        while !Task.isCancelled { try? await Task.sleep(for: .seconds(60)) }
+        lock.withLock { _cancelledPreparations += 1 }
+    }
     func stream(_ request: InferenceRequest) async -> AsyncThrowingStream<InferenceEvent, Error> {
         AsyncThrowingStream { c in
             lock.withLock { _requests.append(request); _replies.append(c) }
@@ -37,7 +53,7 @@ final class ScriptedApp {
     private(set) var backends: [ScriptedBackend] = []
     var backend: ScriptedBackend { backends.last! }
 
-    init(supportsVision: Bool = false) {
+    init(supportsVision: Bool = false, engine: MistralEngine? = nil) {
         dir = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         final class Box { weak var app: ScriptedApp? }
@@ -46,11 +62,13 @@ final class ScriptedApp {
                          defaults: UserDefaults(suiteName: suite)!, sampleMemory: false,
                          diskSessionCacheDirectory: dir.appendingPathComponent("sessions")) {
             let b = ScriptedBackend(supportsVision: supportsVision)
+            b.engine = engine
             box.app?.backends.append(b)
             return b
         }
         box.app = self
         state.modelPath = dir.path
+        state.preparationDelay = .zero
     }
 
     func close() {
