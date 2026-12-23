@@ -1,0 +1,29 @@
+swift/Sources/Chatporteur/TranscriptView.swift
+  s_f708081cba24da::t_92b13b77de57d6 286-290,340-360
+swift/Sources/ChatporteurAppCore/AppState.swift
+  s_f708081cba24da::t_88fa46a5d40761 38-56,408-409,975,1015-1018,1057
+swift/Sources/ChatporteurAppCore/InferenceClient.swift
+  s_f708081cba24da::t_5860fc127cf488 413-414,683-686
+swift/Tests/ChatporteurAppTests/InferenceClientTests.swift
+  s_f708081cba24da::t_98b8943cd55c58 106
+swift/Tests/ChatporteurAppTests/ScriptedBackend.swift
+  s_f708081cba24da::t_790f0208de31c6 1-89
+swift/Tests/ChatporteurAppTests/TurnReportingTests.swift
+  s_f708081cba24da::t_15a25d585f55fd 1-64
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "aadea44b32f3ec3f167a6c47d0b1fccf3d783cb4",
+  "prompts": {},
+  "sessions": {
+    "s_f708081cba24da": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "05b4dccd-8044-4f86-8b89-782620403077",
+        "model": "unknown"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
