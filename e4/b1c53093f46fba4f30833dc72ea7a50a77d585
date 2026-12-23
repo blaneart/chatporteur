@@ -1,0 +1,65 @@
+benchmarks/quality.py
+  s_bf8790ee6a317c::t_54917ff67850d0 5,48-49,238-244,256-258,266-267,284-285,297-300,308-312
+benchmarks/results/nano-longform-seed1.jsonl
+  s_bf8790ee6a317c::t_353538077d9efa 1-12
+benchmarks/results/nano-longform-seed2.jsonl
+  s_bf8790ee6a317c::t_52eeefd8faeb6d 1-12
+benchmarks/results/nano-longform-seed3.jsonl
+  s_bf8790ee6a317c::t_44cca3fb902c35 1-12
+benchmarks/results/nano-longform-seed4.jsonl
+  s_bf8790ee6a317c::t_76343fb1a2828b 1-12
+benchmarks/results/nano-longform-seed5.jsonl
+  s_bf8790ee6a317c::t_baec910ac6790c 1-12
+benchmarks/results/nano-seed1.jsonl
+  s_bf8790ee6a317c::t_5bdb06ba56ced6 1-50
+benchmarks/results/nano-seed2.jsonl
+  s_bf8790ee6a317c::t_6c394107c21c41 1-50
+benchmarks/results/nano-seed3.jsonl
+  s_bf8790ee6a317c::t_c9a508b35d9ec6 1-50
+benchmarks/results/nano-seed4.jsonl
+  s_bf8790ee6a317c::t_6181a85dc4ab28 1-50
+benchmarks/results/nano-seed5.jsonl
+  s_bf8790ee6a317c::t_17bc66b981fcde 1-50
+docs/BENCHMARKS.md
+  s_bf8790ee6a317c::t_8ef3cbe28a54ef 160-181,318-319,344-348
+docs/DESIGN.md
+  s_bf8790ee6a317c::t_1acb06befb3fef 44-54
+docs/SERVER.md
+  s_bf8790ee6a317c::t_9f6bf82bfc6b53 105-112
+swift/Sources/ChatporteurCLI/main.swift
+  s_bf8790ee6a317c::t_f90c1265453111 1058,1095
+swift/Sources/ChatporteurCore/Metal/MetalContext.swift
+  s_bf8790ee6a317c::t_52e027ccb40a18 241-260,270,973,978,1137,1140,1158-1170,1385,1390
+swift/Sources/ChatporteurCore/Metal/MistralShaders.metal
+  s_bf8790ee6a317c::t_e855e648a96faf 4761-4762,4765-4776,4820,4933,4976,5043,8350,8911-8912,8924,9063-9133
+swift/Sources/ChatporteurCore/Model/Generation.swift
+  s_bf8790ee6a317c::t_15daaa07a8c078 5,7,9-11,151,153,402-413,417-422,424-425,428-430,433,436-443,445,448-454,457,459-463,465
+swift/Sources/ChatporteurCore/Model/MistralEngine.swift
+  s_bf8790ee6a317c::t_25f85538b81dc6 173-179,423-426,935-944,2659-2663,2667-2668,2684-2729,2812-2813,2824,2832,2843,3550-3566,3911,3946-3947,3957,4027,4049,4437,4445,4457,4463,4474-4475,4490-4491,4498,4584-4585,4587,4624-4656,4720,4752,4758
+swift/Sources/ChatporteurCore/Server/APIProtocol.swift
+  s_bf8790ee6a317c::t_7f114c061e09ef 53,99,510,790
+swift/Tests/ChatporteurCoreTests/KernelTests.swift
+  s_bf8790ee6a317c::t_eb14b051db22cb 12
+swift/Tests/ChatporteurCoreTests/ModelTests.swift
+  s_bf8790ee6a317c::t_061087ba16b96c 325,334,371
+swift/Tests/ChatporteurCoreTests/SamplingTests.swift
+  s_bf8790ee6a317c::t_ea6073381ae05d 1-246
+tests/test_quality.py
+  s_bf8790ee6a317c::t_dfe1c42b5a00ca 111-131
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e4b1c53093f46fba4f30833dc72ea7a50a77d585",
+  "prompts": {},
+  "sessions": {
+    "s_bf8790ee6a317c": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "c5657a25-4273-4326-8aa5-0565e539038c",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
