@@ -35,6 +35,19 @@ public struct PendingImageAttachment: Sendable, Equatable, Identifiable {
     }
 }
 
+/// A message sent while the model was busy. It goes out on its own once the model is free.
+public struct QueuedMessage: Sendable, Equatable, Identifiable {
+    public let id: UUID
+    /// Chat it was written in, and will be sent in.
+    public let conversationID: UUID
+    public let text: String
+    public let attachments: [PendingImageAttachment]
+
+    public init(id: UUID = UUID(), conversationID: UUID, text: String, attachments: [PendingImageAttachment] = []) {
+        self.id = id; self.conversationID = conversationID; self.text = text; self.attachments = attachments
+    }
+}
+
 /// How much of the prompt of the running reply has been processed.
 public struct PromptProgress: Sendable, Equatable {
     public let processed: Int
@@ -405,6 +418,15 @@ public final class AppState {
     public private(set) var apiServerStatus: APIServerStatus = .stopped
     public private(set) var isGenerating = false
     public private(set) var streamingMessageID: UUID?
+    /// Chat the running reply belongs to. Another chat can be open meanwhile.
+    public private(set) var generatingConversationID: UUID?
+    /// Messages waiting for the model, oldest first. The model writes one reply at a time, so all chats share one queue.
+    ///
+    /// The next one goes out when a reply ends or is stopped. After an error the queue is held, since the next message
+    /// would probably fail too. Without a model it waits until one is loaded. Deleting a chat deletes its messages.
+    public private(set) var queuedMessages: [QueuedMessage] = []
+    /// The last reply failed. The queue goes on with `sendQueuedNow()`, the next message or a newly loaded model.
+    public private(set) var isQueueHeld = false
     /// Set while the model reads the prompt of the running reply.
     public private(set) var promptProgress: PromptProgress?
     public private(set) var liveMetrics: TurnMetrics?
@@ -511,6 +533,11 @@ public final class AppState {
         guard let id = selectedConversationID else { return nil }
         return conversations.first { $0.id == id }
     }
+
+    /// The open chat is the one being answered.
+    public var isAnsweringSelectedChat: Bool { isGenerating && generatingConversationID == selectedConversationID }
+
+    public func queuedMessages(in id: UUID?) -> [QueuedMessage] { queuedMessages.filter { $0.conversationID == id } }
 
     public var filteredConversations: [ConversationRecord] { conversations.filter { $0.matches(searchText) } }
 
@@ -638,7 +665,7 @@ public final class AppState {
         let hasUserInHistory: Bool
         let exactConversation: Bool
 
-        if isGenerating {
+        if isAnsweringSelectedChat {
             let base = countRetainedHistory(includeStreamingAssistant: false)
             hasUserInHistory = base.hasUser
             if let m = liveMetrics, m.promptTokens + m.generatedTokens > 0 {
@@ -756,7 +783,7 @@ public final class AppState {
     }
 
     public var canSend: Bool {
-        !isGenerating && loadState.isReady && (!composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingAttachments.isEmpty)
+        loadState.isReady && (!composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingAttachments.isEmpty)
     }
 
     public func attachmentURL(for attachment: ImageAttachment) -> URL {
@@ -833,17 +860,14 @@ public final class AppState {
 
     @discardableResult
     public func newConversation() -> UUID {
-        if let cur = selectedConversation, cur.messages.isEmpty { return cur.id }
+        if let cur = selectedConversation, cur.messages.isEmpty, queuedMessages(in: cur.id).isEmpty { return cur.id }
         let rec = (try? store.create()) ?? ConversationRecord()
         conversations.insert(rec, at: 0)
         selectedConversationID = rec.id
         return rec.id
     }
 
-    public func select(_ id: UUID) {
-        guard !isGenerating || id == selectedConversationID else { return }
-        selectedConversationID = id
-    }
+    public func select(_ id: UUID) { selectedConversationID = id }
 
     public func rename(_ id: UUID, to title: String) {
         guard let i = conversations.firstIndex(where: { $0.id == id }) else { return }
@@ -854,7 +878,8 @@ public final class AppState {
     }
 
     public func delete(_ id: UUID) {
-        if id == selectedConversationID && isGenerating { stop() }
+        queuedMessages.removeAll { $0.conversationID == id }
+        if id == generatingConversationID { stop() }
         try? store.delete(id: id)
         conversations.removeAll { $0.id == id }
         if selectedConversationID == id { selectedConversationID = conversations.first?.id }
@@ -897,11 +922,44 @@ public final class AppState {
         if loadState.isReady { send(s.prompt) } else { composerText = s.prompt }
     }
 
+    /// Send a message in the open chat, or queue it while the model is busy.
     public func send(_ text: String, attachments: [PendingImageAttachment] = []) {
-        guard !isGenerating, let backend, loadState.isReady else { return }
+        guard backend != nil, loadState.isReady else { return }
+        if selectedConversation == nil { newConversation() }
+        guard let id = selectedConversationID else { return }
+        let message = QueuedMessage(conversationID: id, text: text, attachments: attachments)
+        // Messages of one chat stay in the order they were written, also after an error held the queue.
+        if isGenerating || !queuedMessages(in: id).isEmpty {
+            queuedMessages.append(message)
+            sendQueuedNow(in: id)
+        } else {
+            isQueueHeld = false
+            deliver(message)
+        }
+    }
+
+    public func cancelQueued(_ id: UUID) { queuedMessages.removeAll { $0.id == id } }
+
+    /// Go on with a held queue, starting with the messages of `chat` if it has any.
+    public func sendQueuedNow(in chat: UUID? = nil) {
+        isQueueHeld = false
+        sendNextQueued(in: chat)
+    }
+
+    private func sendNextQueued(in chat: UUID? = nil) {
+        guard !isGenerating, !isQueueHeld, backend != nil, loadState.isReady,
+              let next = queuedMessages.first(where: { $0.conversationID == chat }) ?? queuedMessages.first else { return }
+        if deliver(next) { cancelQueued(next.id) } else { isQueueHeld = true }
+    }
+
+    /// Add a message to its chat and start the reply. False if it can't be sent, with the reason in the error banner.
+    @discardableResult
+    private func deliver(_ message: QueuedMessage) -> Bool {
+        guard !isGenerating, let backend, loadState.isReady else { return false }
+        let attachments = message.attachments
         if !attachments.isEmpty && loadState.info?.supportsVision != true {
             errorBanner = "The loaded model does not support image inputs. Switch to Nano for vision."
-            return
+            return false
         }
         var saved: [ImageAttachment] = []
         for a in attachments {
@@ -911,14 +969,14 @@ public final class AppState {
                                                       width: a.width, height: a.height, displayName: a.displayName))
             } catch {
                 errorBanner = "Could not save attached image: \(error.localizedDescription)"
-                return
+                return false
             }
         }
-        if selectedConversation == nil { newConversation() }
-        guard var i = index(of: selectedConversationID) else { return }
-        conversations[i].append(ChatMessage(role: .user, content: text, attachments: saved))
+        guard var i = index(of: message.conversationID) else { return false }
+        conversations[i].append(ChatMessage(role: .user, content: message.text, attachments: saved))
         i = bumpToTop(i)
         startAssistantTurn(in: i, backend: backend)
+        return true
     }
 
     public func regenerate() {
@@ -970,6 +1028,7 @@ public final class AppState {
         conversations[i].append(msg)
         save(conversations[i])
         streamingMessageID = msg.id
+        generatingConversationID = convID
         isGenerating = true
         liveMetrics = nil
         promptProgress = nil
@@ -983,6 +1042,7 @@ public final class AppState {
             var lastFlush = Date.distantPast
             var lastMetricsFlush = Date.distantPast
             var note: String?
+            var failed = false
             var finalMetrics: TurnMetrics?
 
             @MainActor func flush(_ force: Bool = false) {
@@ -1029,11 +1089,12 @@ public final class AppState {
             } catch {
                 if Task.isCancelled { note = "Stopped" } else {
                     note = "Error: \(error.localizedDescription)"
+                    failed = true
                     self?.errorBanner = error.localizedDescription
                 }
             }
             flush(true)
-            self?.finishTurn(convID, msg.id, metrics: finalMetrics ?? self?.liveMetrics, note: note)
+            self?.finishTurn(convID, msg.id, metrics: finalMetrics ?? self?.liveMetrics, note: note, failed: failed)
         }
     }
 
@@ -1055,7 +1116,7 @@ public final class AppState {
         f(&conversations[ci].messages[mi])
     }
 
-    private func finishTurn(_ convID: UUID, _ msgID: UUID, metrics: TurnMetrics?, note: String?) {
+    private func finishTurn(_ convID: UUID, _ msgID: UUID, metrics: TurnMetrics?, note: String?, failed: Bool) {
         mutateMessage(convID, msgID) { m in
             m.reasoning = m.reasoning.trimmingCharacters(in: .whitespacesAndNewlines)
             m.content = m.content.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1070,8 +1131,11 @@ public final class AppState {
         isGenerating = false
         streamingMessageID = nil
         promptProgress = nil
+        generatingConversationID = nil
         generationTask = nil
         refreshDiskSessionCacheUsage()
+        isQueueHeld = failed && !queuedMessages.isEmpty
+        sendNextQueued()
     }
 
     // MARK: Model lifecycle
@@ -1250,6 +1314,7 @@ public final class AppState {
                 if limitMoved || self.diskSessionCacheEnabled != cfg.diskSessionCacheEnabled { self.syncDiskSessionCache() }
                 self.refreshDiskSessionCacheUsage()
                 self.syncAPIServer()
+                self.sendQueuedNow()
             } catch {
                 guard self.backend === b else { await b.unload(); return }
                 if error is CancellationError || Task.isCancelled {

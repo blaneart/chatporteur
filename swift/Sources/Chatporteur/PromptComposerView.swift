@@ -213,9 +213,10 @@ struct PromptComposerView: View {
                     ContextWindowPill()
                     Spacer(minLength: 6)
                     if state.selectedConversation?.messages.isEmpty == false {
-                        TabbyView(model: state.selectedModel, placement: .composer, thinking: state.isGenerating)
+                        TabbyView(model: state.selectedModel, placement: .composer, thinking: state.isAnsweringSelectedChat)
                     }
-                    sendButton
+                    if state.isAnsweringSelectedChat { stopButton }
+                    if !state.isAnsweringSelectedChat || state.canSend { sendButton }
                 }
             }
             .padding(.horizontal, 12).padding(.top, 12).padding(.bottom, 7)
@@ -261,7 +262,6 @@ struct PromptComposerView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(state.isGenerating)
         .help(state.supportsVision
               ? "Attach image (⇧⌘A) · Paste (⌘V) or drop images"
               : "Vision weights not installed for this model — click for details")
@@ -277,24 +277,32 @@ struct PromptComposerView: View {
         }
     }
 
-    private var sendButton: some View {
-        let busy = state.isGenerating
-        return Button {
-            if busy { state.stop() } else { state.sendComposer() }
-        } label: {
+    private var stopButton: some View {
+        Button { state.stop() } label: {
             HStack(spacing: 6) {
-                if busy { Image(systemName: "stop.fill").font(.system(size: 10)) }
-                Text(busy ? "Stop" : "Send")
+                Image(systemName: "stop.fill").font(.system(size: 10))
+                Text("Stop")
             }
             .font(.system(size: 13, weight: .semibold))
             .frame(width: 72, height: 36)
-            .background(RoundedRectangle(cornerRadius: 8)
-                .fill(busy ? Theme.ink : Color(red: 1, green: 0.51, blue: 0.18)))
-            .foregroundStyle(busy ? Theme.paper : Color(red: 0.2, green: 0.1, blue: 0.06))
+            .background(RoundedRectangle(cornerRadius: 8).fill(Theme.ink))
+            .foregroundStyle(Theme.paper)
         }
         .buttonStyle(.plain)
-        .disabled(!busy && !state.canSend)
-        .help(busy ? "Stop generation (⌘.)" : "Send (↩) · New line (⇧↩)")
+        .help(state.queuedMessages.isEmpty ? "Stop the reply (⌘.)" : "Stop the reply and send the next queued message (⌘.)")
+    }
+
+    private var sendButton: some View {
+        Button { state.sendComposer() } label: {
+            Text(state.isGenerating ? "Queue" : "Send")
+                .font(.system(size: 13, weight: .semibold))
+                .frame(width: 72, height: 36)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color(red: 1, green: 0.51, blue: 0.18)))
+                .foregroundStyle(Color(red: 0.2, green: 0.1, blue: 0.06))
+        }
+        .buttonStyle(.plain)
+        .disabled(!state.canSend)
+        .help(state.isGenerating ? "Send when the current reply ends (↩) · New line (⇧↩)" : "Send (↩) · New line (⇧↩)")
     }
 }
 

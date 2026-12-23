@@ -17,8 +17,9 @@ struct TranscriptView: View {
 
     var body: some View {
         let messages = state.selectedConversation?.messages ?? []
+        let queued = state.queuedMessages(in: state.selectedConversationID)
         ZStack(alignment: .bottom) {
-            if messages.isEmpty {
+            if messages.isEmpty && queued.isEmpty {
                 EmptyStateView()
             } else {
                 ScrollView {
@@ -30,6 +31,7 @@ struct TranscriptView: View {
                                 .equatable()
                                 .id(msg.id)
                         }
+                        ForEach(queued) { QueuedMessageRow(message: $0, isFirst: $0.id == queued.first?.id) }
                     }
                     .frame(maxWidth: Theme.readingWidth)
                     .padding(.horizontal, 28)
@@ -51,7 +53,7 @@ struct TranscriptView: View {
                 .onChange(of: streamTick) { _, _ in
                     if follow { position.scrollTo(edge: .bottom) }
                 }
-                .onChange(of: messages.count) { _, _ in
+                .onChange(of: messages.count + queued.count) { _, _ in
                     follow = true
                     position.scrollTo(edge: .bottom)
                 }
@@ -200,6 +202,51 @@ struct UserBubble: View {
         .sheet(item: $previewAttachment) { a in
             ImagePreviewSheet(url: state.attachmentURL(for: a), attachment: a)
         }
+    }
+}
+
+/// A message that waits for the model, with the reason and a way to take it back.
+struct QueuedMessageRow: View {
+    @Environment(AppState.self) private var state
+    let message: QueuedMessage
+    let isFirst: Bool
+
+    var body: some View {
+        HStack(alignment: .top) {
+            Spacer(minLength: 80)
+            VStack(alignment: .trailing, spacing: 5) {
+                HStack(alignment: .top, spacing: 8) {
+                    if !message.attachments.isEmpty {
+                        Label("\(message.attachments.count)", systemImage: "photo").font(.system(size: 12))
+                    }
+                    if !message.text.isEmpty {
+                        Text(message.text).font(.system(size: 14)).lineSpacing(2).textSelection(.enabled)
+                    }
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 15).padding(.vertical, 10)
+                .background(RoundedRectangle(cornerRadius: 12)
+                    .strokeBorder(Theme.separator, style: StrokeStyle(lineWidth: 1.2, dash: [5, 4])))
+                HStack(spacing: 10) {
+                    Label(reason, systemImage: state.isQueueHeld ? "pause.circle" : "clock")
+                    if state.isQueueHeld && isFirst {
+                        Button("Send now") { state.sendQueuedNow(in: message.conversationID) }
+                            .disabled(!state.loadState.isReady)
+                    }
+                    Button("Cancel") { state.cancelQueued(message.id) }
+                }
+                .buttonStyle(.link)
+                .font(.system(size: 11.5)).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var reason: String {
+        if !state.loadState.isReady { return "Waits for a model" }
+        if state.isQueueHeld { return "Not sent yet" }
+        if !state.isAnsweringSelectedChat, let id = state.generatingConversationID,
+           let other = state.conversations.first(where: { $0.id == id }) { return "Queued behind “\(other.title)”" }
+        return "Queued"
     }
 }
 

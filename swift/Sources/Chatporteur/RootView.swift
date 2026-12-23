@@ -89,7 +89,6 @@ struct StatusChromeRow: View {
                 ChromeButton(symbol: "sidebar.left", help: "Show Sidebar (⌘\\)") { state.isSidebarVisible = true }
             } else {
                 ChromeButton(symbol: "square.and.pencil", help: "New Chat (⌘N)") { state.newConversation() }
-                    .disabled(state.isGenerating)
             }
             Spacer(minLength: 4)
             ModelPicker()
