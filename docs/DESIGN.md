@@ -284,6 +284,29 @@ token, and later text then follows a different path. See the
 The earlier cache-routed preset remains available through the `--zero-sync`
 CLI flags as a benchmark control.
 
+## Transcribing speech with Voxtral
+
+`transcribe` runs [Voxtral Mini 4B Realtime](https://huggingface.co/mistralai/Voxtral-Mini-4B-Realtime-2602) in its own
+[engine](../swift/Sources/ChatporteurCore/Voxtral/VoxtralEngine.swift). The app doesn't use it yet.
+
+```bash
+chatporteur-swift convert-voxtral <mistral download> models/voxtral
+chatporteur-swift transcribe models/voxtral recording.m4a
+```
+
+A causal encoder turns every 80 ms of audio into one vector. The decoder adds that vector to the embedding of its last
+token and emits one token, usually "nothing yet". Audio goes through in whole 80 ms blocks, so a recording gives the same
+text however it was cut up. Neither model looks back further than its window: 15 s for the encoder, 11 minutes for the
+decoder. The attention caches wrap around at that size.
+
+- **Delay.** The text runs a fixed time behind the audio, 80 ms to 2.4 s. A longer delay is more accurate. `transcribe`
+  uses 2.4 s, and `--delay 480` is Mistral's advice for live use.
+- **Weights.** The converter keeps the audio encoder and the embedding, which is also the output head, at 8 bits and
+  the decoder at 4, for 3.0 GiB. With 4 bits everywhere, French speech drifted into English more often at short delays.
+- **Memory.** Voxtral has its own command queue and pins nothing. Next to Nano on a 48 GB Mac there isn't room to pin both.
+- **Checks.** With the full-size weights, all seven sample clips of [voxtral.c](https://github.com/antirez/voxtral.c)
+  give the same text as that program.
+
 ## Tests
 
 ```bash
@@ -335,5 +358,7 @@ run a head-to-head speed or quality comparison with these projects.
   policy and ARM64 argmax implementation.
 - Early routing and cache design drew on `loop-engine`, and speculative
   n-gram drafting draws on [Yukon’s MLX.fast](https://yukon.org/mlxfast).
+- [voxtral.c](https://github.com/antirez/voxtral.c) documents Voxtral's inference. The engine here follows its padding
+  and decoding schedule and is checked against its output.
 - [oMLX](https://github.com/jundot/omlx) informed the Metal projection kernels
   and expert residency work.

@@ -30,10 +30,11 @@ let package = Package(
         ),
         .target(
             name: "ChatporteurCore",
-            exclude: ["Metal/MistralShaders.metal"],
+            exclude: ["Metal/MistralShaders.metal", "Metal/VoxtralShaders.metal"],
             linkerSettings: [
                 .linkedFramework("Metal"),
                 .linkedFramework("Accelerate"),
+                .linkedFramework("AudioToolbox"),
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("ImageIO"),
             ],

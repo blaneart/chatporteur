@@ -345,6 +345,8 @@ public final class MetalContext: @unchecked Sendable {
     public let device: MTLDevice
     public let queue: MTLCommandQueue
     public let library: MTLLibrary
+    /// Kernels of a second model, looked up when `library` lacks a name.
+    private let extraLibrary: MTLLibrary?
     private var pipelines: [String: MTLComputePipelineState] = [:]
     private let lock = NSLock()
     private let pipelineLock: UnsafeMutablePointer<os_unfair_lock> = {
@@ -369,6 +371,7 @@ public final class MetalContext: @unchecked Sendable {
         } catch {
             throw MetalError.libraryCompile("\(error)")
         }
+        extraLibrary = nil
         if #available(macOS 15.0, *) {
             let desc = MTLResidencySetDescriptor()
             desc.label = "chatporteur.weights"
@@ -378,6 +381,21 @@ public final class MetalContext: @unchecked Sendable {
                 q.addResidencySet(rs)
             }
         }
+    }
+
+    /// A context for a second model on the same device. It reuses `other`'s compiled kernels and adds `extraSource`.
+    /// It has its own queue and pins nothing, so its buffers don't count against `other`'s residency set: with Nano
+    /// loaded, 3 GiB more in that set makes Nano's next command buffer fail for lack of memory.
+    public init(sharing other: MetalContext, extraSource: String) throws {
+        device = other.device
+        library = other.library
+        guard let q = device.makeCommandQueue() else { throw MetalError.allocation("command queue") }
+        queue = q
+        let opts = MTLCompileOptions()
+        opts.mathMode = .fast
+        opts.languageVersion = .version3_1
+        do { extraLibrary = try device.makeLibrary(source: extraSource, options: opts) }
+        catch { throw MetalError.libraryCompile("\(error)") }
     }
 
     /// Shared default context (lazily created).
@@ -392,7 +410,9 @@ public final class MetalContext: @unchecked Sendable {
         os_unfair_lock_lock(pipelineLock)
         if let p = pipelines[name] { os_unfair_lock_unlock(pipelineLock); return p }
         os_unfair_lock_unlock(pipelineLock)
-        guard let fn = library.makeFunction(name: name) else { throw MetalError.missingFunction(name) }
+        guard let fn = library.makeFunction(name: name) ?? extraLibrary?.makeFunction(name: name) else {
+            throw MetalError.missingFunction(name)
+        }
         let p = try device.makeComputePipelineState(function: fn)
         os_unfair_lock_lock(pipelineLock)
         pipelines[name] = p

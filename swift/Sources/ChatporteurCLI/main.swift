@@ -1623,6 +1623,11 @@ usage: chatporteur-swift <command>
   bench-kernels [--iters N] [--baseline | --no-fast-moe | --no-fast-draft-head]
   test-tokenize <model_dir> <prompt>
   synthetic-generate [tokens]
+  convert-voxtral <mistral_dir> <output_dir> [--encoder-bits 8] [--decoder-bits 4] [--embedding-bits 8]
+      Shrink Mistral's Voxtral Mini 4B Realtime checkpoint for transcribe.
+  transcribe <voxtral_dir> <audio file>... [--delay 2400] [--chunk SECONDS] [--json]
+      --delay: milliseconds the text runs behind the audio, 80 to 2400. Longer is more accurate; 480 suits live use.
+      --chunk: feed the audio in pieces, as a microphone would.
   quality <model_dir> [--flash-turbo]  Read benchmark cases as JSON lines on stdin (benchmarks/quality.py).
   trace <model_dir> [--prompt TEXT | --ids 1,2,3] [--dump DIR]
   generate <model_dir> (--prompt TEXT | --prompt-file F) [--image PATH ...] [--max-tokens N] [--max-context 32768] [--effort low|high|max]
@@ -1681,6 +1686,12 @@ do {
     case "serve":
         guard args.count >= 2 else { fail("serve <model_dir> [--port 8766]") }
         try serve(args[1], Array(args[2...]))
+    case "convert-voxtral":
+        guard args.count >= 3 else { fail("convert-voxtral <mistral_dir> <output_dir>") }
+        try convertVoxtral(args[1], args[2], args)
+    case "transcribe":
+        guard args.count >= 3 else { fail("transcribe <voxtral_dir> <audio file>...") }
+        try transcribe(args[1], Array(args[2...]))
     case "synthetic-generate":
         try syntheticGenerate(tokens: args.count > 1 ? Int(args[1]) ?? 64 : 64)
     default:
