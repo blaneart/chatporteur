@@ -1,0 +1,23 @@
+swift/Sources/ChatporteurAppCore/Downloads/AdapterDownloads.swift
+  s_4912c28b22ec83::t_0b0bf7712908fc 9,21-22,142,151-152,181,183-188,211,213,236-241
+swift/Sources/ChatporteurAppCore/Downloads/LoRACatalog.swift
+  s_4912c28b22ec83::t_f137f7d4e2ede6 56-64,79-80,85,97,114-115,121,127-130,140-143,154-157,167-170
+swift/Tests/ChatporteurAppTests/AdapterManagerTests.swift
+  s_4912c28b22ec83::t_ea697c24327b2d 2,74-78,89,91,94-95,102-103,105,109-110,112-113,116-117,125-181,184,208
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "34adbcfb2e7cf4053e70c69f7ac9d732307ae96d",
+  "prompts": {},
+  "sessions": {
+    "s_4912c28b22ec83": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a7dad880-2812-43e2-9d2a-f10a4f1acdad",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
