@@ -1,0 +1,174 @@
+=== ma-ladder
+Problem. A ladder 6.5 m long leans against a vertical wall. Its foot is pulled away from the wall at 0.4 m/s. How fast is the top sliding down when the foot is 2.5 m from the wall?
+
+Solution. Let x be the distance of the foot from the wall and y the height of the top. The ladder has constant length, so
+
+x² + y² = 6.5² = 42.25.
+
+When x = 2.5, y² = 42.25 − 6.25 = 36, so y = 6.
+
+Differentiate both sides with respect to time:
+
+2x·(dx/dt) + 2y·(dy/dt) = 0, and therefore dy/dt = −(x/y)·(dx/dt).
+
+Substituting x = 2.5, y = 6 and dx/dt = 0.4 gives
+
+dy/dt = −(2.5/6)·0.4 = −1/6 ≈ −0.167 m/s.
+
+The top is sliding down at about 0.17 m/s. The minus sign shows that the height is decreasing.
+
+Remark. As the ladder approaches the floor, y tends to 0 and the formula predicts an unbounded speed. That is a sign that the model fails near the end: a real ladder leaves the wall before it lands, because the wall can push but can't pull.
+=== ma-dice-maximum
+Problem. Three fair six-sided dice are rolled. Let M be the largest value shown. Find the probability that M = 5 and the expected value of M.
+
+Solution. It is easier to find P(M ≤ k) first. The largest value is at most k exactly when every die shows at most k, so
+
+P(M ≤ k) = (k/6)³ for k = 1, …, 6.
+
+Then P(M = 5) = P(M ≤ 5) − P(M ≤ 4) = (125 − 64)/216 = 61/216 ≈ 0.2824.
+
+For the expected value, use the identity E[M] = Σ P(M ≥ k), with k running from 1 to 6. Since P(M ≥ k) = 1 − P(M ≤ k − 1) = 1 − ((k − 1)/6)³,
+
+E[M] = 6 − (0³ + 1³ + 2³ + 3³ + 4³ + 5³)/216.
+
+The sum of the first five cubes is (5·6/2)² = 225, so E[M] = 6 − 225/216 = 6 − 25/24 = 119/24 ≈ 4.958.
+
+Check. Listing P(M = k)·216 for k = 1 to 6 gives 1, 7, 19, 37, 61, 91, which add up to 216 as they should. The weighted sum is 1 + 14 + 57 + 148 + 305 + 546 = 1071, and 1071/216 = 119/24, in agreement.
+=== ma-irrational
+Claim. The number √2 + √3 is irrational.
+
+Proof. Suppose, for a contradiction, that r = √2 + √3 is rational. Squaring gives
+
+r² = 2 + 2√6 + 3 = 5 + 2√6,
+
+so √6 = (r² − 5)/2. The right-hand side is built from a rational number by squaring, subtracting and halving, so it is rational. It is therefore enough to show that √6 is irrational.
+
+Suppose √6 = a/b, where a and b are positive integers with no common factor. Then a² = 6b². The right-hand side is even, so a² is even, and hence a is even. Write a = 2c. Then 4c² = 6b², or 2c² = 3b². The left-hand side is even, so 3b² is even, and since 3 is odd, b² must be even, and hence b is even. Now a and b are both divisible by 2, which contradicts the choice of a and b. So √6 is irrational, and therefore so is √2 + √3. ∎
+
+The same argument proves more. If p and q are distinct primes, then √p + √q is irrational, because its square is p + q + 2√(pq), and √(pq) is irrational: the prime p divides pq exactly once, whereas it divides any perfect square an even number of times.
+
+Note that the sum of two irrational numbers can be rational. For instance √2 and 3 − √2 are both irrational, and their sum is 3. So the claim really does need a proof.
+=== ma-linear-system
+Problem. A café sells three sizes of coffee. On Monday it sold 20 small, 30 medium and 10 large cups for £158. On Tuesday it sold 25 small, 20 medium and 20 large cups for £180. On Wednesday it sold 10 small, 40 medium and 5 large cups for £146. Find the price of each size.
+
+Solution. Let s, m and l be the prices in pounds. Then
+
+20s + 30m + 10l = 158   (1)
+25s + 20m + 20l = 180   (2)
+10s + 40m + 5l = 146    (3)
+
+Eliminate l. Twice equation (1) minus equation (2):
+
+40s + 60m + 20l − 25s − 20m − 20l = 316 − 180, so 15s + 40m = 136.   (4)
+
+Equation (1) minus twice equation (3):
+
+20s + 30m + 10l − 20s − 80m − 10l = 158 − 292, so −50m = −134 and m = 2.68.
+
+Put this into (4): 15s = 136 − 107.2 = 28.8, so s = 1.92.
+
+Finally, from (3): 5l = 146 − 19.2 − 107.2 = 19.6, so l = 3.92.
+
+Check in (2): 25 × 1.92 + 20 × 2.68 + 20 × 3.92 = 48 + 53.6 + 78.4 = 180. Correct.
+
+A small coffee costs £1.92, a medium £2.68 and a large £3.92.
+=== ma-integration-parts
+Compute the integral I = ∫₀^π e^x sin x dx.
+
+Integrate by parts with u = sin x and dv = e^x dx, so that du = cos x dx and v = e^x:
+
+I = [e^x sin x]₀^π − ∫₀^π e^x cos x dx.
+
+The boundary term vanishes, because sin 0 = sin π = 0. So I = −J, where J = ∫₀^π e^x cos x dx.
+
+Integrate J by parts in the same way, with u = cos x and dv = e^x dx:
+
+J = [e^x cos x]₀^π + ∫₀^π e^x sin x dx = (−e^π − 1) + I.
+
+Now I = −J = e^π + 1 − I, and hence 2I = e^π + 1. Therefore
+
+I = (e^π + 1)/2 ≈ (23.1407 + 1)/2 ≈ 12.0703.
+
+As a check, an antiderivative of e^x sin x is F(x) = e^x (sin x − cos x)/2. Differentiating, F′(x) = e^x (sin x − cos x)/2 + e^x (cos x + sin x)/2 = e^x sin x. Then F(π) − F(0) = e^π·(0 + 1)/2 − 1·(0 − 1)/2 = (e^π + 1)/2, which agrees.
+
+A quicker route uses complex numbers. Since sin x is the imaginary part of e^{ix}, the integral is the imaginary part of ∫₀^π e^{(1+i)x} dx = (e^{(1+i)π} − 1)/(1 + i) = −(e^π + 1)/(1 + i) = −(e^π + 1)(1 − i)/2. Its imaginary part is (e^π + 1)/2.
+=== ma-committee-counting
+Problem. A club has 9 women and 7 men. In how many ways can it choose a committee of 5 that contains at least two women and at least one man, if Anna and Boris refuse to serve together?
+
+Solution. First ignore the quarrel. The committee has w women and 5 − w men, where w can be 2, 3 or 4.
+
+w = 2: C(9,2)·C(7,3) = 36·35 = 1260
+w = 3: C(9,3)·C(7,2) = 84·21 = 1764
+w = 4: C(9,4)·C(7,1) = 126·7 = 882
+
+The total is 1260 + 1764 + 882 = 3906.
+
+Now count the committees that contain both Anna and Boris. Three more members are needed, from the other 8 women and 6 men. The whole committee still needs between 2 and 4 women, and Anna is one of them, so the three must include 1, 2 or 3 women.
+
+1 woman, 2 men: C(8,1)·C(6,2) = 8·15 = 120
+2 women, 1 man: C(8,2)·C(6,1) = 28·6 = 168
+3 women, 0 men: C(8,3) = 56
+
+That makes 120 + 168 + 56 = 344. Boris already provides the one man that is needed, so the last case is allowed.
+
+The answer is 3906 − 344 = 3562.
+=== ma-markov-weather
+Problem. In a certain town, a dry day is followed by a dry day with probability 0.8, and a wet day is followed by a wet day with probability 0.6. In the long run, what fraction of days are dry? If today is wet, what is the probability that the day after tomorrow is dry?
+
+Solution. Let d be the long-run fraction of dry days. A dry day arises either from a dry day (probability 0.8) or from a wet one (probability 0.4), so
+
+d = 0.8d + 0.4(1 − d).
+
+This gives d = 0.4d + 0.4, so 0.6d = 0.4 and d = 2/3. Two days in three are dry.
+
+For the second question, start from a wet day. Tomorrow is dry with probability 0.4 and wet with probability 0.6. The day after is then dry with probability
+
+0.4·0.8 + 0.6·0.4 = 0.32 + 0.24 = 0.56.
+
+We can see how quickly the weather forgets today. Let p_n be the probability that day n is dry. Then p_{n+1} = 0.4 p_n + 0.4, and subtracting 2/3 from both sides gives p_{n+1} − 2/3 = 0.4 (p_n − 2/3). The distance from the long-run value shrinks by a factor of 0.4 every day. Starting from p_0 = 0, we get p_n = (2/3)(1 − 0.4^n), and indeed p_2 = (2/3)(0.84) = 0.56. After a week the difference is about 0.001.
+=== ma-fr-suite
+Exercice. On considère la suite (u_n) définie par u_0 = 1 et u_{n+1} = (1/2)u_n + 3 pour tout entier naturel n.
+
+1. Calculer u_1, u_2 et u_3.
+2. Montrer par récurrence que u_n < 6 pour tout n.
+3. On pose v_n = u_n − 6. Montrer que (v_n) est géométrique et en déduire l'expression de u_n.
+4. À partir de quel rang a-t-on u_n > 5,99 ?
+
+Corrigé.
+
+1. u_1 = 0,5 + 3 = 3,5 ; u_2 = 1,75 + 3 = 4,75 ; u_3 = 2,375 + 3 = 5,375.
+
+2. Initialisation : u_0 = 1 < 6. Hérédité : supposons u_n < 6 pour un certain n. Alors (1/2)u_n < 3, donc u_{n+1} = (1/2)u_n + 3 < 6. La propriété est vraie au rang 0 et héréditaire ; elle est donc vraie pour tout entier n.
+
+3. On a v_{n+1} = u_{n+1} − 6 = (1/2)u_n − 3 = (1/2)(u_n − 6) = (1/2)v_n. La suite (v_n) est donc géométrique, de raison 1/2 et de premier terme v_0 = 1 − 6 = −5. On en déduit v_n = −5·(1/2)^n, puis u_n = 6 − 5·(1/2)^n.
+
+4. L'inégalité u_n > 5,99 équivaut à 5·(1/2)^n < 0,01, c'est-à-dire à 2^n > 500. Comme 2^8 = 256 et 2^9 = 512, la condition est satisfaite à partir de n = 9.
+
+Puisque (1/2)^n tend vers 0, la suite (u_n) converge vers 6, ce que confirme le calcul : 6 est l'unique solution de l'équation x = (1/2)x + 3.
+=== ma-modular
+Problem. Find the last two digits of 7^2026, and the remainder when 7^2026 is divided by 11.
+
+Solution. Work modulo 100. The powers of 7 begin 7, 49, 343, 2401. So 7^4 ≡ 1 (mod 100), and only the exponent modulo 4 matters. Since 2026 = 4·506 + 2, we have 7^2026 ≡ 7^2 = 49 (mod 100). The last two digits are 49.
+
+Modulo 11, Fermat's little theorem says 7^10 ≡ 1, so we reduce the exponent modulo 10: 2026 ≡ 6. Now
+
+7^2 = 49 ≡ 5, 7^4 ≡ 25 ≡ 3, 7^6 = 7^4·7^2 ≡ 3·5 = 15 ≡ 4 (mod 11).
+
+The remainder is 4.
+
+We can combine the two results. By the Chinese remainder theorem there is exactly one residue n modulo 1100 with n ≡ 49 (mod 100) and n ≡ 4 (mod 11). Write n = 49 + 100k. Modulo 11 we have 49 ≡ 5 and 100 ≡ 1, so 5 + k ≡ 4, which gives k ≡ −1 ≡ 10. Hence n = 49 + 1000 = 1049. So 7^2026 leaves remainder 1049 on division by 1100. Check: 1049 = 95·11 + 4, as required.
+=== ma-bayes-test
+Problem. A disease affects 1 person in 250. A test detects it in 96% of people who have it, and wrongly reports it in 3% of people who don't. A patient tests positive. How likely is it that they have the disease? What if a second, independent test is also positive?
+
+Solution. Imagine 100,000 people. Of these, 400 have the disease and 99,600 don't.
+
+Among the 400, the test is positive for 0.96 × 400 = 384.
+Among the 99,600, the test is positive for 0.03 × 99,600 = 2,988.
+
+So 3,372 people test positive, and 384 of them are ill. The probability is 384/3372 ≈ 0.114, or about 11%.
+
+The result surprises people because the test is called "96% accurate". But healthy people outnumber ill people by 249 to 1, and a small error rate applied to a large group yields more false alarms than there are true cases.
+
+For the second test, use odds. After the first test the odds are 384 : 2988. A positive result multiplies them by the likelihood ratio 0.96/0.03 = 32. The new odds are 384 × 32 : 2988 = 12288 : 2988, and the probability is 12288/15276 ≈ 0.804.
+
+Two positive results make the disease likely, though still not certain. The calculation assumes that the tests err independently. If the first false alarm was caused by something that would also fool the second test, such as another infection, the second result tells us much less.

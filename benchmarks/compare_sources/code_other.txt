@@ -1,0 +1,215 @@
+=== co-rust-ring
+//! A fixed-capacity ring buffer that overwrites its oldest element when full.
+
+pub struct Ring<T> {
+    slots: Vec<Option<T>>,
+    head: usize,
+    len: usize,
+}
+
+impl<T> Ring<T> {
+    /// Panics if `capacity` is zero: a buffer that can hold nothing is always a mistake at the call site.
+    pub fn new(capacity: usize) -> Self {
+        assert!(capacity > 0, "ring capacity must be positive");
+        let mut slots = Vec::with_capacity(capacity);
+        slots.resize_with(capacity, || None);
+        Ring { slots, head: 0, len: 0 }
+    }
+
+    /// Adds `value` and returns the element it pushed out, if any.
+    pub fn push(&mut self, value: T) -> Option<T> {
+        let capacity = self.slots.len();
+        let tail = (self.head + self.len) % capacity;
+        let evicted = self.slots[tail].replace(value);
+        if self.len == capacity {
+            self.head = (self.head + 1) % capacity;
+        } else {
+            self.len += 1;
+        }
+        evicted
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &T> + '_ {
+        let capacity = self.slots.len();
+        (0..self.len).filter_map(move |i| self.slots[(self.head + i) % capacity].as_ref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overwrites_the_oldest() {
+        let mut ring = Ring::new(3);
+        for n in 1..=3 {
+            assert_eq!(ring.push(n), None);
+        }
+        assert_eq!(ring.push(4), Some(1));
+        assert_eq!(ring.iter().copied().collect::<Vec<_>>(), vec![2, 3, 4]);
+    }
+}
+=== co-ts-inventory
+import { useEffect, useMemo, useState } from "react";
+
+type Item = { sku: string; name: string; onHand: number; reorderAt: number };
+
+interface Props {
+  warehouseId: string;
+  onReorder: (skus: string[]) => Promise<void>;
+}
+
+export function LowStockPanel({ warehouseId, onReorder }: Props) {
+  const [items, setItems] = useState<Item[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setItems(null);
+    setError(null);
+    fetch(`/api/warehouses/${encodeURIComponent(warehouseId)}/items`, { signal: controller.signal })
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+      .then((data: Item[]) => setItems(data))
+      .catch((e: Error) => {
+        // Leaving the page or switching warehouse cancels the request; that isn't an error worth showing.
+        if (e.name !== "AbortError") setError(e.message);
+      });
+    return () => controller.abort();
+  }, [warehouseId]);
+
+  const low = useMemo(
+    () => (items ?? []).filter((i) => i.onHand <= i.reorderAt).sort((a, b) => a.onHand - b.onHand),
+    [items],
+  );
+
+  function toggle(sku: string) {
+    setSelected((current) => {
+      const next = new Set(current);
+      if (!next.delete(sku)) next.add(sku);
+      return next;
+    });
+  }
+
+  if (error) return <p role="alert">Couldn't load the stock list: {error}</p>;
+  if (!items) return <p>Loading…</p>;
+  if (low.length === 0) return <p>Nothing needs reordering.</p>;
+
+  return (
+    <form
+      onSubmit={async (e) => {
+        e.preventDefault();
+        await onReorder([...selected]);
+        setSelected(new Set());
+      }}
+    >
+      {low.map((item) => (
+        <label key={item.sku}>
+          <input type="checkbox" checked={selected.has(item.sku)} onChange={() => toggle(item.sku)} />
+          {item.name} ({item.onHand} left)
+        </label>
+      ))}
+      <button disabled={selected.size === 0}>Reorder {selected.size || ""}</button>
+    </form>
+  );
+}
+=== co-sql-membership
+-- Monthly membership report: joins, leaves and the running total for each branch.
+CREATE TABLE branch (
+    id          integer PRIMARY KEY,
+    name        text NOT NULL UNIQUE
+);
+
+CREATE TABLE membership (
+    id          integer PRIMARY KEY,
+    branch_id   integer NOT NULL REFERENCES branch (id),
+    joined_on   date NOT NULL,
+    left_on     date,
+    CHECK (left_on IS NULL OR left_on >= joined_on)
+);
+
+CREATE INDEX membership_by_branch ON membership (branch_id, joined_on);
+
+WITH months AS (
+    SELECT generate_series(date '2025-01-01', date '2025-12-01', interval '1 month')::date AS month
+),
+changes AS (
+    SELECT branch_id, date_trunc('month', joined_on)::date AS month, 1 AS joins, 0 AS leaves
+    FROM membership
+    UNION ALL
+    SELECT branch_id, date_trunc('month', left_on)::date, 0, 1
+    FROM membership
+    WHERE left_on IS NOT NULL
+),
+monthly AS (
+    SELECT branch_id, month, sum(joins) AS joins, sum(leaves) AS leaves
+    FROM changes
+    GROUP BY branch_id, month
+)
+SELECT
+    b.name,
+    m.month,
+    coalesce(c.joins, 0)  AS joined,
+    coalesce(c.leaves, 0) AS left,
+    (SELECT coalesce(sum(p.joins - p.leaves), 0)
+     FROM monthly p
+     WHERE p.branch_id = b.id AND p.month <= m.month) AS members_at_month_end
+FROM branch b
+CROSS JOIN months m
+LEFT JOIN monthly c ON c.branch_id = b.id AND c.month = m.month
+ORDER BY b.name, m.month;
+=== co-go-limiter
+// Package limiter caps how many requests each client may make in a sliding window.
+package limiter
+
+import (
+	"net/http"
+	"strconv"
+	"sync"
+	"time"
+)
+
+type Limiter struct {
+	mu     sync.Mutex
+	limit  int
+	window time.Duration
+	hits   map[string][]time.Time
+	now    func() time.Time
+}
+
+func New(limit int, window time.Duration) *Limiter {
+	return &Limiter{limit: limit, window: window, hits: make(map[string][]time.Time), now: time.Now}
+}
+
+// Allow records a request from key. If the client is over its limit, it returns how long to wait.
+func (l *Limiter) Allow(key string) (time.Duration, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	now := l.now()
+	cutoff := now.Add(-l.window)
+	recent := l.hits[key]
+	for len(recent) > 0 && !recent[0].After(cutoff) {
+		recent = recent[1:]
+	}
+	if len(recent) >= l.limit {
+		l.hits[key] = recent
+		return recent[0].Sub(cutoff), false
+	}
+	l.hits[key] = append(recent, now)
+	return 0, true
+}
+
+func (l *Limiter) Wrap(next http.Handler, key func(*http.Request) string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wait, ok := l.Allow(key(r))
+		if !ok {
+			// Round up: telling a client to retry in 0 seconds invites it straight back.
+			seconds := int((wait + time.Second - 1) / time.Second)
+			w.Header().Set("Retry-After", strconv.Itoa(seconds))
+			http.Error(w, "too many requests", http.StatusTooManyRequests)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
