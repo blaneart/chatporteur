@@ -575,10 +575,12 @@ public final class AppState {
                 systemMemoryGiB: Double = MemorySampler.systemTotalGiB,
                 gpuSafeBudgetGiB: Double = MemorySampler.gpuSafeBudgetGiB,
                 diskSessionCacheDirectory: URL = DiskSessionStore.defaultDirectory,
+                packedRoot: URL? = nil,
                 backendFactory: @escaping @MainActor () -> any InferenceBackend = AppState.defaultBackend) {
         self.systemMemoryGiB = systemMemoryGiB
         self.gpuSafeBudgetGiB = gpuSafeBudgetGiB
         self.diskSessionCacheDirectory = diskSessionCacheDirectory
+        self.packedRoot = packedRoot ?? AppStoragePaths.root
         self.downloads = downloads ?? ModelDownloads()
         self.adapters = adapters ?? AdapterDownloads()
         self.store = store
@@ -1803,11 +1805,13 @@ public final class AppState {
 
     // MARK: NVMe packed-experts cache
 
+    /// Folder that holds `packed/`: Application Support, or a temporary folder in tests.
+    private let packedRoot: URL
+
     /// `~/Library/Application Support/Chatporteur/packed/<model-folder-name>`.
-    public nonisolated static func defaultPackedDirectory(forModel modelPath: String) -> String {
-        let base = AppStoragePaths.root
+    private func defaultPackedDirectory(forModel modelPath: String) -> String {
         let name = URL(fileURLWithPath: modelPath).standardizedFileURL.lastPathComponent
-        return base.appendingPathComponent("packed/\(name.isEmpty ? "model" : name)").path
+        return packedRoot.appendingPathComponent("packed/\(name.isEmpty ? "model" : name)").path
     }
 
     public var resolvedPackedExpertsPath: String {
@@ -1815,7 +1819,7 @@ public final class AppState {
         if !p.isEmpty { return (p as NSString).expandingTildeInPath }
         let embedded = (modelPath as NSString).appendingPathComponent("packed_experts")
         if !modelPath.isEmpty && PackedExperts.hasPack(in: embedded) { return embedded }
-        return Self.defaultPackedDirectory(forModel: modelPath)
+        return defaultPackedDirectory(forModel: modelPath)
     }
 
     private func packedInputsChanged(_ changed: Bool) {

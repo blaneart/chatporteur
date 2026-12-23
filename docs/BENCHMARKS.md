@@ -416,6 +416,21 @@ doesn't explain the gap above. An engine change that is meant to be harmless
 should land near the two middle rows. A KL of 0.001
 would be far above them and still about 1/187 of what 2-bit experts cost.
 
+### FP8 context cache
+
+The engine now stores the main layers' context cache as FP8, the format
+Mistral runs this model with. The same comparison, with only 2-bit Nano's cache
+and prompt chunk changed (256-token chunks are bit-identical to 32):
+
+| 2-bit Nano's cache | Mean KL to native 4-bit (nats) | Same top token | Perplexity |
+| --- | ---: | ---: | ---: |
+| FP32 | 0.1873 [0.1668, 0.2081] | 84.8% | 3.456 |
+| FP8 | 0.1879 [0.1675, 0.2085] | 84.8% | 3.458 |
+
+The reference was recorded with an FP32 cache, which favors FP32 slightly. Both
+formats pass 81 of the 102 prompts, and no prompt changes result. Ninety replies
+are token-identical and twelve are worded differently.
+
 ### What the numbers can't show
 
 - **Not the distance from Mistral's original weights.** The 4-bit checkpoint
@@ -597,6 +612,11 @@ replies, decode speed was within 2% of before. The 102 quality prompts
 gave token-identical replies in all three versions (81 passes). Prompts of 34 to 42
 tokens wait 17 to 24 ms longer for the first token, because a single block
 of 32 tokens shares few experts.
+
+With the [FP8 context cache](#fp8-context-cache), Nano read 139,888 tokens of this
+repository's source at 303 tokens/s (7 min 41 s), found all three facts hidden at 5%, 50%
+and 93% of the text, and wrote 221 tokens at 42.6 tokens/s. With an FP32 cache, a context
+of 131,072 tokens ran out of GPU memory on the same Mac. One run.
 
 ### Reproduce the comparison
 
