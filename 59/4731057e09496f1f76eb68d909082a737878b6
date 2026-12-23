@@ -1,0 +1,19 @@
+swift/Sources/Chatporteur/TabbyView.swift
+  s_4912c28b22ec83::t_c6ee611464f1ff 1,21,30-32,35-40,43-53,56,62-168
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "594731057e09496f1f76eb68d909082a737878b6",
+  "prompts": {},
+  "sessions": {
+    "s_4912c28b22ec83": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a7dad880-2812-43e2-9d2a-f10a4f1acdad",
+        "model": "unknown"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
