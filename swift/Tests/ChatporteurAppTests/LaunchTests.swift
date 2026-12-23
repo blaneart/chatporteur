@@ -13,8 +13,12 @@ final class LaunchTests: XCTestCase {
     override func setUp() async throws {
         suite = "LaunchTests.\(UUID().uuidString)"
         dir = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
-        try FileManager.default.createDirectory(at: checkpoint, withIntermediateDirectories: true)
-        try Data("{}".utf8).write(to: checkpoint.appendingPathComponent("config.json"))
+        try writeCheckpoint(checkpoint)
+    }
+
+    private func writeCheckpoint(_ url: URL) throws {
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        for name in ["config.json", "model.safetensors"] { try Data("{}".utf8).write(to: url.appendingPathComponent(name)) }
     }
 
     override func tearDown() async throws {
@@ -24,9 +28,9 @@ final class LaunchTests: XCTestCase {
 
     private var checkpoint: URL { dir.appendingPathComponent("model") }
 
-    private func launch() -> AppState {
+    private func launch(memoryGiB: Double = 48) -> AppState {
         AppState(store: ConversationStore(directory: dir.appendingPathComponent("chats")), defaults: defaults,
-                 sampleMemory: false, diskSessionCacheDirectory: dir.appendingPathComponent("sessions")) { [unowned self] in
+                 sampleMemory: false, systemMemoryGiB: memoryGiB, diskSessionCacheDirectory: dir.appendingPathComponent("sessions")) { [unowned self] in
             let b = MockBackend(); self.created.append(b); return b
         }
     }
@@ -70,8 +74,7 @@ final class LaunchTests: XCTestCase {
         XCTAssertNil(missing.errorBanner)
 
         launch().useNVMeStreaming = true
-        try FileManager.default.createDirectory(at: checkpoint, withIntermediateDirectories: true)
-        try Data("{}".utf8).write(to: checkpoint.appendingPathComponent("config.json"))
+        try writeCheckpoint(checkpoint)
         let unpacked = launch()
         unpacked.packedExpertsPath = dir.appendingPathComponent("no-pack").path
         unpacked.loadLastUsedModel()
@@ -83,6 +86,69 @@ final class LaunchTests: XCTestCase {
         demo.loadLastUsedModel()
         XCTAssertEqual(demo.loadState, .idle)
         XCTAssertEqual(created.count, 0)
+    }
+
+    /// Flash was used last, with its experts streamed from the SSD, and then deleted.
+    func testLaunchWithoutTheFlashCheckpoint() async throws {
+        let flash = dir.appendingPathComponent("flash")
+        let old = launch()
+        old.modelPath = dir.appendingPathComponent("no-nano").path
+        old.selectModel(.flash)
+        old.modelPath = flash.path
+        old.useNVMeStreaming = true
+        old.ramBudgetGB = 24
+
+        let alone = launch()
+        alone.loadLastUsedModel()
+        XCTAssertEqual(alone.loadState, .idle, "Nano is not installed either")
+        XCTAssertEqual(alone.selectedModel, .flash)
+        XCTAssertNil(alone.errorBanner)
+
+        defaults.set(checkpoint.path, forKey: "modelPath")   // Nano's
+        let small = launch(memoryGiB: 16)
+        small.loadLastUsedModel()
+        XCTAssertEqual(small.loadState, .idle, "Nano doesn't fit in this Mac's memory")
+        XCTAssertEqual(small.selectedModel, .flash)
+
+        let s = launch()
+        s.loadLastUsedModel()
+        try await waitUntilReady(s)
+        XCTAssertEqual(s.selectedModel, .nano)
+        XCTAssertEqual(s.loadedConfiguration?.modelPath, checkpoint.path)
+        XCTAssertNil(s.errorBanner)
+        await s.unload().value
+        s.selectModel(.flash)
+        XCTAssertEqual(s.modelPath, flash.path, "Flash keeps its settings")
+        XCTAssertEqual(s.ramBudgetGB, 24)
+
+        // With its checkpoint in place Flash is loaded as before.
+        try writeCheckpoint(flash)
+        try writeStubPack(to: flash.path)
+        let back = launch()
+        back.packedExpertsPath = flash.path
+        back.loadLastUsedModel()
+        try await waitUntilReady(back)
+        XCTAssertEqual(back.selectedModel, .flash)
+    }
+
+    func testAHalfDeletedCheckpointCountsAsMissing() throws {
+        XCTAssertTrue(AppState.hasCheckpoint(at: checkpoint.path))
+        let index = checkpoint.appendingPathComponent("model.safetensors.index.json")
+        try Data(#"{"weight_map":{"a":"model.safetensors","b":"model-2.safetensors"}}"#.utf8).write(to: index)
+        XCTAssertFalse(AppState.hasCheckpoint(at: checkpoint.path))
+        launch().modelPath = checkpoint.path
+        let s = launch()
+        s.loadLastUsedModel()
+        XCTAssertEqual(s.loadState, .idle)
+        XCTAssertNil(s.errorBanner)
+
+        try FileManager.default.removeItem(at: index)
+        try FileManager.default.removeItem(at: checkpoint.appendingPathComponent("model.safetensors"))
+        XCTAssertFalse(AppState.hasCheckpoint(at: checkpoint.path))
+        XCTAssertFalse(AppState.hasCheckpoint(at: ""))
+        if FileManager.default.fileExists(atPath: testNanoModelDirectory) {
+            XCTAssertTrue(AppState.hasCheckpoint(at: testNanoModelDirectory), "the real one")
+        }
     }
 
     func testClosingTheWindowQuitsOnlyWithoutTheAPIServer() {

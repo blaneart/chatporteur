@@ -1386,6 +1386,18 @@ public final class AppState {
         }
     }
 
+    /// The folder has a configuration and all of its weight files. An interrupted deletion can leave some of them.
+    nonisolated static func hasCheckpoint(at path: String) -> Bool {
+        let fm = FileManager.default, dir = URL(fileURLWithPath: path)
+        guard !path.isEmpty, fm.fileExists(atPath: dir.appendingPathComponent("config.json").path) else { return false }
+        if let data = try? Data(contentsOf: dir.appendingPathComponent("model.safetensors.index.json")) {
+            let index = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            guard let files = index?["weight_map"] as? [String: String], !files.isEmpty else { return false }
+            return Set(files.values).allSatisfy { fm.fileExists(atPath: dir.appendingPathComponent($0).path) }
+        }
+        return ((try? fm.contentsOfDirectory(atPath: path)) ?? []).contains { $0.hasSuffix(".safetensors") }
+    }
+
     private func finishCancelledLoad() {
         loadState = .idle
         loadedConfiguration = nil
@@ -1398,14 +1410,23 @@ public final class AppState {
     /// Load the model used last, once per launch. Does nothing when there is none to load: nothing was saved yet, the
     /// checkpoint or its packed experts are gone, or the app died during the last automatic load. Another try right after
     /// a crash could crash every launch, so that one is left to the user.
+    ///
+    /// If Flash was used last and its checkpoint is gone, Nano is loaded instead when it is installed. Flash keeps its
+    /// settings and stays in the model picker.
     public func loadLastUsedModel() {
         guard !didAutoLoad else { return }
         didAutoLoad = true
         guard !nativeDemoMode, loadState == .idle, defaults.string(forKey: Key.selection) != nil else { return }
         let died = defaults.bool(forKey: Key.autoLoading)
         defaults.removeObject(forKey: Key.autoLoading)
-        let config = URL(fileURLWithPath: modelPath).appendingPathComponent("config.json").path
-        guard !died, !needsModelFolder, FileManager.default.fileExists(atPath: config), nvmeLoadBlocker == nil else { return }
+        guard !died else { return }
+        if selectedModel == .flash, !Self.hasCheckpoint(at: modelPath) {
+            // Nano's original keys have no prefix, see `modelKey`.
+            let nano = defaults.string(forKey: Key.model) ?? BackendConfiguration.defaultModelPath
+            guard Self.hasCheckpoint(at: nano), nanoFitsResident || defaults.bool(forKey: Key.useNVMe) else { return }
+            selectModel(.nano)
+        }
+        guard Self.hasCheckpoint(at: modelPath), nvmeLoadBlocker == nil else { return }
         defaults.set(true, forKey: Key.autoLoading)
         load()
         let task = loadTask
