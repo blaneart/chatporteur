@@ -355,6 +355,8 @@ public final class AppState {
     }
     public private(set) var activeLoRASummary: LoadedLoRASummary?
     public private(set) var isApplyingAdapter = false
+    /// The equipped adapter's files were replaced, and the loaded model still has the old weights.
+    private var adapterWasUpdated = false
 
     // MARK: Layout
     public var isSidebarVisible = true
@@ -609,28 +611,49 @@ public final class AppState {
     /// Equip an installed adapter, or return to the base model. Downloads never change the selection.
     public func selectAdapter(_ adapter: LoRAAdapterDescriptor?) {
         guard canSwitchModels, selectedAdapterID != adapter?.id else { return }
-        let path: String?
         if let adapter {
-            guard adapter.model == selectedModel, let url = adapters.installedURL(for: adapter) else { return }
-            path = url.path
-        } else {
-            path = nil
+            guard adapter.model == selectedModel, adapters.isInstalled(adapter) else { return }
         }
-
-        let previousID = selectedAdapterID
-        let previousSummary = activeLoRASummary
+        let previous = (id: selectedAdapterID, summary: activeLoRASummary)
         selectedAdapterID = adapter?.id
         activeLoRASummary = nil
         persist()
+        applySelectedAdapter(orReturnTo: previous)
+    }
 
+    /// Install the newer version of an adapter. If it is equipped, the loaded model goes over to the new weights, once it has
+    /// finished the reply it may be writing.
+    public func updateAdapter(_ adapter: LoRAAdapterDescriptor) {
+        adapters.download(adapter) { [weak self] in
+            guard let self, self.selectedAdapterID == adapter.id else { return }
+            self.adapterWasUpdated = true
+            self.applyUpdatedAdapter()
+        }
+    }
+
+    private func applyUpdatedAdapter() {
+        guard adapterWasUpdated, loadState.isReady, !isGenerating, !isApplyingAdapter else { return }
+        applySelectedAdapter(orReturnTo: (id: selectedAdapterID, summary: activeLoRASummary))
+    }
+
+    /// Give the loaded model the weights of the selected adapter, or its own if there is none. New messages wait until that
+    /// is done, so that the adapter a reply is labelled with has written it.
+    private func applySelectedAdapter(orReturnTo previous: (id: String?, summary: LoadedLoRASummary?)) {
+        adapterWasUpdated = false
         guard loadState.isReady, let backend else { return }
         preparation.cancel()   // it uses the old adapter, and equipping would wait for it
+        let adapter = activeAdapter
+        let path = adapter.flatMap { adapters.installedURL(for: $0)?.path }
         let scale = path == nil ? 0 : Float(adapterScale)
         isApplyingAdapter = true
         Task { [weak self] in
             guard let self, self.backend === backend else { return }
             defer {
-                if self.backend === backend { self.isApplyingAdapter = false }
+                if self.backend === backend {
+                    self.isApplyingAdapter = false
+                    self.applyUpdatedAdapter()
+                    self.sendNextQueued()
+                }
             }
             do {
                 let summary = try await backend.applyLoRA(path: path, scale: scale)
@@ -639,11 +662,12 @@ public final class AppState {
             } catch {
                 guard self.backend === backend else { return }
                 // Failed loads leave the previous adapter in the engine.
-                self.selectedAdapterID = previousID
-                self.activeLoRASummary = previousSummary
+                self.selectedAdapterID = previous.id
+                self.activeLoRASummary = previous.summary
                 self.persist()
                 let action = adapter.map { "equip \($0.name)" } ?? "unequip the adapter"
                 self.errorBanner = "Could not \(action). \(error.localizedDescription)"
+                self.isQueueHeld = !self.queuedMessages.isEmpty   // they were meant for the other adapter
             }
         }
     }
@@ -1085,7 +1109,7 @@ public final class AppState {
         guard let id = selectedConversationID else { return }
         let message = QueuedMessage(conversationID: id, text: text, attachments: attachments)
         // Messages of one chat stay in the order they were written, also after an error held the queue.
-        if isGenerating || !queuedMessages(in: id).isEmpty {
+        if isGenerating || isApplyingAdapter || !queuedMessages(in: id).isEmpty {
             queuedMessages.append(message)
             sendQueuedNow(in: id)
         } else {
@@ -1103,7 +1127,7 @@ public final class AppState {
     }
 
     private func sendNextQueued(in chat: UUID? = nil) {
-        guard !isGenerating, !isQueueHeld, backend != nil, loadState.isReady,
+        guard !isGenerating, !isApplyingAdapter, !isQueueHeld, backend != nil, loadState.isReady,
               let next = queuedMessages.first(where: { $0.conversationID == chat }) ?? queuedMessages.first else { return }
         if deliver(next) { cancelQueued(next.id) } else { isQueueHeld = true }
     }
@@ -1136,7 +1160,7 @@ public final class AppState {
     }
 
     public func regenerate() {
-        guard !isGenerating, let backend, loadState.isReady, var i = index(of: selectedConversationID) else { return }
+        guard !isGenerating, !isApplyingAdapter, let backend, loadState.isReady, var i = index(of: selectedConversationID) else { return }
         while let last = conversations[i].messages.last, last.role == .assistant { conversations[i].messages.removeLast() }
         guard conversations[i].messages.last?.role == .user else { return }
         i = bumpToTop(i)
@@ -1144,7 +1168,8 @@ public final class AppState {
     }
 
     public var canRegenerate: Bool {
-        !isGenerating && loadState.isReady && (selectedConversation?.messages.contains { $0.role == .user } ?? false)
+        !isGenerating && !isApplyingAdapter && loadState.isReady
+            && (selectedConversation?.messages.contains { $0.role == .user } ?? false)
     }
 
     public func stop() {
@@ -1185,7 +1210,7 @@ public final class AppState {
     /// Let the model read the finished answer in the background while the user does. The next prompt contains it without
     /// its reasoning, so none of the work done while writing it can be reused.
     private func prepareNextTurn(in id: UUID, since apiRequests: Int) {
-        guard usePrefixCache, loadState.isReady, let backend, let i = index(of: id) else { return }
+        guard usePrefixCache, loadState.isReady, !isApplyingAdapter, let backend, let i = index(of: id) else { return }
         let request = request(for: conversations[i]), delay = preparationDelay
         preparation.start(in: id, since: apiRequests) {
             try? await Task.sleep(for: delay)
@@ -1318,6 +1343,7 @@ public final class AppState {
         generationTask = nil
         refreshDiskSessionCacheUsage()
         isQueueHeld = failed && !queuedMessages.isEmpty
+        applyUpdatedAdapter()
         sendNextQueued()
     }
 
@@ -1486,6 +1512,7 @@ public final class AppState {
                     return
                 }
                 self.attachedEngine = engine
+                self.adapterWasUpdated = false
                 if let adapter = self.activeAdapter, let url = self.adapters.installedURL(for: adapter) {
                     do {
                         self.activeLoRASummary = try await b.applyLoRA(path: url.path, scale: Float(self.adapterScale))
@@ -1510,6 +1537,7 @@ public final class AppState {
                 if limitMoved || self.diskSessionCacheEnabled != cfg.diskSessionCacheEnabled { self.syncDiskSessionCache() }
                 self.refreshDiskSessionCacheUsage()
                 self.syncAPIServer()
+                self.applyUpdatedAdapter()   // if it was updated while the model read the old files
                 self.sendQueuedNow()
             } catch {
                 guard self.backend === b else { await b.unload(); return }
