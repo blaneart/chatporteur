@@ -1624,6 +1624,7 @@ usage: chatporteur-swift <command>
   test-tokenize <model_dir> <prompt>
   synthetic-generate [tokens]
   quality <model_dir> [--flash-turbo]  Read benchmark cases as JSON lines on stdin (benchmarks/quality.py).
+\(compareUsage)
   trace <model_dir> [--prompt TEXT | --ids 1,2,3] [--dump DIR]
   generate <model_dir> (--prompt TEXT | --prompt-file F) [--image PATH ...] [--max-tokens N] [--max-context 32768] [--effort low|high|max]
            [--lora ADAPTER_DIR] [--lora-scale FLOAT]
@@ -1675,6 +1676,8 @@ do {
     case "quality":
         guard args.count >= 2 else { fail("quality <model_dir> [--flash-turbo]") }
         try quality(args[1], Array(args.dropFirst(2)))
+    case "record", "compare":
+        try compareCommand(cmd, Array(args.dropFirst()))
     case "eval-flash":
         guard args.count >= 2 else { fail("eval-flash <model_dir>") }
         try evalFlash(args[1], Array(args[2...]))
