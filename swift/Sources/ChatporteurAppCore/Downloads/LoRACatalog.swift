@@ -76,8 +76,10 @@ public struct LoRAAdapterDescriptor: Codable, Sendable, Equatable, Identifiable 
     public var isBuiltIn: Bool
     /// Set for adapters imported directly from a local folder (never deleted from disk by Chatporteur).
     public var localPath: String?
-    /// Nil for adapters the user added, which come from the current version of their repository.
+    /// Nil for adapters the user added, which come from the newest version of their repository.
     public var pin: AdapterPin?
+    /// Identifies the installed files of an adapter the user added, to tell when its repository has newer ones.
+    public var installedFiles: String?
 
     public init(id: String, name: String, tagline: String, model: ChatModel,
                 repoID: String, subpath: String? = nil, costume: TabbyCostume = .bandana,

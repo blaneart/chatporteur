@@ -5,6 +5,10 @@ import Synchronization
 import XCTest
 @testable import ChatporteurAppCore
 
+/// A made-up commit.
+private func commit(_ digit: Character) -> String { String(repeating: digit, count: 40) }
+private func sha256(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
+
 private final class AdapterMockProtocol: URLProtocol, @unchecked Sendable {
     enum Reply {
         case http(Int, Data)
@@ -17,10 +21,25 @@ private final class AdapterMockProtocol: URLProtocol, @unchecked Sendable {
         set { current.withLock { $0 = newValue } }
     }
 
+    /// Newest commit of every repository and the version of the adapter's files in it. Nil if Hugging Face doesn't show it.
+    static let newest = Mutex<(commit: Character, files: Character)?>(("0", "0"))
+
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}
     override func startLoading() {
+        if request.url!.path.hasPrefix("/api/models/") {
+            var status = 401, body = #"{"error":"Invalid username or password."}"#
+            if let newest = Self.newest.withLock({ $0 }) {
+                let files = ["README.md", "adapter_config.json", "adapter_model.safetensors", "adapter_weights.safetensors"].map {
+                    #"{"rfilename":"\#($0)","blobId":"\#(commit($0 == "README.md" ? newest.commit : newest.files))"}"#
+                }
+                (status, body) = (200, #"{"sha":"\#(commit(newest.commit))","siblings":[\#(files.joined(separator: ","))]}"#)
+            }
+            send(status, Data(body.utf8), length: body.utf8.count)
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
         switch Self.handler?(request) ?? .http(404, Data()) {
         case .timeout:
             client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
@@ -51,13 +70,14 @@ final class AdapterManagerTests: XCTestCase {
 
     override func tearDown() async throws {
         AdapterMockProtocol.handler = nil
+        AdapterMockProtocol.newest.withLock { $0 = ("0", "0") }
         try? FileManager.default.removeItem(at: root)
     }
 
-    private func makeDownloads() -> AdapterDownloads {
+    private func makeDownloads(catalog: [LoRAAdapterDescriptor] = LoRACatalog.builtIn) -> AdapterDownloads {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [AdapterMockProtocol.self]
-        return AdapterDownloads(root: root, configuration: config)
+        return AdapterDownloads(root: root, catalog: catalog, configuration: config)
     }
 
     private func makeValidSafetensors() throws -> Data {
@@ -132,7 +152,6 @@ final class AdapterManagerTests: XCTestCase {
     }
 
     func testPinnedAdapterInstallsOnlyTheFilesItWasPinnedTo() async throws {
-        func sha256(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
         let weights = try makeValidSafetensors(), config = Data(#"{"r":16,"lora_alpha":32}"#.utf8)
         // Files the author could have uploaded since: just as valid, but not what was pinned.
         let otherConfig = Data(#"{"r":16,"lora_alpha":64}"#.utf8)
@@ -397,5 +416,171 @@ final class AdapterManagerTests: XCTestCase {
         app.state.adapterScale = 0.5
         XCTAssertLessThan(ContinuousClock.now - start, .seconds(1))
         goOn.signal()
+    }
+
+    // MARK: Updates
+
+    /// Serve commits "a" and "c" of every repository with the same files, and "b" with other weights.
+    private func serveTwoVersions() throws -> (config: Data, old: Data, new: Data) {
+        let config = Data(#"{"r":16,"lora_alpha":32}"#.utf8), old = try makeValidSafetensors()
+        var new = old
+        new[new.count - 1] ^= 1
+        AdapterMockProtocol.handler = { [new] request in
+            let url = request.url!, isNew = url.path.contains(commit("b"))
+            guard isNew || url.path.contains(commit("a")) || url.path.contains(commit("c")) else { return .http(404, Data()) }
+            switch url.lastPathComponent {
+            case "adapter_config.json": return .http(200, config)
+            case "adapter_model.safetensors": return .http(200, isNew ? new : old)
+            default: return .http(404, Data())
+            }
+        }
+        AdapterMockProtocol.newest.withLock { $0 = ("a", "a") }
+        return (config, old, new)
+    }
+
+    private func finish(_ downloads: AdapterDownloads) async throws {
+        for _ in 0..<400 where downloads.activeDownloadID != nil { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertNil(downloads.activeDownloadID)
+    }
+
+    private func installedWeights(_ adapter: LoRAAdapterDescriptor, _ downloads: AdapterDownloads) throws -> Data {
+        try Data(contentsOf: XCTUnwrap(downloads.installedURL(for: adapter)).appendingPathComponent("adapter_model.safetensors"))
+    }
+
+    func testCatalogAdapterOffersAnUpdateWhenItsPinHasMoved() async throws {
+        let (config, old, new) = try serveTwoVersions()
+        func catalog(_ revision: Character, _ weights: Data) -> [LoRAAdapterDescriptor] {
+            var adapter = unpinned("pinned")
+            adapter.isBuiltIn = true
+            adapter.pin = AdapterPin(revision: commit(revision), config: sha256(config), weights: sha256(weights))
+            return [adapter]
+        }
+        let before = makeDownloads(catalog: catalog("a", old))
+        await before.compareWithPins()
+        XCTAssertTrue(before.updates.isEmpty, "it isn't installed")
+        before.download(before.allAdapters[0])
+        try await finish(before)
+        await before.compareWithPins()
+        XCTAssertTrue(before.updates.isEmpty, "it is the pinned version")
+
+        // The next release of the app pins a newer version.
+        let after = makeDownloads(catalog: catalog("b", new)), adapter = after.allAdapters[0]
+        await after.compareWithPins()
+        XCTAssertEqual(after.updates, [adapter.id])
+        XCTAssertEqual(try installedWeights(adapter, after), old, "nothing changes until the user updates it")
+        after.download(adapter)
+        try await finish(after)
+        XCTAssertTrue(after.updates.isEmpty)
+        XCTAssertEqual(try installedWeights(adapter, after), new)
+        await after.compareWithPins()
+        XCTAssertTrue(after.updates.isEmpty)
+    }
+
+    func testAddedAdaptersAreCheckedForNewVersionsOnRequest() async throws {
+        let (_, old, new) = try serveTwoVersions()
+        let first = makeDownloads()
+        XCTAssertFalse(first.canCheckForUpdates)
+        let added = try first.addCustomHuggingFace(repoID: "owner/added", model: .nano)
+        try await finish(first)
+        XCTAssertTrue(first.isInstalled(added))
+        XCTAssertTrue(first.canCheckForUpdates)
+        await first.checkForUpdates()
+        XCTAssertEqual(first.updateCheck, .done)
+        XCTAssertTrue(first.updates.isEmpty)
+
+        // An edited description isn't an update.
+        AdapterMockProtocol.newest.withLock { $0 = ("c", "a") }
+        await first.checkForUpdates()
+        XCTAssertTrue(first.updates.isEmpty)
+
+        // New weights are. The app remembers which ones it has after a restart.
+        AdapterMockProtocol.newest.withLock { $0 = ("b", "b") }
+        let downloads = makeDownloads()
+        await downloads.compareWithPins()
+        XCTAssertTrue(downloads.updates.isEmpty, "it only asks Hugging Face when told to")
+        await downloads.checkForUpdates()
+        XCTAssertEqual(downloads.updates, [added.id])
+        XCTAssertEqual(try installedWeights(added, downloads), old)
+        downloads.download(try XCTUnwrap(downloads.adapter(id: added.id)))
+        try await finish(downloads)
+        XCTAssertTrue(downloads.updates.isEmpty)
+        XCTAssertEqual(try installedWeights(added, downloads), new)
+        await downloads.checkForUpdates()
+        XCTAssertTrue(downloads.updates.isEmpty)
+
+        // A repository that is gone doesn't look like an update.
+        AdapterMockProtocol.newest.withLock { $0 = nil }
+        await downloads.checkForUpdates()
+        guard case .failed(let message) = downloads.updateCheck else { return XCTFail("\(downloads.updateCheck)") }
+        XCTAssertTrue(message.contains("owner/added"), message)
+        XCTAssertTrue(downloads.updates.isEmpty)
+        XCTAssertTrue(downloads.isInstalled(added))
+    }
+
+    func testUpdatingTheEquippedAdapterWaitsForTheReply() async throws {
+        _ = try serveTwoVersions()
+        let downloads = makeDownloads()
+        let app = ScriptedApp(adapters: downloads)
+        defer { app.close() }
+        try await app.load()
+        let equipped = try downloads.addCustomHuggingFace(repoID: "owner/equipped", model: .nano)
+        try await finish(downloads)
+        let other = try downloads.addCustomHuggingFace(repoID: "owner/other", model: .nano)
+        try await finish(downloads)
+        app.state.selectAdapter(equipped)
+        try await app.until("it is equipped") { app.backend.appliedLoRAs.count == 1 && !app.state.isApplyingAdapter }
+        AdapterMockProtocol.newest.withLock { $0 = ("b", "b") }
+
+        app.state.updateAdapter(other)
+        try await finish(downloads)
+        XCTAssertEqual(app.backend.appliedLoRAs.count, 1, "the model doesn't use that one")
+
+        app.state.send("Q1")
+        _ = try await app.reply(1)
+        app.state.updateAdapter(equipped)
+        try await finish(downloads)
+        app.state.send("Q2")
+        XCTAssertEqual(app.backend.appliedLoRAs.count, 1, "a reply isn't changed halfway")
+        app.backend.holdsLoRA = true
+        try await app.answer(1, "a1")
+        try await app.until("the model gets the new weights") { app.state.isApplyingAdapter }
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(app.backend.requests.count, 1, "the next message waits for them")
+        app.backend.holdsLoRA = false
+        _ = try await app.reply(2)
+        XCTAssertEqual(app.backend.appliedLoRAs.count, 2)
+        XCTAssertEqual(app.state.activeAdapter?.id, equipped.id)
+        XCTAssertNotNil(app.state.activeLoRASummary)
+    }
+
+    func testMessagesSentWhileEquippingWaitForTheAdapter() async throws {
+        let downloads = makeDownloads()
+        let adapter = try importAdapter(into: downloads)
+        let app = ScriptedApp(adapters: downloads)
+        defer { app.close() }
+        try await app.load()
+        app.backend.holdsLoRA = true
+        app.state.selectAdapter(adapter)
+        app.state.send("hi")
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertFalse(app.state.isGenerating)
+        XCTAssertTrue(app.backend.requests.isEmpty)
+        app.backend.holdsLoRA = false
+        try await app.answer(1, "hello")
+        XCTAssertEqual(app.backend.appliedLoRAs.count, 1)
+        XCTAssertEqual(app.state.selectedConversation?.messages.last?.adapterID, adapter.id)
+
+        // If it can't be applied, a message meant for it stays with the user, next to the error.
+        app.backend.applyLoRAError = ScriptedError()
+        app.state.selectAdapter(nil)
+        app.state.send("and now?")
+        try await app.until("it fails") { !app.state.isApplyingAdapter }
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(app.backend.requests.count, 1)
+        XCTAssertEqual(app.state.queuedMessages.map(\.text), ["and now?"])
+        XCTAssertNotNil(app.state.errorBanner)
+        XCTAssertEqual(app.state.activeAdapter?.id, adapter.id)
+        app.state.sendQueuedNow()
+        _ = try await app.reply(2)
     }
 }
