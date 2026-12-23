@@ -1,0 +1,45 @@
+README.md
+  s_657c8da0829ca0::t_5d105b576ed62e 136-141
+swift/Scripts/build_app.sh
+  s_657c8da0829ca0::t_6f10674cd41bee 13-14
+swift/Sources/Chatporteur/AdapterManagerView.swift
+  s_657c8da0829ca0::t_05bee6a0416342 97,101-102,129-132
+swift/Sources/Chatporteur/ChatporteurApp.swift
+  s_657c8da0829ca0::t_3a22a856f46347 8-11
+swift/Sources/Chatporteur/InfoButton.swift
+  s_657c8da0829ca0::t_1e7d1ec8cc4772 1-92
+swift/Sources/Chatporteur/InspectorView.swift
+  s_657c8da0829ca0::t_4bf70f315add14 356,406-412,414-415,521,547-553,555-557,665-671,673-674,753
+swift/Sources/Chatporteur/ModelDownloadsView.swift
+  s_657c8da0829ca0::t_64e06d91bc07f0 17-46,48,50-52,65-66,68-75,88-98,131-132,173
+swift/Sources/Chatporteur/PromptComposerView.swift
+  s_657c8da0829ca0::t_e4b2aadfb3b08b 278
+swift/Sources/Chatporteur/SetupGuide.swift
+  s_657c8da0829ca0::t_fdcd0615048f51 1-116
+swift/Sources/Chatporteur/TranscriptView.swift
+  s_657c8da0829ca0::t_632305a2f342f5 104-116,128-130,136-142,174
+swift/Sources/ChatporteurAppCore/AppState.swift
+  s_657c8da0829ca0::t_d18fb87c681d24 1477
+swift/Sources/ChatporteurAppCore/Downloads/SetupStage.swift
+  s_657c8da0829ca0::t_adeee0e3e58ee2 1-49
+swift/Sources/ChatporteurAppCore/LegacySettings.swift
+  s_657c8da0829ca0::t_650b61a8c8c77d 1-20
+swift/Tests/ChatporteurAppTests/ModelDownloadTests.swift
+  s_657c8da0829ca0::t_6f507c59ae5873 379-420
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d6822a738b4ae6e7b5b7024c4c2b333236719381",
+  "prompts": {},
+  "sessions": {
+    "s_657c8da0829ca0": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "454139a4-9281-4ff5-b35f-432b24e5403b",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
