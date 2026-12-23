@@ -1,0 +1,53 @@
+benchmarks/compare_sources/chat.py
+  s_7105d95a2116cb::t_fe78973bf5f6d6 1-24
+benchmarks/compare_sources/code_other.txt
+  s_7105d95a2116cb::t_d08a4b0873373b 1-215
+benchmarks/compare_sources/english.txt
+  s_7105d95a2116cb::t_b2b34edd5a8ad3 1-133
+benchmarks/compare_sources/french.txt
+  s_7105d95a2116cb::t_6c03320da2368a 1-156
+benchmarks/compare_sources/maths.txt
+  s_7105d95a2116cb::t_3fd16dfee9e94a 1-174
+benchmarks/compare_sources/tools.py
+  s_7105d95a2116cb::t_9e0c697ae60210 1-128
+benchmarks/compare_texts.jsonl
+  s_dc42363dda319b::t_ee1756ae9743a7 1-71
+benchmarks/compare_texts.py
+  s_7105d95a2116cb::t_5dedfbb6ba5084 1-179
+benchmarks/results/compare-2bit-prompt-rows-8.json
+  s_7105d95a2116cb::t_cfa8695c294ff5 1-559
+benchmarks/results/compare-2bit-reply-blocks.json
+  s_7105d95a2116cb::t_4f90c7645898ba 1-559
+benchmarks/results/compare-2bit-vs-native.json
+  s_7105d95a2116cb::t_576a93dea56533 1-559
+docs/BENCHMARKS.md
+  s_7105d95a2116cb::t_33e71258f77a85 364-462
+swift/Sources/ChatporteurCLI/Compare.swift
+  s_7105d95a2116cb::t_53ddf82fc3c015 1-750
+swift/Sources/ChatporteurCLI/main.swift
+  s_7105d95a2116cb::t_daa999a4e79807 1627,1679-1680
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "97668e2f2b0858d3e0a992950ff9eb72d4aa1299",
+  "prompts": {},
+  "sessions": {
+    "s_7105d95a2116cb": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "a08ccf6a-f6e9-4c85-848c-6c7ab3d71bf8",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    },
+    "s_dc42363dda319b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "2e24c6d4-f00b-4748-91d8-5522b2b9ed13",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
