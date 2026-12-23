@@ -471,6 +471,7 @@ private struct Scorer {
     init(_ directory: String, _ args: [String]) throws {
         var eo = EngineOptions()
         eo.maxContext = 16_384
+        if args.contains("--fp32-cache") { eo.fp8Cache = false }
         eo.loadMTP = false
         eo.sessionSlots = 0
         let promptRows = flagValue(args, "--prompt-rows").flatMap(Int.init) ?? eo.prefillChunkRows
@@ -491,6 +492,7 @@ private struct Scorer {
         o.mtpDepthOverride = max(1, evalRows) - 1
         options = o
         let extra = ["--half-math", "--no-fast-moe"].filter(args.contains)
+            + [engine.usesFP8Cache ? "FP8 cache" : "FP32 cache"]
         settings = ([engine.streamedLayerCount > 0 ? "experts streamed" : "in memory",
                      "asked for \(promptRows) prompt rows and \(evalRows) scored rows"] + extra).joined(separator: ", ")
     }
@@ -732,6 +734,7 @@ let compareUsage = """
   record <model_dir> --out DIR   Save a checkpoint's predictions on benchmarks/compare_texts.jsonl as a reference.
   compare <model_dir> --ref DIR --out DIR   Measure KL, perplexity and top-1 agreement against that reference.
            [--texts FILE] [--top-k 1024] [--minutes 12] [--prompt-rows N] [--eval-rows N] [--ram-budget GB]
+           [--fp32-cache]
       Both stop after --minutes and continue when run again. --prompt-rows and --eval-rows ask for a prompt chunk size
       (the engine may use less). --eval-rows 4 reads the scored tokens in the small blocks used while writing a reply.
   compare --report DIR --ref DIR   Print the tables again. compare --self-check tests the arithmetic. Neither loads a model.
