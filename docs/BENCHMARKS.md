@@ -138,9 +138,13 @@ without network, file writes or access to the home folder.
 
 | Mode | Math | Code | Facts | Passed | Hit token cap | Total time | Expert reads | Decode tokens/s |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Nano](../benchmarks/results/nano-longform.jsonl) | 4/5 | 4/4 | 3/3 | **11/12** | 1 | 56 s | 0 GB | 66.8 |
 | [Flash](../benchmarks/results/flash-longform.jsonl) | 5/5 | 3/4 | 1/3 | **9/12** | 1 | 611 s | 2,417 GB | 6.3 |
 | [Flash Turbo](../benchmarks/results/turbo-longform.jsonl) | 5/5 | 3/4 | 1/3 | **9/12** | 1 | 559 s | 2,227 GB | 6.8 |
 | [Cache-routed Turbo](../benchmarks/results/resident-longform.jsonl) | 1/5 | 1/4 | 2/3 | **4/12** | 7 | 268 s | 320 GB | 23.7 |
+
+Nano was run once, on 2026-12-23. Its one miss, `longmath-04`, ran into the token
+cap before giving an answer.
 
 The cache-routed preset looked equal to Flash on short answers and lost six of
 its nine passes here. Turbo and Flash fail the same three cases. Both say
@@ -287,7 +291,7 @@ python3 benchmarks/quality.py --score benchmarks/results --mode flash --mode pri
 python3 benchmarks/quality.py --score benchmarks/results --validation --mode flash --mode prior --mode turbo
 python3 benchmarks/quality.py --score benchmarks/results --transfer --mode prior --mode flash --mode turbo --mode previous
 python3 benchmarks/quality.py --score benchmarks/results --fresh json-01
-python3 benchmarks/quality.py --score benchmarks/results --longform --mode flash --mode turbo --mode resident
+python3 benchmarks/quality.py --score benchmarks/results --longform --mode nano --mode flash --mode turbo --mode resident
 python3 benchmarks/quality.py --score benchmarks/results --longform --mode turbo --reverse
 python3 benchmarks/quality.py --score benchmarks/results --fresh json-01 --mode prior --mode previous
 ```
