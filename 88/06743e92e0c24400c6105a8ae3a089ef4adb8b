@@ -1,0 +1,75 @@
+README.md
+  s_657c8da0829ca0::t_7549ff3f7dfc01 181-186
+docs/DESIGN.md
+  s_657c8da0829ca0::t_e07f87e2cc1527 306-333,385-386
+swift/Package.swift
+  s_657c8da0829ca0::t_a5d74713b01256 33-34,38,55-56
+swift/Plugins/EmbedShadersPlugin/plugin.swift
+  s_657c8da0829ca0::t_2fd9d9e6824711 11
+swift/Scripts/build_app.sh
+  s_657c8da0829ca0::t_2874f0083c0499 62
+swift/Sources/Chatporteur/ChatporteurApp.swift
+  s_657c8da0829ca0::t_84570d47acaef6 80-82
+swift/Sources/Chatporteur/ModelDownloadsView.swift
+  s_657c8da0829ca0::t_9f6399a7afd477 22,126-199
+swift/Sources/Chatporteur/PromptComposerView.swift
+  s_657c8da0829ca0::t_5cda956be32368 218,272,311-336
+swift/Sources/ChatporteurAppCore/AppState.swift
+  s_657c8da0829ca0::t_b439ff8a4a7dd7 331-332,533-536,542-544,582-583,595-597,602-603,1120-1125,1132-1187,1301-1303,1314,2120-2121,2165,2222,2231
+swift/Sources/ChatporteurAppCore/Dictation/Dictation.swift
+  s_657c8da0829ca0::t_2468ad23032308 1-154
+swift/Sources/ChatporteurAppCore/Dictation/Microphone.swift
+  s_657c8da0829ca0::t_a1e508e2803d45 1-87
+swift/Sources/ChatporteurAppCore/Dictation/SpeechHost.swift
+  s_657c8da0829ca0::t_86b6893320783d 1-45
+swift/Sources/ChatporteurAppCore/Downloads/CheckpointCatalog.swift
+  s_657c8da0829ca0::t_2f514867fb8d13 6-8,14-17,19
+swift/Sources/ChatporteurAppCore/Downloads/VoxtralDownload.swift
+  s_657c8da0829ca0::t_c04af8a14333ef 1-162
+swift/Sources/ChatporteurCLI/Transcribe.swift
+  s_657c8da0829ca0::t_770195d305356f 1-68
+swift/Sources/ChatporteurCLI/main.swift
+  s_657c8da0829ca0::t_6820921180fe13 1628-1632,1695-1700
+swift/Sources/ChatporteurCore/Metal/MetalContext.swift
+  s_657c8da0829ca0::t_8c6ce7dca61df7 359-360,385,397-411,424-426
+swift/Sources/ChatporteurCore/Metal/VoxtralShaders.metal
+  s_657c8da0829ca0::t_2cab70cc7356dd 1-112
+swift/Sources/ChatporteurCore/Model/MistralEngine.swift
+  s_657c8da0829ca0::t_0f720ff1632b07 1305-1312
+swift/Sources/ChatporteurCore/Voxtral/AudioFileReader.swift
+  s_657c8da0829ca0::t_2f619f95f4c80c 1-35
+swift/Sources/ChatporteurCore/Voxtral/VoxtralConfig.swift
+  s_657c8da0829ca0::t_bf98d0318d84e8 1-89
+swift/Sources/ChatporteurCore/Voxtral/VoxtralConverter.swift
+  s_657c8da0829ca0::t_7e8acf395343b5 1-176
+swift/Sources/ChatporteurCore/Voxtral/VoxtralEngine.swift
+  s_657c8da0829ca0::t_d0f106afedf406 1-361
+swift/Sources/ChatporteurCore/Voxtral/VoxtralMel.swift
+  s_657c8da0829ca0::t_9dcfb5f7136b64 1-78
+swift/Sources/ChatporteurCore/Voxtral/VoxtralStream.swift
+  s_657c8da0829ca0::t_0a88c73210aaed 1-110
+swift/Sources/ChatporteurCore/Voxtral/VoxtralTokenizer.swift
+  s_657c8da0829ca0::t_15121c7a671a82 1-57
+swift/Tests/ChatporteurAppTests/DictationTests.swift
+  s_657c8da0829ca0::t_ed53cbf97d3e08 1-270
+swift/Tests/ChatporteurAppTests/ModelDownloadTests.swift
+  s_657c8da0829ca0::t_c792c282432b39 99,336
+swift/Tests/ChatporteurCoreTests/VoxtralTests.swift
+  s_657c8da0829ca0::t_6627683d97417e 1-288
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "8806743e92e0c24400c6105a8ae3a089ef4adb8b",
+  "prompts": {},
+  "sessions": {
+    "s_657c8da0829ca0": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "454139a4-9281-4ff5-b35f-432b24e5403b",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
