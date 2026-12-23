@@ -443,6 +443,7 @@ public final class AppState {
     private var statusGeneration = 0
     private var packCancel: PackCancelFlag?
     private var packTask: Task<Void, Never>?
+    @ObservationIgnored private var didAutoLoad = false
     @ObservationIgnored private let tokenCache = TokenCountCache()
 
     /// Configuration the active model was loaded with (nil when nothing is loaded/loading).
@@ -1196,6 +1197,7 @@ public final class AppState {
                 }
                 self.attachedEngine = engine
                 self.loadState = .ready(info)
+                self.persist()   // the next launch loads this model, even if no setting was ever changed
                 self.streamingMetrics = info.streaming
                 // Sessions are saved in the background, often after the reply that made them has ended.
                 engine?.engine.onDiskSessionCacheChange = { [weak self] in
@@ -1231,6 +1233,26 @@ public final class AppState {
     }
 
     public func cancelLoad() { loadTask?.cancel() }
+
+    /// Load the model used last, once per launch. Does nothing when there is none to load: nothing was saved yet, the
+    /// checkpoint or its packed experts are gone, or the app died during the last automatic load. Another try right after
+    /// a crash could crash every launch, so that one is left to the user.
+    public func loadLastUsedModel() {
+        guard !didAutoLoad else { return }
+        didAutoLoad = true
+        guard !nativeDemoMode, loadState == .idle, defaults.string(forKey: Key.selection) != nil else { return }
+        let died = defaults.bool(forKey: Key.autoLoading)
+        defaults.removeObject(forKey: Key.autoLoading)
+        let config = URL(fileURLWithPath: modelPath).appendingPathComponent("config.json").path
+        guard !died, !needsModelFolder, FileManager.default.fileExists(atPath: config), nvmeLoadBlocker == nil else { return }
+        defaults.set(true, forKey: Key.autoLoading)
+        load()
+        let task = loadTask
+        Task { [defaults] in
+            await task?.value
+            defaults.removeObject(forKey: Key.autoLoading)
+        }
+    }
 
     /// Offload the active model (stops the shared API server first, then frees Metal buffers). Awaitable for tests.
     @discardableResult
@@ -1638,6 +1660,7 @@ public final class AppState {
         downloads.pause()
         generationTask?.cancel()
         loadTask?.cancel()
+        defaults.removeObject(forKey: Key.autoLoading)   // quitting while the model loads is not a crash
         stopAPIServer()
         attachedEngine = nil
         backend = nil
@@ -1677,6 +1700,8 @@ public final class AppState {
         static let treeMTP = "opt.treeMTP"
         static let diskCacheEnabled = "diskSessionCache.enabled"
         static let diskCacheGB = "diskSessionCache.gb"
+        /// Set while the model loads at launch.
+        static let autoLoading = "autoLoad.running"
         /// Flash Turbo left the app on 2026-12-22. The key is only used to clear what earlier versions saved.
         static let retiredFlashTurbo = "opt.flashTurbo"
     }
