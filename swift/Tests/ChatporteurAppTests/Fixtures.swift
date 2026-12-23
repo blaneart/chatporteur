@@ -1,7 +1,8 @@
 import Foundation
 @testable import ChatporteurCore
 
-let testNanoModelDirectory = URL(fileURLWithPath: #filePath)
+/// `CHATPORTEUR_NANO` points tests at a checkpoint elsewhere, for example from a git worktree.
+let testNanoModelDirectory = ProcessInfo.processInfo.environment["CHATPORTEUR_NANO"] ?? URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent().deletingLastPathComponent()
     .deletingLastPathComponent().deletingLastPathComponent()
     .appendingPathComponent("models/nemochonk-nano-oq2e").path

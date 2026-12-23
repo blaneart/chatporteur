@@ -27,7 +27,6 @@ struct ConversationSidebarView: View {
                     .foregroundStyle(Theme.paper)
             }
             .buttonStyle(.plain)
-            .disabled(state.isGenerating)
             .help("New Chat (⌘N)")
             .padding(.horizontal, 12).padding(.bottom, 10)
             HStack(spacing: 6) {
@@ -89,6 +88,8 @@ struct ConversationSidebarView: View {
             .padding(.horizontal, 4).padding(.vertical, 3)
         } else {
             ConversationRow(record: rec, isActive: rec.id == state.selectedConversationID,
+                            isAnswering: rec.id == state.generatingConversationID,
+                            queued: state.queuedMessages(in: rec.id).count,
                             onSelect: { state.select(rec.id) },
                             onRename: { renameText = rec.title; renamingID = rec.id },
                             onDelete: { state.delete(rec.id) })
@@ -99,6 +100,8 @@ struct ConversationSidebarView: View {
 struct ConversationRow: View {
     let record: ConversationRecord
     let isActive: Bool
+    let isAnswering: Bool
+    let queued: Int
     let onSelect: () -> Void
     let onRename: () -> Void
     let onDelete: () -> Void
@@ -117,6 +120,14 @@ struct ConversationRow: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 4)
+            if queued > 0 {
+                Label("\(queued)", systemImage: "clock").labelStyle(.titleAndIcon)
+                    .font(.system(size: 10.5, weight: .medium)).foregroundStyle(.secondary)
+                    .help(queued == 1 ? "1 message waiting to be sent" : "\(queued) messages waiting to be sent")
+            }
+            if isAnswering {
+                StatusDot(color: Theme.ember, pulsing: true).help("Writing a reply").accessibilityLabel("Writing a reply")
+            }
             if hovering {
                 Menu {
                     Button("Rename…", action: onRename)

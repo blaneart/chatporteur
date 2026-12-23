@@ -35,6 +35,38 @@ public struct PendingImageAttachment: Sendable, Equatable, Identifiable {
     }
 }
 
+/// A message sent while the model was busy. It goes out on its own once the model is free.
+public struct QueuedMessage: Sendable, Equatable, Identifiable {
+    public let id: UUID
+    /// Chat it was written in, and will be sent in.
+    public let conversationID: UUID
+    public let text: String
+    public let attachments: [PendingImageAttachment]
+
+    public init(id: UUID = UUID(), conversationID: UUID, text: String, attachments: [PendingImageAttachment] = []) {
+        self.id = id; self.conversationID = conversationID; self.text = text; self.attachments = attachments
+    }
+}
+
+/// How much of the prompt of the running reply has been processed.
+public struct PromptProgress: Sendable, Equatable {
+    public let processed: Int
+    public let total: Int
+    /// Tokens that were in the prefix cache and took no time.
+    public let cached: Int
+
+    public init(processed: Int, total: Int, cached: Int) {
+        self.processed = processed; self.total = total; self.cached = cached
+    }
+
+    /// Done part of the work, so a mostly cached prompt starts at 0 as well.
+    public var fraction: Double {
+        total > cached ? min(1, max(0, Double(processed - cached) / Double(total - cached))) : 1
+    }
+    /// Shorter prompts are over before a progress bar could be read.
+    public var isWorthShowing: Bool { total - cached >= 128 && processed < total }
+}
+
 /// Live context window occupancy for the active conversation and unsent composer draft.
 public struct ContextWindowUsage: Sendable, Equatable {
     /// Tokens occupied by the active conversation (live prompt + generated while streaming, or retained history when idle).
@@ -256,6 +288,30 @@ private final class LiveAPIOptionsBox: @unchecked Sendable {
     }
 }
 
+/// The background work for the next turn, which any other request interrupts. API requests arrive on server threads.
+private final class NextTurnPreparation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: Task<Void, Never>?
+    private var chat: UUID?
+    private var _apiRequests = 0
+    /// API requests that have arrived so far.
+    var apiRequests: Int { lock.withLock { _apiRequests } }
+
+    /// Does nothing if API requests have arrived since `apiRequests` was read. An API client that is using the model would
+    /// lose more than the chat gains.
+    func start(in chat: UUID, since apiRequests: Int, _ work: @escaping @Sendable () async -> Void) {
+        lock.withLock {
+            guard apiRequests == _apiRequests else { return }
+            task?.cancel()
+            task = Task(operation: work)
+            self.chat = chat
+        }
+    }
+    func cancel() { lock.withLock { task?.cancel(); task = nil } }
+    func cancel(in id: UUID) { lock.withLock { if chat == id { task?.cancel(); task = nil } } }
+    func apiRequestArrived() { lock.withLock { _apiRequests += 1; task?.cancel(); task = nil } }
+}
+
 /// Root observable state for the whole app (unified pure Swift 6 + Metal engine + shared embedded API server).
 @Observable @MainActor
 public final class AppState {
@@ -386,6 +442,17 @@ public final class AppState {
     public private(set) var apiServerStatus: APIServerStatus = .stopped
     public private(set) var isGenerating = false
     public private(set) var streamingMessageID: UUID?
+    /// Chat the running reply belongs to. Another chat can be open meanwhile.
+    public private(set) var generatingConversationID: UUID?
+    /// Messages waiting for the model, oldest first. The model writes one reply at a time, so all chats share one queue.
+    ///
+    /// The next one goes out when a reply ends or is stopped. After an error the queue is held, since the next message
+    /// would probably fail too. Without a model it waits until one is loaded. Deleting a chat deletes its messages.
+    public private(set) var queuedMessages: [QueuedMessage] = []
+    /// The last reply failed. The queue goes on with `sendQueuedNow()`, the next message or a newly loaded model.
+    public private(set) var isQueueHeld = false
+    /// Set while the model reads the prompt of the running reply.
+    public private(set) var promptProgress: PromptProgress?
     public private(set) var liveMetrics: TurnMetrics?
     public private(set) var streamingMetrics: StreamingStats?
     public private(set) var processMemoryGiB: Double = 0
@@ -430,6 +497,10 @@ public final class AppState {
     private var apiServerRequestedPort: Int?
     private let liveAPIOptions = LiveAPIOptionsBox()
     private var generationTask: Task<Void, Never>?
+    private let preparation = NextTurnPreparation()
+    /// How long the app stays quiet after a reply before it prepares the next turn. Requests that are already waiting for
+    /// the model go first, and so does a quick Retry.
+    @ObservationIgnored var preparationDelay: Duration = .milliseconds(300)
     private var loadTask: Task<Void, Never>?
     private var memoryTask: Task<Void, Never>?
     private var restoring = false
@@ -443,6 +514,7 @@ public final class AppState {
     private var statusGeneration = 0
     private var packCancel: PackCancelFlag?
     private var packTask: Task<Void, Never>?
+    @ObservationIgnored private var didAutoLoad = false
     @ObservationIgnored private let tokenCache = TokenCountCache()
 
     /// Configuration the active model was loaded with (nil when nothing is loaded/loading).
@@ -489,6 +561,11 @@ public final class AppState {
         guard let id = selectedConversationID else { return nil }
         return conversations.first { $0.id == id }
     }
+
+    /// The open chat is the one being answered.
+    public var isAnsweringSelectedChat: Bool { isGenerating && generatingConversationID == selectedConversationID }
+
+    public func queuedMessages(in id: UUID?) -> [QueuedMessage] { queuedMessages.filter { $0.conversationID == id } }
 
     public var filteredConversations: [ConversationRecord] { conversations.filter { $0.matches(searchText) } }
 
@@ -616,7 +693,7 @@ public final class AppState {
         let hasUserInHistory: Bool
         let exactConversation: Bool
 
-        if isGenerating {
+        if isAnsweringSelectedChat {
             let base = countRetainedHistory(includeStreamingAssistant: false)
             hasUserInHistory = base.hasUser
             if let m = liveMetrics, m.promptTokens + m.generatedTokens > 0 {
@@ -734,7 +811,7 @@ public final class AppState {
     }
 
     public var canSend: Bool {
-        !isGenerating && loadState.isReady && (!composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingAttachments.isEmpty)
+        loadState.isReady && (!composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingAttachments.isEmpty)
     }
 
     public func attachmentURL(for attachment: ImageAttachment) -> URL {
@@ -811,17 +888,14 @@ public final class AppState {
 
     @discardableResult
     public func newConversation() -> UUID {
-        if let cur = selectedConversation, cur.messages.isEmpty { return cur.id }
+        if let cur = selectedConversation, cur.messages.isEmpty, queuedMessages(in: cur.id).isEmpty { return cur.id }
         let rec = (try? store.create()) ?? ConversationRecord()
         conversations.insert(rec, at: 0)
         selectedConversationID = rec.id
         return rec.id
     }
 
-    public func select(_ id: UUID) {
-        guard !isGenerating || id == selectedConversationID else { return }
-        selectedConversationID = id
-    }
+    public func select(_ id: UUID) { selectedConversationID = id }
 
     public func rename(_ id: UUID, to title: String) {
         guard let i = conversations.firstIndex(where: { $0.id == id }) else { return }
@@ -832,7 +906,9 @@ public final class AppState {
     }
 
     public func delete(_ id: UUID) {
-        if id == selectedConversationID && isGenerating { stop() }
+        queuedMessages.removeAll { $0.conversationID == id }
+        if id == generatingConversationID { stop() }
+        preparation.cancel(in: id)
         try? store.delete(id: id)
         conversations.removeAll { $0.id == id }
         if selectedConversationID == id { selectedConversationID = conversations.first?.id }
@@ -875,11 +951,44 @@ public final class AppState {
         if loadState.isReady { send(s.prompt) } else { composerText = s.prompt }
     }
 
+    /// Send a message in the open chat, or queue it while the model is busy.
     public func send(_ text: String, attachments: [PendingImageAttachment] = []) {
-        guard !isGenerating, let backend, loadState.isReady else { return }
+        guard backend != nil, loadState.isReady else { return }
+        if selectedConversation == nil { newConversation() }
+        guard let id = selectedConversationID else { return }
+        let message = QueuedMessage(conversationID: id, text: text, attachments: attachments)
+        // Messages of one chat stay in the order they were written, also after an error held the queue.
+        if isGenerating || !queuedMessages(in: id).isEmpty {
+            queuedMessages.append(message)
+            sendQueuedNow(in: id)
+        } else {
+            isQueueHeld = false
+            deliver(message)
+        }
+    }
+
+    public func cancelQueued(_ id: UUID) { queuedMessages.removeAll { $0.id == id } }
+
+    /// Go on with a held queue, starting with the messages of `chat` if it has any.
+    public func sendQueuedNow(in chat: UUID? = nil) {
+        isQueueHeld = false
+        sendNextQueued(in: chat)
+    }
+
+    private func sendNextQueued(in chat: UUID? = nil) {
+        guard !isGenerating, !isQueueHeld, backend != nil, loadState.isReady,
+              let next = queuedMessages.first(where: { $0.conversationID == chat }) ?? queuedMessages.first else { return }
+        if deliver(next) { cancelQueued(next.id) } else { isQueueHeld = true }
+    }
+
+    /// Add a message to its chat and start the reply. False if it can't be sent, with the reason in the error banner.
+    @discardableResult
+    private func deliver(_ message: QueuedMessage) -> Bool {
+        guard !isGenerating, let backend, loadState.isReady else { return false }
+        let attachments = message.attachments
         if !attachments.isEmpty && loadState.info?.supportsVision != true {
             errorBanner = "The loaded model does not support image inputs. Switch to Nano for vision."
-            return
+            return false
         }
         var saved: [ImageAttachment] = []
         for a in attachments {
@@ -889,14 +998,14 @@ public final class AppState {
                                                       width: a.width, height: a.height, displayName: a.displayName))
             } catch {
                 errorBanner = "Could not save attached image: \(error.localizedDescription)"
-                return
+                return false
             }
         }
-        if selectedConversation == nil { newConversation() }
-        guard var i = index(of: selectedConversationID) else { return }
-        conversations[i].append(ChatMessage(role: .user, content: text, attachments: saved))
+        guard var i = index(of: message.conversationID) else { return false }
+        conversations[i].append(ChatMessage(role: .user, content: message.text, attachments: saved))
         i = bumpToTop(i)
         startAssistantTurn(in: i, backend: backend)
+        return true
     }
 
     public func regenerate() {
@@ -938,19 +1047,41 @@ public final class AppState {
         return out
     }
 
+    /// The request that continues a chat with the current settings.
+    private func request(for rec: ConversationRecord) -> InferenceRequest {
+        InferenceRequest(messages: promptMessages(for: rec), reasoningEffort: reasoningEffort,
+                         temperature: temperature, topP: topP, repetitionPenalty: repetitionPenalty,
+                         loopBreaker: loopBreaker, maxTokens: maxTokens, speculative: speculativeEnabled,
+                         optimizations: optimizations, conversationID: rec.id)
+    }
+
+    /// Let the model read the finished answer in the background while the user does. The next prompt contains it without
+    /// its reasoning, so none of the work done while writing it can be reused.
+    private func prepareNextTurn(in id: UUID, since apiRequests: Int) {
+        guard usePrefixCache, loadState.isReady, let backend, let i = index(of: id) else { return }
+        let request = request(for: conversations[i]), delay = preparationDelay
+        preparation.start(in: id, since: apiRequests) {
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            await backend.prepareNextTurn(request)
+        }
+    }
+
     private func startAssistantTurn(in i: Int, backend: any InferenceBackend) {
-        let request = InferenceRequest(messages: promptMessages(for: conversations[i]), reasoningEffort: reasoningEffort,
-                                       temperature: temperature, topP: topP, repetitionPenalty: repetitionPenalty,
-                                       loopBreaker: loopBreaker, maxTokens: maxTokens, speculative: speculativeEnabled,
-                                       optimizations: optimizations, conversationID: conversations[i].id)
+        preparation.cancel()
+        let apiRequests = preparation.apiRequests
+        let request = request(for: conversations[i])
         let msg = ChatMessage(role: .assistant, content: "", model: selectedModel)
         let convID = conversations[i].id
         conversations[i].append(msg)
         save(conversations[i])
         streamingMessageID = msg.id
+        generatingConversationID = convID
         isGenerating = true
         liveMetrics = nil
+        promptProgress = nil
         errorBanner = nil
+        let contextLimit = activeContextLimit
 
         generationTask = Task { @MainActor [weak self] in
             var pendingReasoning = ""
@@ -959,6 +1090,7 @@ public final class AppState {
             var lastFlush = Date.distantPast
             var lastMetricsFlush = Date.distantPast
             var note: String?
+            var failed = false
             var finalMetrics: TurnMetrics?
 
             @MainActor func flush(_ force: Bool = false) {
@@ -989,7 +1121,13 @@ public final class AppState {
                     case .content(let s): pendingContent += s
                     case .metrics(let m): pendingMetrics = m
                     case .streaming(let s): self?.streamingMetrics = s
-                    case .finished(let m): finalMetrics = m; pendingMetrics = m
+                    case .promptProgress(let done, let total):
+                        guard let self else { break }
+                        self.promptProgress = done >= total ? nil
+                            : PromptProgress(processed: done, total: total, cached: self.promptProgress?.cached ?? done)
+                    case .finished(let m, let reason):
+                        finalMetrics = m; pendingMetrics = m
+                        note = Self.limitNote(reason, maxTokens: request.maxTokens, contextLimit: contextLimit)
                     }
                     flush()
                 }
@@ -999,11 +1137,29 @@ public final class AppState {
             } catch {
                 if Task.isCancelled { note = "Stopped" } else {
                     note = "Error: \(error.localizedDescription)"
+                    failed = true
                     self?.errorBanner = error.localizedDescription
                 }
             }
             flush(true)
-            self?.finishTurn(convID, msg.id, metrics: finalMetrics ?? self?.liveMetrics, note: note)
+            guard let self else { return }
+            self.finishTurn(convID, msg.id, metrics: finalMetrics ?? self.liveMetrics, note: note, failed: failed)
+            // After a stop or an error the user is likely to retry.
+            if !self.isGenerating, !failed, !Task.isCancelled, finalMetrics != nil {
+                self.prepareNextTurn(in: convID, since: apiRequests)
+            }
+        }
+    }
+
+    /// What to tell the user when a reply was cut off by a limit and not by the model or by them.
+    static func limitNote(_ reason: FinishReason, maxTokens: Int, contextLimit: Int) -> String? {
+        switch reason {
+        case .maxTokens:
+            return "Cut off at the limit of \(maxTokens.formatted()) tokens per reply. You can raise Max tokens in the inspector."
+        case .contextFull:
+            return "Cut off because the context window of \(contextLimit.formatted()) tokens is full. "
+                + "Start a new chat, or choose a larger context and reload the model."
+        case .eos, .toolCalls, .cancelled: return nil
         }
     }
 
@@ -1013,7 +1169,7 @@ public final class AppState {
         f(&conversations[ci].messages[mi])
     }
 
-    private func finishTurn(_ convID: UUID, _ msgID: UUID, metrics: TurnMetrics?, note: String?) {
+    private func finishTurn(_ convID: UUID, _ msgID: UUID, metrics: TurnMetrics?, note: String?, failed: Bool) {
         mutateMessage(convID, msgID) { m in
             m.reasoning = m.reasoning.trimmingCharacters(in: .whitespacesAndNewlines)
             m.content = m.content.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1027,8 +1183,12 @@ public final class AppState {
         if let metrics { liveMetrics = metrics }
         isGenerating = false
         streamingMessageID = nil
+        promptProgress = nil
+        generatingConversationID = nil
         generationTask = nil
         refreshDiskSessionCacheUsage()
+        isQueueHeld = failed && !queuedMessages.isEmpty
+        sendNextQueued()
     }
 
     // MARK: Model lifecycle
@@ -1167,6 +1327,7 @@ public final class AppState {
         }
         let cfg = backendConfiguration
         if isGenerating { stop() }
+        preparation.cancel()
         // Stop the shared API server & detach the old engine first so Reload never holds two ~35 GiB copies at once.
         stopAPIServer()
         attachedEngine = nil
@@ -1196,6 +1357,7 @@ public final class AppState {
                 }
                 self.attachedEngine = engine
                 self.loadState = .ready(info)
+                self.persist()   // the next launch loads this model, even if no setting was ever changed
                 self.streamingMetrics = info.streaming
                 // Sessions are saved in the background, often after the reply that made them has ended.
                 engine?.engine.onDiskSessionCacheChange = { [weak self] in
@@ -1206,6 +1368,7 @@ public final class AppState {
                 if limitMoved || self.diskSessionCacheEnabled != cfg.diskSessionCacheEnabled { self.syncDiskSessionCache() }
                 self.refreshDiskSessionCacheUsage()
                 self.syncAPIServer()
+                self.sendQueuedNow()
             } catch {
                 guard self.backend === b else { await b.unload(); return }
                 if error is CancellationError || Task.isCancelled {
@@ -1223,6 +1386,18 @@ public final class AppState {
         }
     }
 
+    /// The folder has a configuration and all of its weight files. An interrupted deletion can leave some of them.
+    nonisolated static func hasCheckpoint(at path: String) -> Bool {
+        let fm = FileManager.default, dir = URL(fileURLWithPath: path)
+        guard !path.isEmpty, fm.fileExists(atPath: dir.appendingPathComponent("config.json").path) else { return false }
+        if let data = try? Data(contentsOf: dir.appendingPathComponent("model.safetensors.index.json")) {
+            let index = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            guard let files = index?["weight_map"] as? [String: String], !files.isEmpty else { return false }
+            return Set(files.values).allSatisfy { fm.fileExists(atPath: dir.appendingPathComponent($0).path) }
+        }
+        return ((try? fm.contentsOfDirectory(atPath: path)) ?? []).contains { $0.hasSuffix(".safetensors") }
+    }
+
     private func finishCancelledLoad() {
         loadState = .idle
         loadedConfiguration = nil
@@ -1232,10 +1407,40 @@ public final class AppState {
 
     public func cancelLoad() { loadTask?.cancel() }
 
+    /// Load the model used last, once per launch. Does nothing when there is none to load: nothing was saved yet, the
+    /// checkpoint or its packed experts are gone, or the app died during the last automatic load. Another try right after
+    /// a crash could crash every launch, so that one is left to the user.
+    ///
+    /// If Flash was used last and its checkpoint is gone, Nano is loaded instead when it is installed. Flash keeps its
+    /// settings and stays in the model picker.
+    public func loadLastUsedModel() {
+        guard !didAutoLoad else { return }
+        didAutoLoad = true
+        guard !nativeDemoMode, loadState == .idle, defaults.string(forKey: Key.selection) != nil else { return }
+        let died = defaults.bool(forKey: Key.autoLoading)
+        defaults.removeObject(forKey: Key.autoLoading)
+        guard !died else { return }
+        if selectedModel == .flash, !Self.hasCheckpoint(at: modelPath) {
+            // Nano's original keys have no prefix, see `modelKey`.
+            let nano = defaults.string(forKey: Key.model) ?? BackendConfiguration.defaultModelPath
+            guard Self.hasCheckpoint(at: nano), nanoFitsResident || defaults.bool(forKey: Key.useNVMe) else { return }
+            selectModel(.nano)
+        }
+        guard Self.hasCheckpoint(at: modelPath), nvmeLoadBlocker == nil else { return }
+        defaults.set(true, forKey: Key.autoLoading)
+        load()
+        let task = loadTask
+        Task { [defaults] in
+            await task?.value
+            defaults.removeObject(forKey: Key.autoLoading)
+        }
+    }
+
     /// Offload the active model (stops the shared API server first, then frees Metal buffers). Awaitable for tests.
     @discardableResult
     public func unload() -> Task<Void, Never> {
         stop()
+        preparation.cancel()
         loadTask?.cancel()
         loadTask = nil
         stopAPIServer()
@@ -1252,6 +1457,9 @@ public final class AppState {
     }
 
     // MARK: Embedded Local API Server (shares the loaded MistralEngine)
+
+    /// Closing the last window quits the app, unless API clients may still need it.
+    public var quitsWithLastWindow: Bool { !apiServerEnabled }
 
     private func syncLiveAPIOptions() {
         liveAPIOptions.update(optimizations: optimizations, speculative: speculativeEnabled,
@@ -1277,7 +1485,13 @@ public final class AppState {
             let server = try LocalHTTPServer(config: cfg)
             let box = liveAPIOptions
             server.configTransform = { c in box.apply(to: &c) }
-            server.optionsTransform = { o in box.apply(to: &o) }
+            let preparation = preparation, client = backend
+            // Runs for each request that will use the model, before it waits for its turn.
+            server.optionsTransform = { [weak client] o in
+                preparation.apiRequestArrived()
+                client?.keepRetryState()
+                box.apply(to: &o)
+            }
             server.onRequestCompleted = { [weak self] telemetry, count in
                 Task { @MainActor [weak self] in
                     self?.handleAPIRequestCompleted(telemetry: telemetry, count: count)
@@ -1637,7 +1851,9 @@ public final class AppState {
     public func shutdown() {
         downloads.pause()
         generationTask?.cancel()
+        preparation.cancel()
         loadTask?.cancel()
+        defaults.removeObject(forKey: Key.autoLoading)   // quitting while the model loads is not a crash
         stopAPIServer()
         attachedEngine = nil
         backend = nil
@@ -1677,6 +1893,8 @@ public final class AppState {
         static let treeMTP = "opt.treeMTP"
         static let diskCacheEnabled = "diskSessionCache.enabled"
         static let diskCacheGB = "diskSessionCache.gb"
+        /// Set while the model loads at launch.
+        static let autoLoading = "autoLoad.running"
         /// Flash Turbo left the app on 2026-12-22. The key is only used to clear what earlier versions saved.
         static let retiredFlashTurbo = "opt.flashTurbo"
     }

@@ -330,7 +330,7 @@ struct APIServerSection: View {
             Toggle(isOn: $state.apiServerEnabled) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Serve OpenAI & Anthropic API").font(.system(size: 12))
-                    Text("Shares the loaded model · tool_use & prefix cache")
+                    Text("Shares the loaded model · stays on when the window closes")
                         .font(.system(size: 10)).foregroundStyle(.tertiary)
                 }
             }

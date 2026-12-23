@@ -4,18 +4,21 @@ import SwiftUI
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    var state: AppState?
+    /// Lives here and not in a view, so it exists before the first window opens and after the last one closes.
+    let state = AppState()
     private var signalSources: [DispatchSourceSignal] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate()
+        state.pruneDiskSessionCache()
+        state.loadLastUsedModel()
         // SIGTERM / SIGINT (e.g. `kill`, Ctrl-C from Terminal) skip applicationWillTerminate: stop the API server too.
         for sig in [SIGTERM, SIGINT] {
             signal(sig, SIG_IGN)
             let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
             src.setEventHandler { [weak self] in
-                self?.state?.shutdown()
+                self?.state.shutdown()
                 exit(0)
             }
             src.resume()
@@ -23,17 +26,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    /// While the API server is enabled the app stays in the Dock, where a click opens the window again.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { state.quitsWithLastWindow }
 
     func applicationWillTerminate(_ notification: Notification) {
-        state?.shutdown()
+        state.shutdown()
     }
 }
 
 @main
 struct ChatporteurApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    @State private var state = AppState()
+    private var state: AppState { delegate.state }
     @AppStorage(AppearanceMode.storageKey) private var appearanceModeRaw = AppearanceMode.system.rawValue
 
     private var appearanceMode: AppearanceMode {
@@ -46,8 +50,6 @@ struct ChatporteurApp: App {
                 .environment(state)
                 .frame(minWidth: 1008, minHeight: 620)
                 .onAppear {
-                    delegate.state = state
-                    state.pruneDiskSessionCache()
                     appearanceMode.apply()
                 }
                 .onChange(of: appearanceModeRaw) { _, _ in
@@ -62,7 +64,6 @@ struct ChatporteurApp: App {
             CommandGroup(replacing: .newItem) {
                 Button("New Chat") { state.newConversation() }
                     .keyboardShortcut("n", modifiers: .command)
-                    .disabled(state.isGenerating)
             }
             CommandGroup(after: .sidebar) {
                 Button(state.isSidebarVisible ? "Hide Sidebar" : "Show Sidebar") { state.isSidebarVisible.toggle() }
@@ -74,10 +75,8 @@ struct ChatporteurApp: App {
             CommandMenu("Chat") {
                 Button("Attach Image…") { ImageAttachmentActions.pickImages(into: state) }
                     .keyboardShortcut("a", modifiers: [.command, .shift])
-                    .disabled(state.isGenerating)
                 Button("Paste Image") { ImageAttachmentActions.pasteImageIfPresent(into: state, explicit: true) }
                     .keyboardShortcut("v", modifiers: [.command, .option])
-                    .disabled(state.isGenerating)
                 Divider()
                 Button("Stop Generation") { state.stop() }
                     .keyboardShortcut(".", modifiers: .command)

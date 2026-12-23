@@ -410,8 +410,10 @@ public enum InferenceEvent: Sendable, Equatable {
     /// Live (possibly estimated) metrics.
     case metrics(TurnMetrics)
     case streaming(StreamingStats)
-    /// Final metrics reported by the backend.
-    case finished(TurnMetrics)
+    /// Prompt tokens in place so far, those from the prefix cache included. Reaches `total` when the reply begins.
+    case promptProgress(processed: Int, total: Int)
+    /// Final metrics reported by the backend, and why the reply ended.
+    case finished(TurnMetrics, FinishReason = .eos)
 }
 
 public enum InferenceError: Error, LocalizedError, Equatable {
@@ -430,12 +432,47 @@ public protocol InferenceBackend: AnyObject, Sendable {
     func load(_ config: BackendConfiguration) async throws -> BackendInfo
     func unload() async
     func stream(_ request: InferenceRequest) async -> AsyncThrowingStream<InferenceEvent, Error>
+    /// Process the history in `request`, which ends with a finished answer, ahead of the user's next message, so that the
+    /// next request only has the new message to read. Returns when done or soon after the calling task is cancelled.
+    func prepareNextTurn(_ request: InferenceRequest) async
+    /// Call before a request that `stream` doesn't see (one from an API client): keeps what Retry in the prepared chat needs.
+    func keepRetryState()
     /// Returns the live in-process engine when loaded (used to attach the shared Local API Server; nil for mocks).
     func loadedEngine() async -> (engine: MistralEngine, modelName: String)?
 }
 
 public extension InferenceBackend {
     func loadedEngine() async -> (engine: MistralEngine, modelName: String)? { nil }
+    func prepareNextTurn(_ request: InferenceRequest) async {}
+    func keepRetryState() {}
+}
+
+/// Keeps Retry fast in a chat whose next turn was prepared.
+///
+/// Retry starts from a snapshot of the state before the reply. The engine has it as its rewind point, which the next
+/// request of another chat replaces, and as the chat's saved session, which the prepared, longer state replaces once
+/// another request displaces it. Without preparation the session would stay. So before another chat or an API client gets
+/// its turn, the snapshot is also stored as a checkpoint, which only newer checkpoints push out. It copies no data.
+private final class RetryState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var prepared: (pool: HotSessionPool, prompt: MultimodalPrompt, requireMTP: Bool, owner: UUID?)?
+
+    func set(_ pool: HotSessionPool, prompt: MultimodalPrompt, requireMTP: Bool, owner: UUID?) {
+        lock.withLock { prepared = (pool, prompt, requireMTP, owner) }
+    }
+
+    /// Call before a request of the chat `owner`, or of an API client (nil).
+    func keep(for owner: UUID?) {
+        guard let p = lock.withLock({ () -> (pool: HotSessionPool, prompt: MultimodalPrompt, requireMTP: Bool, owner: UUID?)? in
+            defer { prepared = nil }
+            return prepared
+        }), owner == nil || p.owner != owner else { return }
+        if var s = p.pool.bestMatch(for: p.prompt.tokens, mediaSpans: p.prompt.images.map(\.span), requireMTP: p.requireMTP),
+           s.kind != .checkpoint {
+            s.kind = .checkpoint
+            p.pool.insert(s)
+        }
+    }
 }
 
 // MARK: - Pure Swift + Metal backend
@@ -444,6 +481,7 @@ public actor NativeMetalInferenceClient: InferenceBackend {
     private var engine: MistralEngine?
     private var loadedModelName = ""
     private var isDemo = false
+    private nonisolated let retryState = RetryState()
 
     public init() {}
 
@@ -602,6 +640,7 @@ public actor NativeMetalInferenceClient: InferenceBackend {
 
     public func stream(_ r: InferenceRequest) async -> AsyncThrowingStream<InferenceEvent, Error> {
         guard let engine else { return AsyncThrowingStream { $0.finish(throwing: InferenceError.notLoaded) } }
+        retryState.keep(for: r.conversationID)
         var o = Self.generationOptions(for: r)
         let demo = isDemo
         let upstream: AsyncThrowingStream<GenerationEvent, Error>
@@ -616,22 +655,11 @@ public actor NativeMetalInferenceClient: InferenceBackend {
             let prompt = r.messages.flatMap { Array($0.content.utf8.prefix(256)) }.map { Int($0) % 4096 }
             upstream = engine.generate(promptTokens: prompt.isEmpty ? [1] : Array(prompt.suffix(512)), options: o)
         } else {
-            let msgs = r.messages.map { m -> ChatporteurCore.ChatMessage in
-                switch m.role {
-                case .system: return .system(m.content)
-                case .user: return .user(m.content, images: m.images)
-                case .assistant: return .assistant(m.content)
-                }
-            }
             if let tok = engine.tokenizer,
-               let prompt = try? tok.encodeMultimodalChat(msgs, config: engine.config, reasoningEffort: o.reasoningEffort) {
-                if let sysLen = tok.systemPrefixTokenCount(msgs, reasoningEffort: o.reasoningEffort),
-                   sysLen >= 64 && sysLen < prompt.tokens.count {
-                    o.checkpointPositions.append(sysLen)
-                }
+               let prompt = try? Self.encode(r.messages, tokenizer: tok, config: engine.config, options: &o) {
                 upstream = engine.generate(prompt: prompt, options: o)
             } else {
-                upstream = engine.generate(messages: msgs, options: o)
+                upstream = engine.generate(messages: Self.chat(r.messages), options: o)
             }
         }
         let words = demoWords, nReason = demoReasoningCount
@@ -678,12 +706,17 @@ public actor NativeMetalInferenceClient: InferenceBackend {
                             var m = Self.metrics(t, final: false)
                             m.reasoningSeconds = reasoningSeconds()
                             continuation.yield(.metrics(m))
-                        case .finished(_, let t):
+                        case .promptProgress(let processed, let total):
+                            continuation.yield(.promptProgress(processed: processed, total: total))
+                        case .promptProcessed(let tokens, _):
+                            continuation.yield(.promptProgress(processed: tokens, total: tokens))
+                        case .finished(let reason, let t):
                             if let s = Self.streaming(t, totalExperts: totalExperts, layers: streamedLayers,
                                                       coldSlots: coldSlots) { continuation.yield(.streaming(s)) }
                             var m = Self.metrics(t, final: true)
                             m.reasoningSeconds = reasoningSeconds()
-                            continuation.yield(.finished(m))
+                            // The demo's reply is as long as its canned text, which is no limit worth reporting.
+                            continuation.yield(.finished(m, demo && reason == .maxTokens ? .eos : reason))
                         default:
                             break
                         }
@@ -696,6 +729,82 @@ public actor NativeMetalInferenceClient: InferenceBackend {
             continuation.onTermination = { _ in task.cancel() }
         }
     }
+
+    private static func chat(_ messages: [PromptMessage]) -> [ChatporteurCore.ChatMessage] {
+        messages.map { m in
+            switch m.role {
+            case .system: return .system(m.content)
+            case .user: return .user(m.content, images: m.images)
+            case .assistant: return .assistant(m.content)
+            }
+        }
+    }
+
+    /// Tokens of a request. Also asks for a checkpoint after the system prompt, which other chats can start from.
+    private static func encode(_ messages: [PromptMessage], tokenizer tok: TekkenTokenizer, config: MistralModelConfig,
+                               options o: inout GenerationOptions) throws -> MultimodalPrompt {
+        let chat = chat(messages)
+        let prompt = try tok.encodeMultimodalChat(chat, config: config, reasoningEffort: o.reasoningEffort)
+        if let sysLen = tok.systemPrefixTokenCount(chat, reasoningEffort: o.reasoningEffort),
+           sysLen >= 64 && sysLen < prompt.tokens.count {
+            o.checkpointPositions.append(sysLen)
+        }
+        return prompt
+    }
+
+    // MARK: Preparing the next turn
+
+    /// What is known of the next prompt once `messages` end with a finished answer: everything up to the text or image of
+    /// the next user message.
+    static func knownPrefix(ofTurnAfter messages: [PromptMessage], tokenizer: TekkenTokenizer, config: MistralModelConfig,
+                            options o: inout GenerationOptions) throws -> MultimodalPrompt {
+        let next = try encode(messages + [PromptMessage(role: .user, content: "")], tokenizer: tokenizer, config: config, options: &o)
+        return MultimodalPrompt(tokens: next.tokens.dropLast(), images: next.images)   // ends with [INST], without [/INST]
+    }
+
+    /// Where the engine's live state is left. The engine reads a prompt in chunks that end at multiples of `chunk`, and
+    /// treats the last tokens (from a multiple of 8) differently to keep a snapshot for Retry. Stopping at the last regular
+    /// chunk end leaves exactly the state the next request would have had there, so its reply can't differ, and doesn't
+    /// replace that snapshot.
+    static func preparedLength(_ prompt: MultimodalPrompt, chunk: Int) -> Int {
+        var end = (prompt.tokens.count - 1) / 8 * 8
+        for s in prompt.images.map(\.span) where s.position < end && s.position + s.count > end { end = s.position }
+        return end / chunk * chunk
+    }
+
+    public func prepareNextTurn(_ r: InferenceRequest) async {
+        guard let engine, let tok = engine.tokenizer, !isDemo, r.optimizations.usePrefixCache else { return }
+        let cancelled = PackCancelFlag()
+        let retryState = retryState
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer { done.resume() }
+                    // The same options as the next request, because other ones could make the state useless to it. Only how
+                    // the CPU waits for the GPU is changed: nobody is waiting for this, so it needn't spin.
+                    var o = Self.generationOptions(for: r)
+                    o.lowLatencyScheduling = false
+                    o.maxTokens = 1
+                    var ignored = o
+                    let asked = r.messages.last?.role == .assistant ? Array(r.messages.dropLast()) : r.messages
+                    guard let prompt = try? Self.knownPrefix(ofTurnAfter: r.messages, tokenizer: tok, config: engine.config, options: &o),
+                          let retry = try? Self.encode(asked, tokenizer: tok, config: engine.config, options: &ignored),
+                          prompt.tokens.count < engine.options.maxContext else { return }
+                    let target = Self.preparedLength(prompt, chunk: engine.options.prefillChunkRows)
+                    // The snapshot for Retry already covers a very short answer.
+                    guard target > Self.preparedLength(retry, chunk: 8), !cancelled.isSet else { return }
+                    retryState.set(engine.sessionPool, prompt: retry, requireMTP: o.useMTP && engine.hasMTP, owner: r.conversationID)
+                    var processed = 0
+                    _ = try? engine.generateTokens(prompt: prompt, options: o,
+                                                   isCancelled: { cancelled.isSet || processed >= target }) { event in
+                        if case .promptProgress(let n, _) = event { processed = n }
+                    }
+                }
+            }
+        } onCancel: { cancelled.set() }
+    }
+
+    public nonisolated func keepRetryState() { retryState.keep(for: nil) }
 
     /// Markdown rendering of a model tool call for the chat transcript (nothing is dropped: malformed arguments
     /// are shown as repaired / raw JSON).

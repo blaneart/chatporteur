@@ -90,12 +90,42 @@ public enum ReasoningExtractor {
 
 // MARK: - Markdown blocks
 
+public struct MarkdownListItem: Equatable, Sendable {
+    public enum Marker: Equatable, Sendable { case bullet, number(Int) }
+    /// Nesting depth, 0 for the outermost items.
+    public var level: Int
+    public var marker: Marker
+    public var text: AttributedString
+}
+
+public struct MarkdownTable: Equatable, Sendable {
+    public enum Alignment: Equatable, Sendable { case leading, center, trailing }
+    public var alignments: [Alignment]
+    public var header: [AttributedString]
+    /// Every row has as many cells as the header.
+    public var rows: [[AttributedString]]
+
+    /// Widths for columns whose text would fill `natural` on one line. If they don't all fit, narrow columns keep their
+    /// width and the wide ones share the rest. The sum exceeds `available` when even `minimum` per column is too much.
+    public static func columnWidths(natural: [Double], available: Double, minimum: Double = 96) -> [Double] {
+        var widths = natural, left = available
+        let narrowFirst = natural.indices.sorted { natural[$0] < natural[$1] }
+        for (n, column) in narrowFirst.enumerated() {
+            let share = left / Double(natural.count - n)
+            widths[column] = min(natural[column], max(share.rounded(.down), minimum))
+            left -= widths[column]
+        }
+        return widths
+    }
+}
+
 public struct MarkdownBlock: Identifiable, Equatable, Sendable {
     public enum Kind: Equatable, Sendable {
         case paragraph(AttributedString)
         case heading(level: Int, text: AttributedString)
-        case bulletList([AttributedString])
-        case numberedList(start: Int, items: [AttributedString])
+        /// Nested items follow their parent. A code block or table inside an item splits the list into two blocks.
+        case list([MarkdownListItem])
+        case table(MarkdownTable)
         case quote(AttributedString)
         /// `isComplete == false` while the closing fence has not streamed in yet.
         case code(language: String?, code: String, isComplete: Bool)
@@ -110,45 +140,88 @@ public struct MarkdownBlock: Identifiable, Equatable, Sendable {
 
 /// Line-oriented, streaming-tolerant Markdown block parser (CommonMark subset tuned for chat output).
 public enum MarkdownParser {
-    public static func parse(_ text: String) -> [MarkdownBlock] {
+    /// The list being read: which indentation belongs to which nesting level, and the items not yet emitted.
+    private struct OpenList {
+        struct Level { var indent: Int, ordered: Bool, next: Int }
+        var levels: [Level] = []
+        var items: [(level: Int, marker: MarkdownListItem.Marker, text: String)] = []
+
+        /// False if the item can't belong to this list, because it changes the kind of the outermost items.
+        mutating func add(_ text: String, indent: Int, number: Int?) -> Bool {
+            let ordered = number != nil
+            while levels.count > 1, indent < levels[levels.count - 1].indent { levels.removeLast() }
+            if let last = levels.last, indent < last.indent + 2 {
+                if last.ordered != ordered {
+                    if levels.count == 1 { return false }
+                    levels[levels.count - 1] = Level(indent: indent, ordered: ordered, next: number ?? 0)
+                }
+                levels[levels.count - 1].indent = min(last.indent, indent)
+            } else {
+                levels.append(Level(indent: indent, ordered: ordered, next: number ?? 0))
+            }
+            let level = levels.count - 1
+            items.append((level, ordered ? .number(levels[level].next) : .bullet, text))
+            levels[level].next += 1
+            return true
+        }
+    }
+
+    /// `streaming`: more text may follow. Then a table shows as soon as its header begins, and a list marker without text
+    /// waits, so half-written lines don't flash as plain text first.
+    public static func parse(_ text: String, streaming: Bool = false) -> [MarkdownBlock] {
         var blocks: [MarkdownBlock.Kind] = []
         var paragraph: [String] = []
-        var listItems: [String] = []
-        var listOrdered = false
-        var listStart = 1
+        var list = OpenList()
+        var afterBlankLine = false
         var quote: [String] = []
 
         func flushParagraph() {
             if !paragraph.isEmpty { blocks.append(.paragraph(inline(paragraph.joined(separator: "\n")))); paragraph = [] }
         }
-        func flushList() {
-            guard !listItems.isEmpty else { return }
-            let items = listItems.map(inline)
-            blocks.append(listOrdered ? .numberedList(start: listStart, items: items) : .bulletList(items))
-            listItems = []
+        func flushItems() {
+            guard !list.items.isEmpty else { return }
+            blocks.append(.list(list.items.map { MarkdownListItem(level: $0.level, marker: $0.marker, text: inline($0.text)) }))
+            list.items = []
         }
         func flushQuote() {
             if !quote.isEmpty { blocks.append(.quote(inline(quote.joined(separator: "\n")))); quote = [] }
         }
-        func flushAll() { flushParagraph(); flushList(); flushQuote() }
+        /// Emit everything read so far. A block that isn't indented like the text of a list item also ends the list.
+        func startBlock(indent: Int) {
+            flushParagraph(); flushItems(); flushQuote()
+            if indent < 2 { list.levels = [] }
+        }
+        func addItem(_ text: String, indent: Int, number: Int?) {
+            flushParagraph(); flushQuote()
+            if !list.add(text, indent: indent, number: number) {
+                flushItems()
+                list.levels = []
+                _ = list.add(text, indent: indent, number: number)
+            }
+        }
 
         let lines = text.components(separatedBy: "\n")
         var i = 0
         while i < lines.count {
             let line = lines[i]
             let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let indent = indentation(line)
+            defer { afterBlankLine = trimmed.isEmpty }
 
             // fenced code
             if let fence = fenceMarker(trimmed) {
-                flushAll()
+                startBlock(indent: indent)
                 let lang = String(trimmed.dropFirst(fence.count)).trimmingCharacters(in: .whitespaces)
+                let margin = line.prefix { $0 == " " || $0 == "\t" }.count
                 var code: [String] = []
                 var closed = false
                 i += 1
                 while i < lines.count {
                     let t = lines[i].trimmingCharacters(in: .whitespaces)
                     if t.hasPrefix(fence) && t.allSatisfy({ $0 == fence.first }) { closed = true; break }
-                    code.append(lines[i])
+                    // A fence inside a list item is indented, and its code with it.
+                    let own = lines[i].prefix(margin).prefix { $0 == " " || $0 == "\t" }.count
+                    code.append(String(lines[i].dropFirst(own)))
                     i += 1
                 }
                 blocks.append(.code(language: lang.isEmpty ? nil : lang.split(separator: " ").first.map(String.init),
@@ -157,60 +230,164 @@ public enum MarkdownParser {
                 continue
             }
 
-            if trimmed.isEmpty { flushAll(); i += 1; continue }
+            // A blank line ends a paragraph or quote. Whether it ends a list depends on what comes next.
+            if trimmed.isEmpty { flushParagraph(); flushQuote(); i += 1; continue }
 
             // display math
             if let (math, next) = displayMath(lines, at: i) {
-                flushAll()
+                startBlock(indent: indent)
                 blocks.append(.math(MathRenderer.render(math.body)))
                 if !math.rest.isEmpty { paragraph.append(math.rest) }
                 i = next; continue
             }
 
+            if let (table, next) = table(lines, at: i, streaming: streaming) {
+                startBlock(indent: indent)
+                blocks.append(.table(table))
+                i = next; continue
+            }
+
             // heading
             if let (level, body) = heading(trimmed) {
-                flushAll()
+                startBlock(indent: 0)
                 blocks.append(.heading(level: level, text: inline(body)))
                 i += 1; continue
             }
             // horizontal rule
             if trimmed.count >= 3, let c = trimmed.first, "-*_".contains(c),
                trimmed.allSatisfy({ $0 == c || $0 == " " }), trimmed.filter({ $0 == c }).count >= 3 {
-                flushAll(); blocks.append(.rule); i += 1; continue
+                startBlock(indent: 0); blocks.append(.rule); i += 1; continue
             }
             // quote
             if trimmed.hasPrefix(">") {
-                flushParagraph(); flushList()
+                flushParagraph(); flushItems()
+                if indent < 2 { list.levels = [] }
                 quote.append(String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces))
                 i += 1; continue
             }
             // list items
-            if let item = bulletItem(trimmed) {
-                flushParagraph(); flushQuote()
-                if !listItems.isEmpty && listOrdered { flushList() }
-                listOrdered = false
-                listItems.append(item)
+            if let item = bulletItem(trimmed) { addItem(item, indent: indent, number: nil); i += 1; continue }
+            if let (n, item) = numberedItem(trimmed) { addItem(item, indent: indent, number: n); i += 1; continue }
+            if streaming && i == lines.count - 1 && isBareListMarker(trimmed) { break }
+            // text that belongs to a list item (indented) or a paragraph
+            if !list.levels.isEmpty && indent >= 2 {
+                if list.items.isEmpty {
+                    paragraph.append(trimmed)   // follows a code block or table inside the item
+                } else {
+                    list.items[list.items.count - 1].text += (afterBlankLine ? "\n" : " ") + trimmed
+                }
                 i += 1; continue
             }
-            if let (n, item) = numberedItem(trimmed) {
-                flushParagraph(); flushQuote()
-                if !listItems.isEmpty && !listOrdered { flushList() }
-                if listItems.isEmpty { listStart = n }
-                listOrdered = true
-                listItems.append(item)
-                i += 1; continue
-            }
-            // continuation of a list item (indented) or paragraph text
-            if !listItems.isEmpty && (line.hasPrefix("  ") || line.hasPrefix("\t")) {
-                listItems[listItems.count - 1] += " " + trimmed
-                i += 1; continue
-            }
-            flushList(); flushQuote()
+            flushItems(); flushQuote()
+            list.levels = []
             paragraph.append(trimmed)
             i += 1
         }
-        flushAll()
+        startBlock(indent: 0)
         return blocks.enumerated().map { MarkdownBlock(id: $0.offset, kind: $0.element) }
+    }
+
+    /// Columns of leading white space, with tab stops every four.
+    static func indentation(_ line: String) -> Int {
+        var n = 0
+        for c in line { if c == " " { n += 1 } else if c == "\t" { n += 4 - n % 4 } else { break } }
+        return n
+    }
+
+    /// A list marker whose text has not streamed in yet.
+    static func isBareListMarker(_ t: String) -> Bool {
+        if t == "-" || t == "*" || t == "+" || t == "•" { return true }
+        guard let last = t.last, last == "." || last == ")" else { return false }
+        let digits = t.dropLast()
+        return (1...4).contains(digits.count) && digits.allSatisfy { $0.isASCII && $0.isNumber }
+    }
+
+    // MARK: Tables
+
+    /// Table starting at `lines[i]` and the index of the line after it.
+    static func table(_ lines: [String], at i: Int, streaming: Bool) -> (MarkdownTable, Int)? {
+        let head = lines[i].trimmingCharacters(in: .whitespaces)
+        guard head.contains("|") else { return nil }
+        let header = tableCells(head)
+        let second = i + 1 < lines.count ? lines[i + 1].trimmingCharacters(in: .whitespaces) : ""
+        var alignments: [MarkdownTable.Alignment]
+        if let a = tableAlignments(second), a.count == header.count, a.count > 1 || head.hasPrefix("|") {
+            alignments = a
+        } else if streaming, head.hasPrefix("|"), i + 2 >= lines.count, second.allSatisfy({ "|:- ".contains($0) }) {
+            // The header or the line below it is still being written.
+            alignments = Array(repeating: .leading, count: header.count)
+        } else {
+            return nil
+        }
+        var rows: [[String]] = []
+        var j = min(i + 2, lines.count)
+        while j < lines.count {
+            let line = lines[j].trimmingCharacters(in: .whitespaces)
+            guard line.contains("|"), fenceMarker(line) == nil else { break }
+            var cells = tableCells(line)
+            if cells.count > header.count {
+                // An unescaped `|` in the text. Keep the words, even if they end up in the wrong cell.
+                let extra = cells[(header.count - 1)...].joined(separator: " | ")
+                cells = Array(cells.prefix(header.count - 1)) + [extra]
+            }
+            cells += Array(repeating: "", count: header.count - cells.count)
+            j += 1
+            if streaming && j == lines.count && cells.allSatisfy(\.isEmpty) { break }   // only its first `|` is there
+            rows.append(cells)
+        }
+        func render(_ cell: String) -> AttributedString {
+            inline(cell.replacingOccurrences(of: "<br ?/?>", with: "\n", options: [.regularExpression, .caseInsensitive]))
+        }
+        return (MarkdownTable(alignments: alignments, header: header.map(render), rows: rows.map { $0.map(render) }), j)
+    }
+
+    /// Alignments of a delimiter row such as `| --- | :-: |`, nil for any other line.
+    static func tableAlignments(_ line: String) -> [MarkdownTable.Alignment]? {
+        guard line.contains("-"), line.allSatisfy({ "|:- ".contains($0) }) else { return nil }
+        var out: [MarkdownTable.Alignment] = []
+        for cell in tableCells(line) {
+            let left = cell.hasPrefix(":"), right = cell.hasSuffix(":")
+            let dashes = cell.dropFirst(left ? 1 : 0).dropLast(right ? 1 : 0)
+            guard !dashes.isEmpty, dashes.allSatisfy({ $0 == "-" }) else { return nil }
+            out.append(left && right ? .center : right ? .trailing : .leading)
+        }
+        return out
+    }
+
+    /// Split a table row at its `|`. Those written as `\|`, or inside `code` or `\(math\)`, are text.
+    static func tableCells(_ line: String) -> [String] {
+        var rest = line.trimmingCharacters(in: .whitespaces)[...]
+        if rest.first == "|" { rest = rest.dropFirst() }
+        var cells: [String] = [], cell = ""
+        while let c = rest.first {
+            if c == "`" {
+                let ticks = rest.prefix { $0 == "`" }
+                let body = rest[ticks.endIndex...]
+                if let end = body.range(of: String(ticks)) {
+                    cell += rest[..<end.upperBound].replacingOccurrences(of: "\\|", with: "|")
+                    rest = rest[end.upperBound...]
+                } else {
+                    cell += ticks
+                    rest = body
+                }
+            } else if rest.hasPrefix("\\("), let end = rest.range(of: "\\)") {
+                cell += rest[..<end.upperBound]
+                rest = rest[end.upperBound...]
+            } else if c == "\\" {
+                if rest.dropFirst().first != "|" { cell.append(c) }
+                rest = rest.dropFirst()
+                if let escaped = rest.first { cell.append(escaped); rest = rest.dropFirst() }
+            } else if c == "|" {
+                cells.append(cell)
+                cell = ""
+                rest = rest.dropFirst()
+            } else {
+                cell.append(c)
+                rest = rest.dropFirst()
+            }
+        }
+        if !cell.trimmingCharacters(in: .whitespaces).isEmpty || cells.isEmpty { cells.append(cell) }
+        return cells.map { $0.trimmingCharacters(in: .whitespaces) }
     }
 
     /// Inline Markdown (bold / italic / `code` / links / `\(math\)` / `$math$`) → `AttributedString`.

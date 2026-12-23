@@ -17,8 +17,9 @@ struct TranscriptView: View {
 
     var body: some View {
         let messages = state.selectedConversation?.messages ?? []
+        let queued = state.queuedMessages(in: state.selectedConversationID)
         ZStack(alignment: .bottom) {
-            if messages.isEmpty {
+            if messages.isEmpty && queued.isEmpty {
                 EmptyStateView()
             } else {
                 ScrollView {
@@ -30,6 +31,7 @@ struct TranscriptView: View {
                                 .equatable()
                                 .id(msg.id)
                         }
+                        ForEach(queued) { QueuedMessageRow(message: $0, isFirst: $0.id == queued.first?.id) }
                     }
                     .frame(maxWidth: Theme.readingWidth)
                     .padding(.horizontal, 28)
@@ -44,6 +46,13 @@ struct TranscriptView: View {
                 } action: { _, bottom in
                     atBottom = bottom
                 }
+                // The error banner and a growing composer take their space from the transcript.
+                // `scrollTo(edge:)` does nothing here, because the position already is that edge.
+                .onScrollGeometryChange(for: CGSize.self) { g in
+                    CGSize(width: g.contentSize.height, height: g.containerSize.height)
+                } action: { old, new in
+                    if follow, old.height != new.height { position.scrollTo(y: max(0, new.width - new.height)) }
+                }
                 .onScrollPhaseChange { old, new in
                     if new == .interacting { follow = false }
                     if new == .idle, old != .idle { follow = atBottom }
@@ -51,7 +60,7 @@ struct TranscriptView: View {
                 .onChange(of: streamTick) { _, _ in
                     if follow { position.scrollTo(edge: .bottom) }
                 }
-                .onChange(of: messages.count) { _, _ in
+                .onChange(of: messages.count + queued.count) { _, _ in
                     follow = true
                     position.scrollTo(edge: .bottom)
                 }
@@ -203,6 +212,51 @@ struct UserBubble: View {
     }
 }
 
+/// A message that waits for the model, with the reason and a way to take it back.
+struct QueuedMessageRow: View {
+    @Environment(AppState.self) private var state
+    let message: QueuedMessage
+    let isFirst: Bool
+
+    var body: some View {
+        HStack(alignment: .top) {
+            Spacer(minLength: 80)
+            VStack(alignment: .trailing, spacing: 5) {
+                HStack(alignment: .top, spacing: 8) {
+                    if !message.attachments.isEmpty {
+                        Label("\(message.attachments.count)", systemImage: "photo").font(.system(size: 12))
+                    }
+                    if !message.text.isEmpty {
+                        Text(message.text).font(.system(size: 14)).lineSpacing(2).textSelection(.enabled)
+                    }
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 15).padding(.vertical, 10)
+                .background(RoundedRectangle(cornerRadius: 12)
+                    .strokeBorder(Theme.separator, style: StrokeStyle(lineWidth: 1.2, dash: [5, 4])))
+                HStack(spacing: 10) {
+                    Label(reason, systemImage: state.isQueueHeld ? "pause.circle" : "clock")
+                    if state.isQueueHeld && isFirst {
+                        Button("Send now") { state.sendQueuedNow(in: message.conversationID) }
+                            .disabled(!state.loadState.isReady)
+                    }
+                    Button("Cancel") { state.cancelQueued(message.id) }
+                }
+                .buttonStyle(.link)
+                .font(.system(size: 11.5)).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var reason: String {
+        if !state.loadState.isReady { return "Waits for a model" }
+        if state.isQueueHeld { return "Not sent yet" }
+        if !state.isAnsweringSelectedChat, let id = state.generatingConversationID,
+           let other = state.conversations.first(where: { $0.id == id }) { return "Queued behind “\(other.title)”" }
+        return "Queued"
+    }
+}
+
 private struct AttachmentThumbnail: View {
     let url: URL
     let width: Int
@@ -283,13 +337,19 @@ struct AssistantTurnView: View {
             }
             if message.content.isEmpty && message.reasoning.isEmpty && isStreaming {
                 let prevHasImages = state.selectedConversation?.messages.last(where: { $0.role == .user })?.attachments.isEmpty == false
-                ThinkingIndicator(label: prevHasImages ? "Encoding image…" : "Thinking…")
+                if let progress = state.promptProgress, progress.isWorthShowing {
+                    PromptProgressView(progress: progress)
+                } else {
+                    ThinkingIndicator(label: prevHasImages ? "Encoding image…" : "Thinking…")
+                }
             } else if !message.content.isEmpty {
-                MarkdownContentView(text: message.content)
+                MarkdownContentView(text: message.content, isStreaming: isStreaming)
             }
             if let note = message.note {
-                Label(note, systemImage: note == "Stopped" ? "stop.circle" : "exclamationmark.triangle")
-                    .font(.caption).foregroundStyle(note == "Stopped" ? Color.secondary : Color.red)
+                let isError = note.hasPrefix("Error")
+                Label(note, systemImage: note == "Stopped" ? "stop.circle" : isError ? "exclamationmark.triangle" : "scissors")
+                    .font(.caption).foregroundStyle(isError ? Color.red : Color.secondary)
+                    .textSelection(.enabled)
             }
             if !isStreaming {
                 footer
@@ -330,6 +390,27 @@ struct ThinkingIndicator: View {
             }
             Text(label).font(.system(size: 12.5, weight: .medium)).foregroundStyle(.secondary)
         }
+    }
+}
+
+/// Shown instead of "Thinking…" while the model reads a long prompt.
+struct PromptProgressView: View {
+    let progress: PromptProgress
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text("Reading the prompt").font(.system(size: 12.5, weight: .medium))
+                Text("\(Int(progress.fraction * 100))%").font(.system(size: 11.5, design: .monospaced))
+            }
+            .foregroundStyle(.secondary)
+            ProgressView(value: progress.fraction).progressViewStyle(.linear).tint(Theme.ember).frame(width: 220)
+        }
+        .help("\(Format.tokens(progress.processed)) of \(Format.tokens(progress.total)) tokens"
+              + (progress.cached > 0 ? ", \(Format.tokens(progress.cached)) from the cache" : ""))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Reading the prompt")
+        .accessibilityValue("\(Int(progress.fraction * 100)) percent")
     }
 }
 
@@ -457,19 +538,20 @@ struct ReasoningDrawer: View {
 
 struct MarkdownContentView: View {
     let text: String
+    let isStreaming: Bool
 
     var body: some View {
-        let blocks = MarkdownParser.parse(text)
+        let blocks = MarkdownParser.parse(text, streaming: isStreaming)
         VStack(alignment: .leading, spacing: 10) {
             ForEach(blocks) { b in
-                BlockView(block: b)
+                BlockView(block: b).equatable()   // while text streams in, only the last block changes
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
-struct BlockView: View {
+struct BlockView: View, Equatable {
     let block: MarkdownBlock
 
     var body: some View {
@@ -482,28 +564,19 @@ struct BlockView: View {
                 .font(.system(size: level == 1 ? 21 : level == 2 ? 18 : 15.5, weight: .bold))
                 .padding(.top, level <= 2 ? 6 : 2)
                 .textSelection(.enabled)
-        case .bulletList(let items):
+        case .list(let items):
             VStack(alignment: .leading, spacing: 5) {
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                    HStack(alignment: .firstTextBaseline, spacing: 9) {
-                        Circle().fill(Theme.ember.opacity(0.8)).frame(width: 5, height: 5).alignmentGuide(.firstTextBaseline) { $0.height + 1 }
-                        Text(item.mathStyled(size: 14)).font(.system(size: 14)).lineSpacing(3).textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
-            .padding(.leading, 4)
-        case .numberedList(let start, let items):
-            VStack(alignment: .leading, spacing: 5) {
-                ForEach(Array(items.enumerated()), id: \.offset) { i, item in
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text("\(start + i).").font(.system(size: 13.5, weight: .semibold)).monospacedDigit()
-                            .foregroundStyle(Theme.ember).frame(minWidth: 18, alignment: .trailing)
-                        Text(item.mathStyled(size: 14)).font(.system(size: 14)).lineSpacing(3).textSelection(.enabled)
+                        ListMarkerView(marker: item.marker, level: item.level)
+                        Text(item.text.mathStyled(size: 14)).font(.system(size: 14)).lineSpacing(3).textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
                     }
+                    .padding(.leading, CGFloat(min(item.level, 6)) * 22)
                 }
             }
+        case .table(let table):
+            MarkdownTableView(table: table)
         case .quote(let s):
             HStack(spacing: 10) {
                 Capsule().fill(Theme.ember.opacity(0.5)).frame(width: 3)
@@ -519,6 +592,91 @@ struct BlockView: View {
                 .padding(.vertical, 4)
         case .rule:
             Divider().padding(.vertical, 4)
+        }
+    }
+}
+
+private struct ListMarkerView: View {
+    let marker: MarkdownListItem.Marker
+    let level: Int
+
+    var body: some View {
+        switch marker {
+        case .number(let n):
+            Text("\(n).").font(.system(size: 13.5, weight: .semibold)).monospacedDigit()
+                .foregroundStyle(Theme.ember).frame(minWidth: 18, alignment: .trailing)
+        case .bullet:
+            Group {
+                if level % 2 == 0 { Circle().fill(Theme.ember.opacity(0.8)) }
+                else { Circle().strokeBorder(Theme.ember.opacity(0.8), lineWidth: 1.2) }
+            }
+            .frame(width: 5.5, height: 5.5)
+            .alignmentGuide(.firstTextBaseline) { $0.height + 1 }
+            .frame(width: 18)
+        }
+    }
+}
+
+/// Columns are as wide as their text if everything fits, else the wide ones wrap. A table with too many columns for that
+/// scrolls sideways.
+struct MarkdownTableView: View {
+    let table: MarkdownTable
+    @State private var available: CGFloat = Theme.readingWidth
+
+    private static let size: CGFloat = 13
+    private static let padding: CGFloat = 10
+
+    var body: some View {
+        let widths = MarkdownTable.columnWidths(natural: naturalWidths, available: Double(available)).map { CGFloat($0) }
+        let total = widths.reduce(0, +)
+        // Also when everything fits: a scroll view takes the width it is given, so the table can't stretch the message.
+        ScrollView(.horizontal) { grid(widths, total) }
+        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { available = $0 }
+    }
+
+    private func grid(_ widths: [CGFloat], _ total: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            row(table.header, widths, weight: .semibold).background(Theme.soft)
+            ForEach(Array(table.rows.enumerated()), id: \.offset) { _, cells in
+                Rectangle().fill(Theme.separator).frame(width: total, height: 1)
+                row(cells, widths, weight: .regular)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.separator))
+    }
+
+    private func row(_ cells: [AttributedString], _ widths: [CGFloat], weight: Font.Weight) -> some View {
+        HStack(alignment: .top, spacing: 0) {
+            ForEach(Array(zip(cells, widths).enumerated()), id: \.offset) { i, cell in
+                let alignment = table.alignments[i]
+                Text(cell.0.mathStyled(size: Self.size))
+                    .font(.system(size: Self.size, weight: weight)).lineSpacing(2)
+                    .multilineTextAlignment(alignment == .center ? .center : alignment == .trailing ? .trailing : .leading)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(width: max(0, cell.1 - 2 * Self.padding),
+                           alignment: alignment == .center ? .center : alignment == .trailing ? .trailing : .leading)
+                    .padding(.horizontal, Self.padding).padding(.vertical, 7)
+            }
+        }
+    }
+
+    /// Width of each column with every cell on one line, padding included.
+    private var naturalWidths: [Double] {
+        func width(_ cell: AttributedString, _ weight: NSFont.Weight) -> CGFloat {
+            let code = cell.runs.contains { $0.inlinePresentationIntent?.contains(.code) == true }
+            let bold = cell.runs.contains { $0.inlinePresentationIntent?.contains(.stronglyEmphasized) == true }
+            let weight = bold ? .bold : weight
+            let font = code ? NSFont.monospacedSystemFont(ofSize: Self.size, weight: weight)
+                            : NSFont.systemFont(ofSize: Self.size, weight: weight)
+            return (String(cell.characters) as NSString).size(withAttributes: [.font: font]).width
+        }
+        return table.header.indices.map { c in
+            let widest = table.rows.reduce(width(table.header[c], .semibold)) { max($0, width($1[c], .regular)) }
+            return Double((widest * 1.03).rounded(.up) + 2 + 2 * Self.padding)
         }
     }
 }
