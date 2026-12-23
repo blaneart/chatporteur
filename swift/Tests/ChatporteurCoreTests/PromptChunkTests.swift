@@ -2,9 +2,9 @@ import Foundation
 import XCTest
 @testable import ChatporteurCore
 
-/// Longer prompt chunks must leave the same state as 32-token ones, apart from the last-bit differences between batch sizes.
+/// Prompt chunks of several 32-token blocks must leave exactly the state that reading the blocks one by one leaves.
 final class PromptChunkTests: XCTestCase {
-    static let longer = [96]
+    static let longer = [96, 256, 512]
 
     /// Nano's attention, indexer and expert shapes at a small width, so the prompts take the same kernels as the real model.
     static let cfg: MistralModelConfig = {
@@ -57,12 +57,33 @@ final class PromptChunkTests: XCTestCase {
 
     private func assertSameState(_ a: MistralEngine, _ b: MistralEngine, lastRows: (Int, Int), _ what: String) {
         for (x, y) in zip(state(a, lastRow: lastRows.0), state(b, lastRow: lastRows.1)) {
-            let largest = y.values.reduce(0) { max($0, abs($1)) }
-            let worst = zip(x.values, y.values).reduce(0) { max($0, abs($1.0 - $1.1)) }
             XCTAssertTrue(x.values.allSatisfy(\.isFinite), "\(what) \(x.name)")
-            // This model's 8- and 32-token chunks already differ by up to 4e-6 of the largest value.
-            XCTAssertLessThanOrEqual(worst, 4e-6 * max(1, largest), "\(what) \(x.name): largest value \(largest)")
+            XCTAssertTrue(x.values.elementsEqual(y.values) { $0.bitPattern == $1.bitPattern }, "\(what) \(x.name)")
         }
+    }
+
+    /// Row of the last token in the engine's buffers after reading `n` tokens from an empty state.
+    private func lastRow(_ e: MistralEngine, _ n: Int) -> Int {
+        var i = 0
+        while true {
+            let end = e.chunkEnd(from: i, limit: n, chunk: e.chunkRows)
+            if end == n { return end - i - 1 }
+            i = end
+        }
+    }
+
+    func testChunksEndAtWholeBlocks() throws {
+        func ends(_ start: Int, _ limit: Int, chunk: Int) -> [Int] {
+            var out: [Int] = [], i = start
+            while i < limit { i = e.chunkEnd(from: i, limit: limit, chunk: chunk); out.append(i) }
+            return out
+        }
+        let e = try makeEngine(chunk: 256)
+        XCTAssertEqual(ends(0, 600, chunk: 256), [256, 512, 576, 600])
+        XCTAssertEqual(ends(40, 600, chunk: 256), [64, 256, 512, 576, 600], "a cached prefix can end inside a block")
+        XCTAssertEqual(ends(40, 60, chunk: 256), [60])
+        XCTAssertEqual(ends(0, 100, chunk: 32), [32, 64, 96, 100])
+        XCTAssertEqual(ends(3, 20, chunk: 8), [8, 16, 20])
     }
 
     func testLongerChunksLeaveTheSameState() throws {
@@ -75,7 +96,7 @@ final class PromptChunkTests: XCTestCase {
                 short.reset(); long.reset()
                 let a = try short.forwardArgmax(ids), b = try long.forwardArgmax(ids)
                 XCTAssertEqual(a, b, "chunk \(chunk), \(n) tokens")
-                assertSameState(long, short, lastRows: ((n - 1) % chunk, (n - 1) % 32), "chunk \(chunk), \(n) tokens")
+                assertSameState(long, short, lastRows: (lastRow(long, n), lastRow(short, n)), "chunk \(chunk), \(n) tokens")
             }
         }
     }
@@ -93,7 +114,7 @@ final class PromptChunkTests: XCTestCase {
                 }
                 let a = try short.forwardArgmax(Array(ids[start...])), b = try long.forwardArgmax(Array(ids[start...]))
                 XCTAssertEqual(a, b, "chunk \(chunk) from \(start)")
-                assertSameState(long, short, lastRows: (chunk - 1, (chunk - 1) % 32), "chunk \(chunk) from \(start)")
+                assertSameState(long, short, lastRows: (lastRow(long, chunk), lastRow(short, chunk)), "chunk \(chunk) from \(start)")
             }
         }
     }
@@ -135,7 +156,7 @@ final class PromptChunkTests: XCTestCase {
         var more = one
         more.maxTokens = 16
         more.usePrefixCache = true
-        let e = try makeEngine(chunk: 96), ids = tokens(90, seed: 5)
+        let e = try makeEngine(chunk: 96), ids = tokens(96, seed: 5)
         let first = try e.generateTokens(prompt: ids, options: one).tokens
         let pending = e.position - e.mtpPosition
         XCTAssertGreaterThan(pending, 32)

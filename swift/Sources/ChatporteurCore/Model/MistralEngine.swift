@@ -10,10 +10,12 @@ public struct EngineOptions: Sendable {
     /// (32 x 3072 x 4 B per buffer); GDP rollback for blocks wider than `historyRows` uses snapshot + replay,
     /// so this does not scale the 786 KB-per-row GDP history.
     public var maxBatchRows: Int = 32
-    /// Prompt tokens read per chunk, separate from `maxBatchRows` so that a longer chunk doesn't enlarge verify blocks.
+    /// Prompt tokens read per chunk (up to 512), separate from `maxBatchRows` so that a longer chunk doesn't enlarge verify
+    /// blocks. Longer chunks are faster because more tokens share each expert's weights, and give bit-identical results
+    /// (see `MistralEngine.blockRows`). On Nano 512 is only 2% faster than 256, and Stop waits for the chunk to finish.
     /// Streamed experts cap it at 32 (oQh2) or 8 to stay within the cold-expert slab budget, and so does a `maxBatchRows`
     /// below 32.
-    public var prefillChunkRows: Int = 96
+    public var prefillChunkRows: Int = 256
     /// Verify blocks of up to this many rows roll GDP state back from a per-row history (786 KB/row/layer, CPU
     /// memcpy); wider blocks snapshot the block-start state and replay the accepted prefix on the GPU (exact: same
     /// kernel, inputs and order). 0 = always snapshot + replay: same speed on the 95B and ~200 MB less memory.
@@ -337,7 +339,7 @@ public final class MistralEngine: @unchecked Sendable {
         let denseH, moeLogits, moeIds, moeW, moeSlotIds, routedIn, routedRot, moeH, routedOut, routedNormed, sharedH: MTLBuffer
         let partMax, partIdx, partSum, outIdx, outProb, logits: MTLBuffer
         let verifyCand, lmHeadGroups, draftLogits: MTLBuffer
-        let moeGroup, moePart, routerStats: MTLBuffer
+        let moeGroup, moeTiles, moePart, routerStats: MTLBuffer
         let mtpE, mtpCat, mtpX, mtpResid, mtpTmp, mtpOut, mtpPrev, mtpRootPrev: MTLBuffer
         let visionRowMap, mtpVisionRowMap: MTLBuffer
     }
@@ -375,12 +377,16 @@ public final class MistralEngine: @unchecked Sendable {
     let chunkRows: Int
     /// Rows in every activation buffer.
     let scratchRows: Int
-    /// Rows scored at a time by the sparse-attention indexer. Its buffer has a float per row and context token, which
-    /// `MistralModelConfig.kvCacheBytes` counts for 32 rows.
-    private static let indexerRows = 32
+    /// Prompts are read in whole blocks of this many tokens, one or more per chunk. With resident 2-bit experts, every kernel
+    /// a chunk of whole blocks takes computes a row the same way whatever else is in the chunk, so the chunk size doesn't
+    /// change the results by even a bit.
+    /// The sparse-attention indexer also scores one block at a time: its buffer has a float per row and context token,
+    /// which `MistralModelConfig.kvCacheBytes` counts for 32 rows.
+    public static let blockRows = 32
     let historyRows: Int
     let eps: Float
     let moeTable: MoEGroupTable
+    let moeTiles: MoETileTable
 
     // Per-request kernel & routing selections (set from GenerationOptions by `generateCore`).
     /// Fast multi-row / grouped 2-bit MoE kernels (also used by `forwardArgmax` / `debugTrace`).
@@ -625,9 +631,11 @@ public final class MistralEngine: @unchecked Sendable {
         }
         self.streamer = streamer
         let allOqh2 = streamer.map { !$0.manifest.layers.isEmpty && $0.manifest.layers.values.allSatisfy { $0.mode == "oqh2" } } ?? false
-        // The grouped expert kernels take 1,024 slots, i.e. 102 rows of 10 experts.
-        let chunkCap = streamer == nil ? min(96, 1_024 / max(1, config.numExpertsPerTok)) : (allOqh2 ? 32 : 8)
-        self.chunkRows = max(1, min(chunkCap, options.prefillChunkRows, maxRows < 32 ? maxRows : .max))
+        // The grouped oQh2 kernels take 1,024 slots, i.e. 102 rows of 10 experts.
+        let resident = w.tensorNames.contains { $0.hasSuffix(".w1.rscale") } ? 1_024 / max(1, config.numExpertsPerTok) : 512
+        let chunkCap = streamer == nil ? resident : (allOqh2 ? 32 : 8)
+        let rows = max(1, min(chunkCap, options.prefillChunkRows, maxRows < Self.blockRows ? maxRows : .max))
+        self.chunkRows = rows > Self.blockRows ? rows / Self.blockRows * Self.blockRows : rows
         self.scratchRows = max(maxRows, chunkRows)
         let useSharedCold = options.sharedColdSlab && allOqh2
         let coldSlots: Int
@@ -831,6 +839,7 @@ public final class MistralEngine: @unchecked Sendable {
         // Scratch
         let R = scratchRows
         let kTop = config.numExpertsPerTok
+        let groupRows = min(R, 1_024 / max(1, kTop))   // the grouped expert kernels take 1,024 slots
         let maxIdxTop = max(config.indexTopk ?? 1, config.mtp?.dsaTopK ?? 1)
         let idxQ = max(config.indexNHeads * config.indexHeadDim, (config.mtp?.dsaHeads ?? 1) * (config.mtp?.dsaHeadDim ?? 1))
         let bitsList = [4, 6, 8]
@@ -855,7 +864,7 @@ public final class MistralEngine: @unchecked Sendable {
             mqaSplitL: try b(mqaSplitCap, "mqaSplitL"),
             idxNormed: try b(R * D, "idxNormed"), idxQ: try b(R * idxQ, "idxQ"),
             idxW: try b(R * max(8, config.indexNHeads, config.mtp?.dsaHeads ?? 8), "idxW"),
-            idxScores: try b(min(R, Self.indexerRows) * maxCtx, "idxScores"), sel: try b(R * maxIdxTop, "sel"),
+            idxScores: try b(min(R, Self.blockRows) * maxCtx, "idxScores"), sel: try b(R * maxIdxTop, "sel"),
             denseH: try b(R * max(config.intermediateSize, 1), "denseH"), moeLogits: try b(R * config.nRoutedExperts, "moeLogits"),
             moeIds: try b(R * kTop, "moeIds"), moeW: try b(R * kTop, "moeW"), moeSlotIds: try b(R * kTop, "moeSlots"),
             routedIn: try b(R * config.moeLatentSize, "routedIn"), routedRot: try b(R * config.moeLatentSize, "routedRot"),
@@ -865,14 +874,16 @@ public final class MistralEngine: @unchecked Sendable {
             partMax: try b(partsN, "pmax"), partIdx: try b(partsN, "pidx"), partSum: try b(partsN, "psum"),
             outIdx: try b(2 * R, "outIdx"), outProb: try b(2 * R, "outProb"), logits: try b(config.vocabSize, "logits"),
             verifyCand: try b(8 * 4096, "verifyCand"), lmHeadGroups: try b(128, "lmHeadGroups"), draftLogits: try b(R, "draftLogits"),
-            moeGroup: try b(MoEGroupTable.byteCount(maxSlots: R * kTop, maxTok: R) / 4 + 1, "moeGroup"),
+            moeGroup: try b(MoEGroupTable.byteCount(maxSlots: groupRows * kTop, maxTok: groupRows) / 4 + 1, "moeGroup"),
+            moeTiles: try b(MoETileTable.byteCount(maxSlots: R * kTop) / 4, "moeTiles"),
             moePart: try b(R * kTop * config.moeLatentSize, "moePart"),
             routerStats: try zeros(max(1, config.numHiddenLayers) * 192, "routerStats"),
             mtpE: try b(R * D, "mtpE"), mtpCat: try b(R * 2 * D, "mtpCat"), mtpX: try b(R * D, "mtpX"),
             mtpResid: try b(R * D, "mtpResid"), mtpTmp: try b(R * D, "mtpTmp"), mtpOut: try b(R * D, "mtpOut"),
             mtpPrev: try b(D, "mtpPrev"), mtpRootPrev: try b(D, "mtpRootPrev"),
             visionRowMap: try b(R, "visionRowMap"), mtpVisionRowMap: try b(R, "mtpVisionRowMap"))
-        moeTable = MoEGroupTable.carve(scratch.moeGroup, maxSlots: R * kTop, maxTok: R)
+        moeTable = MoEGroupTable.carve(scratch.moeGroup, maxSlots: groupRows * kTop, maxTok: groupRows)
+        moeTiles = MoETileTable.carve(scratch.moeTiles, maxSlots: R * kTop)
         if let st = weights as? SafetensorsWeightStore {
             visionEncoder = PixtralVisionEncoder(config: config, source: .safetensors(st.reader), context: ctx)
         } else {
@@ -2430,8 +2441,8 @@ public final class MistralEngine: @unchecked Sendable {
             if needScores {
                 let ws = 1 / (Float(ix.dim).squareRoot() * Float(ix.heads).squareRoot())
                 // Each block sees the keys up to its own last row. Later ones are masked for it anyway.
-                for r0 in stride(from: 0, to: T, by: Self.indexerRows) {
-                    let n = min(Self.indexerRows, T - r0), seen = base + r0 + n
+                for r0 in stride(from: 0, to: T, by: Self.blockRows) {
+                    let n = min(Self.blockRows, T - r0), seen = base + r0 + n
                     let q = ref(sc.idxQ, floats: r0 * ix.heads * ix.dim), w = ref(sc.idxW, floats: r0 * ix.heads)
                     let sel = ref(sc.sel, floats: r0 * ix.topK)
                     let idxParams = IndexerParams(nHeads: UInt32(ix.heads), headDim: UInt32(ix.dim),
@@ -2583,6 +2594,16 @@ public final class MistralEngine: @unchecked Sendable {
         func fastExperts(n: Int, x: BufferRef, idx: BufferRef, sco: BufferRef, h: BufferRef, part: BufferRef,
                          w1: (BufferRef, BufferRef, BufferRef), w2: (BufferRef, BufferRef, BufferRef),
                          s1: (Int, Int), s2: (Int, Int)) throws {
+            if n >= Self.blockRows {
+                // Streamed experts are numbered by slab slot, which can exceed the number of experts.
+                try s.ke.moeExpertTiles(indices: idx, scores: sco, table: moeTiles, nSlots: n * K, experts: 1_024,
+                                        latentDim: L, hiddenDim: I)
+                try s.ke.affine2Tiles(w1: true, x: x, weight: w1.0, scales: w1.1, biases: w1.2, out: h, inDim: L, outDim: I,
+                                      topK: K, limit: lim, wStride: s1.0, sStride: s1.1, table: moeTiles)
+                try s.ke.affine2Tiles(w1: false, x: h, weight: w2.0, scales: w2.1, biases: w2.2, out: part, inDim: I, outDim: L,
+                                      topK: K, limit: 0, wStride: s2.0, sStride: s2.1, table: moeTiles)
+                return
+            }
             var table: MoEGroupTable?
             if n > 1 {
                 try s.ke.moeExpertGroup(indices: idx, scores: sco, table: moeTable, nSlots: n * K, nTok: n)
@@ -3073,6 +3094,13 @@ public final class MistralEngine: @unchecked Sendable {
         pendingMQATreeCopy = (bs == ts && k > 0) ? (base: savedBase, srcOff: ts, count: k) : nil
     }
 
+    /// End of the prompt chunk that starts at `start`: whole blocks if one fits before `limit`, else what is left of this one.
+    func chunkEnd(from start: Int, limit: Int, chunk: Int) -> Int {
+        let block = min(chunk, Self.blockRows)
+        guard start % block == 0, start + block <= limit else { return min(limit, (start / block + 1) * block) }
+        return min((start / chunk + 1) * chunk, limit / block * block)
+    }
+
     // MARK: Public compute API
 
     /// Run the trunk over `tokens` (appended to the current state) and return greedy argmax per row.
@@ -3081,7 +3109,7 @@ public final class MistralEngine: @unchecked Sendable {
         var out: [Int] = []
         var i = 0
         while i < tokens.count {
-            let chunk = Array(tokens[i..<min(tokens.count, i + chunkRows)]).map { Int32($0) }
+            let chunk = tokens[i..<chunkEnd(from: i, limit: tokens.count, chunk: chunkRows)].map { Int32($0) }
             writeTokens(chunk, to: scratch.tokens)
             let s = try makeSession()
             try encodeForward(s, rows: chunk.count, capture: false)
@@ -3095,7 +3123,7 @@ public final class MistralEngine: @unchecked Sendable {
         return out
     }
 
-    /// Diagnostic forward from an empty state. For the final `T <= chunkRows` prompt rows returns `embed [T, D]`,
+    /// Diagnostic forward from an empty state. For the final `T <= blockRows` prompt rows returns `embed [T, D]`,
     /// `layerN [T, S, D]` (wide-residual streams after every block), `hidden [T, D]` and the last row's FP32
     /// `logits [V]`. Earlier rows are prefilled normally. Leaves the engine reset.
     public func debugTrace(tokens: [Int]) throws -> [(name: String, values: [Float])] {
@@ -3103,11 +3131,12 @@ public final class MistralEngine: @unchecked Sendable {
         guard !tokens.isEmpty else { throw MetalError.unsupported("debugTrace needs at least one token") }
         reset()
         defer { reset() }
-        // Prefill everything but the final chunk normally; trace the final (<= chunkRows) chunk.
-        let lastStart = (tokens.count - 1) / chunkRows * chunkRows
+        // Prefill everything but the final block normally; trace that one.
+        let block = min(chunkRows, Self.blockRows)
+        let lastStart = (tokens.count - 1) / block * block
         var i = 0
         while i < lastStart {
-            let chunk = tokens[i..<(i + chunkRows)].map { Int32($0) }
+            let chunk = tokens[i..<chunkEnd(from: i, limit: lastStart, chunk: chunkRows)].map { Int32($0) }
             writeTokens(chunk, to: scratch.tokens)
             let s = try makeSession()
             try encodeForward(s, rows: chunk.count, capture: false)
@@ -3166,7 +3195,7 @@ public final class MistralEngine: @unchecked Sendable {
         defer { promptExpertFloor = 0 }
         var i = 0
         while i < evalStart {
-            let end = min(evalStart, i + chunkRows)
+            let end = chunkEnd(from: i, limit: evalStart, chunk: chunkRows)
             writeTokens(tokens[i..<end].map(Int32.init), to: scratch.tokens)
             let s = try makeSession()
             try encodeForward(s, rows: end - i, capture: false)
@@ -3219,7 +3248,7 @@ public final class MistralEngine: @unchecked Sendable {
         // Prefill prompt
         var i = 0
         while i < prompt.count {
-            let end = min(prompt.count, i + chunkRows)
+            let end = chunkEnd(from: i, limit: prompt.count, chunk: chunkRows)
             writeTokens(prompt[i..<end].map(Int32.init), to: scratch.tokens)
             let s = try makeSession()
             try encodeForward(s, rows: end - i, capture: false)
@@ -3293,7 +3322,7 @@ public final class MistralEngine: @unchecked Sendable {
         let preLen = max(1, prompt.count - T)
         var i = 0
         while i < preLen {
-            let end = min(preLen, i + chunkRows)
+            let end = chunkEnd(from: i, limit: preLen, chunk: chunkRows)
             writeTokens(prompt[i..<end].map(Int32.init), to: scratch.tokens)
             let s = try makeSession()
             try encodeForward(s, rows: end - i, capture: false)
@@ -3913,7 +3942,7 @@ public final class MistralEngine: @unchecked Sendable {
             fedRows = n
         }
 
-        // ---- prefill (interior chunks up to `chunkRows`, while keeping the rewind snapshot aligned at 8-token
+        // ---- prefill (whole blocks in chunks of up to `chunkRows`, while keeping the rewind snapshot aligned at 8-token
         // granularity so Retry / edited history re-prefills at most 8 tokens)
         var first = 0
         var lastFeedRows = 0
@@ -3990,12 +4019,10 @@ public final class MistralEngine: @unchecked Sendable {
                         ?? resumedSnapshot
                 }
             }
-            var end = min(prompt.count, (i / prefillStep + 1) * prefillStep)
-            if o.usePrefixCache && i < lastStart && end > lastStart { end = lastStart }
+            var limit = o.usePrefixCache && i < lastStart ? lastStart : prompt.count
             while cpIdx < checkpointTargets.count && checkpointTargets[cpIdx] <= i { cpIdx += 1 }
-            if o.usePrefixCache && cpIdx < checkpointTargets.count && end > checkpointTargets[cpIdx] {
-                end = checkpointTargets[cpIdx]
-            }
+            if o.usePrefixCache && cpIdx < checkpointTargets.count { limit = min(limit, checkpointTargets[cpIdx]) }
+            let end = chunkEnd(from: i, limit: limit, chunk: prefillStep)
             let isCheckpointEnd = o.usePrefixCache && cpIdx < checkpointTargets.count && end == checkpointTargets[cpIdx]
             let chunk = prompt[i..<end].map { Int32($0) }
             let isLast = end == prompt.count

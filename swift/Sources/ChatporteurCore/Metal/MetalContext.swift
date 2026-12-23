@@ -239,6 +239,7 @@ public struct SDPASplitParams {
     }
 }
 public struct MoEGroupParams { public var nSlots, nTok: UInt32 }
+public struct MoETileParams { public var nSlots, nExperts, w1Groups, w2Groups: UInt32 }
 public struct MoEFastParams {
     public var inDim, outDim, topK, nSlots: UInt32
     public var limit: Float
@@ -336,6 +337,16 @@ public struct MoEGroupTable {
                       members: BufferRef(b, offset: 16 + 2 * maxSlots * 4))
     }
     public static func byteCount(maxSlots: Int, maxTok: Int) -> Int { 16 + 2 * maxSlots * 4 + maxSlots * maxTok * 4 }
+}
+
+/// Expert tiles of a prompt chunk (`moe_expert_tiles` output): `args` two indirect dispatches, `tiles` one
+/// `{expert, first slot, count, 0}` per up to 24 slots, `slots` the slot indices sorted by expert.
+public struct MoETileTable {
+    public let args, tiles, slots: BufferRef
+    public static func carve(_ b: MTLBuffer, maxSlots: Int) -> MoETileTable {
+        MoETileTable(args: BufferRef(b), tiles: BufferRef(b, offset: 32), slots: BufferRef(b, offset: 32 + maxSlots * 16))
+    }
+    public static func byteCount(maxSlots: Int) -> Int { 32 + maxSlots * 20 }
 }
 
 // MARK: - Context
@@ -937,6 +948,30 @@ public struct KernelEncoder {
         }
     }
 
+    /// Sort the slots of a prompt chunk by expert and cut them into tiles of up to 24. No limit on `nSlots`.
+    public func moeExpertTiles(indices: BufferRef, scores: BufferRef, table: MoETileTable, nSlots: Int, experts: Int,
+                               latentDim: Int, hiddenDim: Int) throws {
+        precondition(experts <= 1_024 && latentDim % 64 == 0 && hiddenDim % 64 == 0)
+        try use("moe_expert_tiles")
+        set(indices, 0); set(scores, 1); set(table.args, 2); set(table.tiles, 3); set(table.slots, 4)
+        setParams(MoETileParams(nSlots: Self.u(nSlots), nExperts: Self.u(experts), w1Groups: Self.u((hiddenDim + 15) / 16),
+                                w2Groups: Self.u((latentDim + 15) / 16)), 5)
+        groups(1, threads: 256)
+    }
+
+    /// W1 (+ clamped ReLU2) or W2 (per-slot partial dots) for every tile of `table`. Same results as
+    /// `affine2W1Fast` / `affine2W2Fast`, up to the order of the additions.
+    public func affine2Tiles(w1: Bool, x: BufferRef, weight: BufferRef, scales: BufferRef, biases: BufferRef, out: BufferRef,
+                             inDim: Int, outDim: Int, topK: Int, limit: Float, wStride: Int, sStride: Int,
+                             table: MoETileTable) throws {
+        try use(w1 ? "affine2_w1_tiles" : "affine2_w2_tiles")
+        set(x, 0); set(weight, 1); set(scales, 2); set(biases, 3); set(table.tiles, 4); set(table.slots, 5); set(out, 6)
+        setParams(MoEFastParams(inDim: Self.u(inDim), outDim: Self.u(outDim), topK: Self.u(topK), nSlots: 0, limit: limit,
+                                wStride: Self.u(wStride), sStride: Self.u(sStride), nTok: 0, grouped: 1), 7)
+        encoder.dispatchThreadgroups(indirectBuffer: table.args.buffer, indirectBufferOffset: table.args.offset + (w1 ? 0 : 16),
+                                     threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+    }
+
     /// `raw[t] = sum_k score[t,k] * part[t*K+k]` (fixed k order, zero scores skipped); `out = rms_norm(raw) * weight`.
     public func moeWSumRMSNorm(part: BufferRef, scores: BufferRef, weight: BufferRef, raw: BufferRef, out: BufferRef,
                                rows: Int, dim: Int, topK: Int, eps: Float) throws {
@@ -1269,7 +1304,7 @@ public struct KernelEncoder {
         groups((outDim + 7) / 8, threads: 64)
     }
 
-    /// Metal 3 `simdgroup_matrix` tiled prefill GEMM (BM=32, BN=32, BK=32) for Q8/Q4 affine weights.
+    /// Metal 3 `simdgroup_matrix` tiled prefill GEMM (BM=32, BN=64, BK=32) for Q8/Q4 affine weights.
     public func affineQMM(bits: Int, x: BufferRef, weight: BufferRef, scales: BufferRef, biases: BufferRef,
                           out: BufferRef, rows m: Int, inDim: Int, outDim: Int, xStride: Int? = nil,
                           outStride: Int? = nil, accumulate: Bool = false) throws {
@@ -1281,7 +1316,7 @@ public struct KernelEncoder {
         setParams(QMMParams(inDim: Self.u(inDim), outDim: Self.u(outDim), rows: Self.u(m),
                             xStride: Self.u(xStride ?? inDim), outStride: Self.u(outStride ?? outDim),
                             accumulate: accumulate ? 1 : 0), 5)
-        groups((outDim + 31) / 32, (m + 31) / 32, threads: 128)
+        groups((outDim + 63) / 64, (m + 31) / 32, threads: 128)
     }
 
     /// Metal 3 `simdgroup_matrix` tiled prefill GEMM (BM=32, BN=32, BK=32) for BF16 dense weights.

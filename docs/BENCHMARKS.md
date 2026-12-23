@@ -484,6 +484,21 @@ token-for-token:
 Speculative decode averaged 3.50 tokens/round (54.8% MTP acceptance across 14
 rounds, 88.5% prompt-lookup acceptance across 4 rounds, 99% GPU utilization).
 
+Longer prompt chunks made reading faster on 2026-12-23 (M4 Pro, 48 GB, two runs each
+of a 15,829-token prompt, 128 tokens generated):
+
+| Nano, tokens per prompt chunk | Prompt tokens/s | Decode tokens/s | GPU memory after the reply |
+| --- | ---: | ---: | ---: |
+| 32 (before) | 220.6 | 41.3 | 34.80 GiB |
+| 96, same expert kernels | 276.2 | 41.2 | 34.84 GiB |
+| 256, tiled expert kernels | **336.4** (1.52×) | 39.7 | 34.94 GiB |
+
+Decode kernels didn't change. In a separate comparison on three 400-token
+replies, decode speed was within 2% of before. The 102 quality prompts
+gave token-identical replies in all three versions (81 passes). Prompts of 34 to 42
+tokens wait 17 to 24 ms longer for the first token, because a single block
+of 32 tokens shares few experts.
+
 ### Reproduce the comparison
 
 Follow the setup for [Nano](../README.md#chat-with-nano) or

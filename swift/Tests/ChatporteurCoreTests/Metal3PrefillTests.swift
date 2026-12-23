@@ -304,6 +304,89 @@ final class Metal3PrefillTests: XCTestCase {
         XCTAssertLessThan(tQMM, tQMV, "Metal 3 simdgroup_matrix QMM should beat repeated M=4 QMV")
     }
 
+    /// GPU milliseconds of one run, the best of three.
+    private func ms(_ body: (KernelEncoder) throws -> Void) throws -> Double {
+        _ = try ctx.run(body)
+        return try (0..<5).map { _ in try ctx.run(body) * 1000 }.min()!
+    }
+
+    /// Slot lists of a prompt chunk: a few experts are used far more than the others, as in real prompts.
+    private func routes(rows: Int, topK: Int, experts: Int, seed: UInt64) -> (ids: [Int32], scores: [Float]) {
+        var r = SplitMix64(seed: seed)
+        var ids: [Int32] = [], scores: [Float] = []
+        for _ in 0..<rows {
+            var row: [Int32] = []
+            while row.count < topK {
+                let u = r.uniform(), e = Int32(u * u * u * Float(experts))
+                if !row.contains(e) { row.append(e) }
+            }
+            ids += row
+            scores += row.map { _ in r.uniform() < 0.05 ? 0 : 0.1 + r.uniform() }
+        }
+        return (ids, scores)
+    }
+
+    func testExpertTilesMatchPerSlotKernels() throws {
+        let E = 40, L = 128, I = 192, K = 10
+        let m1 = TS.AffineMat(rows: I, cols: L, bits: 2, experts: E, amp: 0.2, seed: 31).gpu
+        let m2 = TS.AffineMat(rows: L, cols: I, bits: 2, experts: E, amp: 0.05, seed: 32).gpu
+        for T in [1, 3, 33, 130, 512] {
+            var (ids, scores) = routes(rows: T, topK: K, experts: E, seed: UInt64(T))
+            if T == 33 { ids[7] = -1; scores[7] = 0 }
+            let x = TS.buf(TS.randn(T * L, amp: 0.8, seed: UInt64(40 + T))), idx = TS.bufI32(ids), sco = TS.buf(scores)
+            let h = TS.zeros(T * K * I), hRef = TS.zeros(T * K * I), part = TS.zeros(T * K * L), partRef = TS.zeros(T * K * L)
+            let table = MoETileTable.carve(try ctx.makeBuffer(length: MoETileTable.byteCount(maxSlots: T * K)), maxSlots: T * K)
+            try ctx.run { e in
+                try e.moeExpertTiles(indices: idx, scores: sco, table: table, nSlots: T * K, experts: E, latentDim: L, hiddenDim: I)
+                try e.affine2Tiles(w1: true, x: x, weight: m1.0, scales: m1.1, biases: m1.2, out: h, inDim: L, outDim: I, topK: K,
+                                   limit: 16, wStride: I * L / 16, sStride: I * L / 64, table: table)
+                try e.affine2W1Fast(x: x, weight: m1.0, scales: m1.1, biases: m1.2, indices: idx, scores: sco, out: hRef, inDim: L,
+                                    outDim: I, topK: K, nTok: T, limit: 16, wStride: I * L / 16, sStride: I * L / 64, table: nil)
+                try e.affine2Tiles(w1: false, x: hRef, weight: m2.0, scales: m2.1, biases: m2.2, out: part, inDim: I, outDim: L,
+                                   topK: K, limit: 0, wStride: I * L / 16, sStride: I * L / 64, table: table)
+                try e.affine2W2Fast(h: hRef, weight: m2.0, scales: m2.1, biases: m2.2, indices: idx, scores: sco, part: partRef,
+                                    inDim: I, outDim: L, topK: K, nTok: T, wStride: I * L / 16, sStride: I * L / 64, table: nil)
+            }
+            TS.assertClose(TS.read(h, T * K * I), TS.read(hRef, T * K * I), rtol: 1e-5, atol: 1e-5, "W1 T=\(T)")
+            TS.assertClose(TS.read(part, T * K * L), TS.read(partRef, T * K * L), rtol: 1e-5, atol: 1e-5, "W2 T=\(T)")
+        }
+    }
+
+    func testBenchmarkExpertTiles() throws {
+        let E = 512, L = 768, I = 4096, K = 10
+        let w1 = BufferRef(try ctx.makeBuffer(length: E * I * L / 4)), w2 = BufferRef(try ctx.makeBuffer(length: E * I * L / 4))
+        let sc = BufferRef(try ctx.makeBuffer(length: E * I * L / 32))
+        var grouped = Double.infinity   // best ms per token of the kernels that take up to 1,024 slots
+        for T in [32, 96, 256, 512] {
+            let (ids, scores) = routes(rows: T, topK: K, experts: E, seed: 5)
+            let x = TS.buf(TS.randn(T * L, amp: 0.8, seed: 6)), idx = TS.bufI32(ids), sco = TS.buf(scores)
+            let h = TS.zeros(T * K * I), part = TS.zeros(T * K * L)
+            let tiles = MoETileTable.carve(try ctx.makeBuffer(length: MoETileTable.byteCount(maxSlots: T * K)), maxSlots: T * K)
+            let new = try ms { e in
+                try e.moeExpertTiles(indices: idx, scores: sco, table: tiles, nSlots: T * K, experts: E, latentDim: L, hiddenDim: I)
+                try e.affine2Tiles(w1: true, x: x, weight: w1, scales: sc, biases: sc, out: h, inDim: L, outDim: I, topK: K, limit: 16,
+                                   wStride: I * L / 16, sStride: I * L / 64, table: tiles)
+                try e.affine2Tiles(w1: false, x: h, weight: w2, scales: sc, biases: sc, out: part, inDim: I, outDim: L, topK: K, limit: 0,
+                                   wStride: I * L / 16, sStride: I * L / 64, table: tiles)
+            }
+            guard T * K <= 1_024 else {
+                print(String(format: "[BENCH] experts T=%d: tiles %.2f ms (%.2f per 32 tokens, grouped %.2f)", T, new, new * 32 / Double(T), grouped * 32))
+                continue
+            }
+            let groups = MoEGroupTable.carve(try ctx.makeBuffer(length: MoEGroupTable.byteCount(maxSlots: T * K, maxTok: T)), maxSlots: T * K, maxTok: T)
+            let old = try ms { base in
+                var e = base; e.useTiledQMM = true
+                try e.moeExpertGroup(indices: idx, scores: sco, table: groups, nSlots: T * K, nTok: T)
+                try e.affine2W1Fast(x: x, weight: w1, scales: sc, biases: sc, indices: idx, scores: sco, out: h, inDim: L, outDim: I,
+                                    topK: K, nTok: T, limit: 16, wStride: I * L / 16, sStride: I * L / 64, table: groups)
+                try e.affine2W2Fast(h: h, weight: w2, scales: sc, biases: sc, indices: idx, scores: sco, part: part, inDim: I, outDim: L,
+                                    topK: K, nTok: T, wStride: I * L / 16, sStride: I * L / 64, table: groups)
+            }
+            grouped = min(grouped, old / Double(T))
+            print(String(format: "[BENCH] experts T=%d: grouped %.2f ms, tiles %.2f ms", T, old, new))
+        }
+    }
+
     func testFastMXFP4MoEMatchesScalarAndBenchmarks() throws {
         // Test parity on E=12, L=768, I=1024, K=10, T=4 (includes zero score slot)
         let E = 12, L = 768, I = 1024, K = 10, T = 4
