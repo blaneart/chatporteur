@@ -28,7 +28,7 @@ struct ConversationSidebarView: View {
             }
             .buttonStyle(.plain)
             .help("New Chat (⌘N)")
-            .padding(.horizontal, 12).padding(.bottom, 10)
+            .padding(.horizontal, 12).padding(.bottom, 8)
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                 TextField("Search chats", text: $state.searchText).textFieldStyle(.plain)
@@ -87,7 +87,7 @@ struct ConversationSidebarView: View {
             .onExitCommand { renamingID = nil }
             .padding(.horizontal, 4).padding(.vertical, 3)
         } else {
-            ConversationRow(record: rec, isActive: rec.id == state.selectedConversationID,
+            ConversationRow(record: rec, isActive: state.activeTab == .chat && rec.id == state.selectedConversationID,
                             isAnswering: rec.id == state.generatingConversationID,
                             queued: state.queuedMessages(in: rec.id).count,
                             onSelect: { state.select(rec.id) },

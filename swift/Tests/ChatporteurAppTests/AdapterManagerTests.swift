@@ -1,0 +1,338 @@
+import ChatporteurCore
+import Foundation
+import Synchronization
+import XCTest
+@testable import ChatporteurAppCore
+
+private final class AdapterMockProtocol: URLProtocol, @unchecked Sendable {
+    enum Reply {
+        case http(Int, Data)
+        case stalled(Data)
+        case timeout
+    }
+    private static let current = Mutex<(@Sendable (URLRequest) -> Reply)?>(nil)
+    static var handler: (@Sendable (URLRequest) -> Reply)? {
+        get { current.withLock { $0 } }
+        set { current.withLock { $0 = newValue } }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        switch Self.handler?(request) ?? .http(404, Data()) {
+        case .timeout:
+            client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
+        case .stalled(let chunk):
+            send(200, chunk, length: chunk.count * 2)
+        case .http(let code, let body):
+            send(code, body, length: body.count)
+            client?.urlProtocolDidFinishLoading(self)
+        }
+    }
+
+    private func send(_ code: Int, _ body: Data, length: Int) {
+        let response = HTTPURLResponse(url: request.url!, statusCode: code, httpVersion: nil,
+                                       headerFields: ["Content-Length": "\(length)"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: body)
+    }
+}
+
+@MainActor
+final class AdapterManagerTests: XCTestCase {
+    private var root: URL!
+
+    override func setUp() async throws {
+        root = FileManager.default.temporaryDirectory.appendingPathComponent("adapters-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    }
+
+    override func tearDown() async throws {
+        AdapterMockProtocol.handler = nil
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    private func makeDownloads() -> AdapterDownloads {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AdapterMockProtocol.self]
+        return AdapterDownloads(root: root, configuration: config)
+    }
+
+    private func makeValidSafetensors() throws -> Data {
+        let tmp = root.appendingPathComponent("tmp-\(UUID().uuidString).safetensors")
+        let entry = SafetensorsWriter.Entry(name: "layers.0.self_attn.q_proj.lora_A.weight",
+                                            dtype: .f32, shape: [1, 2],
+                                            data: [Float(1), Float(2)].withUnsafeBytes { Data($0) })
+        try SafetensorsWriter.write([entry], to: tmp.path)
+        let data = try Data(contentsOf: tmp)
+        try? FileManager.default.removeItem(at: tmp)
+        return data
+    }
+
+    func testAdapterDownloadValidationAndFallback() async throws {
+        let validWeights = try makeValidSafetensors()
+        let downloads = makeDownloads()
+
+        // 1. Primary adapter_model.safetensors + adapter_config.json
+        AdapterMockProtocol.handler = { req in
+            if req.url!.lastPathComponent == "adapter_config.json" { return .http(200, Data(#"{"r":16,"lora_alpha":32}"#.utf8)) }
+            if req.url!.lastPathComponent == "adapter_model.safetensors" { return .http(200, validWeights) }
+            return .http(404, Data())
+        }
+        let breadchonk = LoRACatalog.builtIn.first { $0.id == "breadchonk-nano" }!
+        var installedCalled = false
+        downloads.download(breadchonk) { installedCalled = true }
+        for _ in 0..<400 where downloads.activeDownloadID != nil { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(installedCalled)
+        XCTAssertTrue(downloads.isInstalled(breadchonk))
+        XCTAssertNil(downloads.errors[breadchonk.id])
+
+        // 2. Fallback to adapter_weights.safetensors when adapter_model.safetensors is 404
+        AdapterMockProtocol.handler = { req in
+            if req.url!.lastPathComponent == "adapter_weights.safetensors" { return .http(200, validWeights) }
+            return .http(404, Data())
+        }
+        let medical = LoRACatalog.builtIn.first { $0.id == "insight-medical-nano" }!
+        downloads.download(medical)
+        for _ in 0..<400 where downloads.activeDownloadID != nil { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(downloads.isInstalled(medical))
+
+        // 3. Invalid HTML/corrupt weights rejected and not published
+        AdapterMockProtocol.handler = { _ in .http(200, Data("<html>not safetensors</html>".utf8)) }
+        let zh = LoRACatalog.builtIn.first { $0.id == "zh-tw-nano" }!
+        downloads.download(zh)
+        for _ in 0..<400 where downloads.activeDownloadID != nil { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertFalse(downloads.isInstalled(zh))
+        XCTAssertNotNil(downloads.errors[zh.id])
+
+        // 4. Delete removes installed folder
+        downloads.delete(breadchonk)
+        XCTAssertFalse(downloads.isInstalled(breadchonk))
+
+        // 5. Repo ID validation blocks traversal
+        XCTAssertThrowsError(try AdapterDownloads.validateRepoID("../evil/repo"))
+        XCTAssertThrowsError(try AdapterDownloads.validateRepoID("not-a-repo"))
+        XCTAssertEqual(try AdapterDownloads.validateRepoID("owner/my-lora"), "owner/my-lora")
+    }
+
+    func testDownloadProgressAndCancellation() async throws {
+        let downloads = makeDownloads()
+        let adapter = LoRACatalog.builtIn[0]
+        let chunk = Data(repeating: 1, count: 256 * 1024)
+        AdapterMockProtocol.handler = { req in
+            if req.url!.pathExtension == "json" { return .http(404, Data()) }
+            return .stalled(chunk)
+        }
+        downloads.download(adapter)
+        for _ in 0..<200 where downloads.progress?.received == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(downloads.progress?.received, chunk.count)
+        XCTAssertEqual(downloads.progress?.fraction, 0.5)
+        downloads.cancelDownload()
+        for _ in 0..<200 where downloads.activeDownloadID != nil { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertNil(downloads.activeDownloadID)
+        XCTAssertNil(downloads.progress)
+        XCTAssertNil(downloads.errors[adapter.id])
+        XCTAssertFalse(downloads.isInstalled(adapter))
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty)
+    }
+
+    func testTimeoutRetriesWeightsAndLeavesSelectionAlone() async throws {
+        let downloads = makeDownloads()
+        let app = ScriptedApp(adapters: downloads)
+        defer { app.close() }
+        try await app.load()
+        let adapter = try XCTUnwrap(LoRACatalog.builtIn(for: .nano).first)
+        let validWeights = try makeValidSafetensors()
+        let attempts = Mutex(0)
+        AdapterMockProtocol.handler = { req in
+            if req.url!.pathExtension == "json" { return .http(404, Data()) }
+            return attempts.withLock { count in
+                count += 1
+                return count == 1 ? .timeout : .http(200, validWeights)
+            }
+        }
+
+        app.state.openWardrobe()
+        app.state.selectAdapter(adapter)
+        XCTAssertNil(downloads.activeDownloadID, "Equip must never start a download")
+        downloads.download(adapter)
+        try await app.until("download finished after retry") { downloads.activeDownloadID == nil }
+        XCTAssertEqual(attempts.withLock { $0 }, 2)
+        XCTAssertTrue(downloads.installedIDs.contains(adapter.id))
+        XCTAssertNil(downloads.errors[adapter.id])
+        XCTAssertNil(app.state.activeAdapter)
+        XCTAssertTrue(app.backend.appliedLoRAs.isEmpty)
+        XCTAssertEqual(app.state.activeTab, .wardrobe)
+
+        app.state.selectAdapter(adapter)
+        try await app.until("adapter applied") { app.backend.appliedLoRAs.count == 1 }
+        XCTAssertEqual(app.state.activeAdapter?.id, adapter.id)
+
+        let custom = try downloads.addCustomHuggingFace(repoID: "owner/other-adapter", model: .flash)
+        try await app.until("custom adapter downloaded") { downloads.activeDownloadID == nil }
+        XCTAssertTrue(downloads.installedIDs.contains(custom.id))
+        XCTAssertEqual(app.state.selectedModel, .nano)
+        XCTAssertEqual(app.state.activeAdapter?.id, adapter.id)
+        XCTAssertEqual(app.backend.appliedLoRAs.count, 1)
+    }
+
+    func testModelTabsReturnToChatWithoutReloadingCurrentModel() async throws {
+        let app = ScriptedApp(adapters: makeDownloads())
+        defer { app.close() }
+        try await app.load()
+        let backend = app.backend
+        app.state.send("hello")
+        let conversation = app.state.selectedConversationID
+        app.state.openWardrobe()
+        app.state.showChat(for: .flash)
+        XCTAssertEqual(app.state.activeTab, .wardrobe)
+        XCTAssertEqual(app.state.selectedModel, .nano)
+        app.state.showChat(for: .nano)
+        XCTAssertEqual(app.state.activeTab, .chat)
+        XCTAssertEqual(app.state.selectedConversationID, conversation)
+        XCTAssertTrue(app.backend === backend)
+        try await app.answer(1, "hi")
+        app.state.openWardrobe()
+        app.state.showChat(for: .flash)
+        XCTAssertEqual(app.state.activeTab, .chat)
+        XCTAssertEqual(app.state.selectedModel, .flash)
+    }
+
+    func testFailedEquipKeepsPreviousAdapterAndDoesNotRedownload() async throws {
+        let downloads = makeDownloads()
+        let weights = try makeValidSafetensors()
+        AdapterMockProtocol.handler = { request in
+            request.url!.pathExtension == "json" ? .http(404, Data()) : .http(200, weights)
+        }
+        let app = ScriptedApp(adapters: downloads)
+        defer { app.close() }
+        try await app.load()
+        let first = try downloads.addCustomHuggingFace(repoID: "owner/first", model: .nano)
+        try await app.until("first download") { downloads.activeDownloadID == nil }
+        app.state.selectAdapter(first)
+        try await app.until("first adapter applied") { app.state.activeLoRASummary != nil }
+        let second = try downloads.addCustomHuggingFace(repoID: "owner/second", model: .nano)
+        try await app.until("second download") { downloads.activeDownloadID == nil }
+        XCTAssertEqual(app.state.activeAdapter?.id, first.id)
+
+        app.backend.applyLoRAError = ScriptedError()
+        app.state.selectAdapter(second)
+        try await app.until("failed equip") { !app.state.isApplyingAdapter }
+        XCTAssertEqual(app.state.activeAdapter?.id, first.id)
+        XCTAssertNotNil(app.state.activeLoRASummary)
+        XCTAssertTrue(app.state.errorBanner?.contains(second.name) == true)
+        XCTAssertTrue(downloads.isInstalled(second))
+        XCTAssertNil(downloads.activeDownloadID)
+    }
+
+    func testAppStateAdapterSelectionPersistenceAndMessageTagging() async throws {
+        let validWeights = try makeValidSafetensors()
+        let downloads = AdapterDownloads(root: root)
+        let localDir = root.appendingPathComponent("local-lora")
+        try FileManager.default.createDirectory(at: localDir, withIntermediateDirectories: true)
+        try validWeights.write(to: localDir.appendingPathComponent("adapter_model.safetensors"))
+
+        let imported = try downloads.importLocalFolder(localDir, model: .nano, name: "Wizard Test", costume: .wizard)
+        let app = ScriptedApp(adapters: downloads)
+        defer { app.close() }
+        try await app.load()
+
+        let loadedBackend = app.backend
+        XCTAssertEqual(app.state.activeTabbyCostume, .none)
+
+        // Hot-swap adapter without unloading/reloading the backend
+        app.state.selectAdapter(imported)
+        try await app.until("LoRA applied") { !app.state.isApplyingAdapter && loadedBackend.appliedLoRAs.count == 1 }
+        XCTAssertTrue(app.backend === loadedBackend, "Selecting a LoRA must not reload the model")
+        XCTAssertEqual(app.state.activeTabbyCostume, .wizard)
+        XCTAssertEqual(loadedBackend.appliedLoRAs.first?.path, localDir.standardizedFileURL.path)
+
+        // Assistant message gets stamped with adapter metadata + costume
+        app.state.send("hi")
+        try await app.answer(1, "hello from wizard")
+        let assistantMsg = try XCTUnwrap(app.state.selectedConversation?.messages.last(where: { $0.role == .assistant }))
+        XCTAssertEqual(assistantMsg.adapterID, imported.id)
+        XCTAssertEqual(assistantMsg.adapterName, "Wizard Test")
+        XCTAssertEqual(assistantMsg.adapterCostume, .wizard)
+
+        // Switching to Flash clears Nano's active costume; switching back restores it
+        app.state.selectModel(.flash)
+        XCTAssertNil(app.state.activeAdapter)
+        XCTAssertEqual(app.state.activeTabbyCostume, .none)
+        app.state.selectModel(.nano)
+        XCTAssertEqual(app.state.activeAdapter?.id, imported.id)
+        XCTAssertEqual(app.state.activeTabbyCostume, .wizard)
+
+        // Turning off clears LoRA cleanly
+        try await app.load()
+        app.state.selectAdapter(nil)
+        try await app.until("LoRA cleared") { !app.state.isApplyingAdapter && app.backend.appliedLoRAs.last?.path == nil }
+        XCTAssertEqual(app.state.activeTabbyCostume, .none)
+
+        // Whole-tab navigation switches cleanly between Adapters and Chat
+        XCTAssertEqual(app.state.activeTab, .chat)
+        app.state.openWardrobe()
+        XCTAssertEqual(app.state.activeTab, .wardrobe)
+        let convID = app.state.newConversation()
+        XCTAssertEqual(app.state.activeTab, .chat)
+        app.state.openWardrobe()
+        app.state.select(convID)
+        XCTAssertEqual(app.state.activeTab, .chat)
+    }
+
+    private func importAdapter(into downloads: AdapterDownloads) throws -> LoRAAdapterDescriptor {
+        let folder = root.appendingPathComponent("my-lora")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try makeValidSafetensors().write(to: folder.appendingPathComponent("adapter_model.safetensors"))
+        return try downloads.importLocalFolder(folder, model: .nano)
+    }
+
+    /// A turn prepared with another adapter or strength is of no use, and preparing it keeps the engine busy.
+    func testAdapterChangesInterruptNextTurnPreparation() async throws {
+        let downloads = makeDownloads()
+        let adapter = try importAdapter(into: downloads)
+        let app = ScriptedApp(adapters: downloads)
+        defer { app.close() }
+        try await app.load()
+        let changes: [(name: String, make: () -> Void)] = [
+            ("equipping", { app.state.selectAdapter(adapter) }),
+            ("another strength", { app.state.adapterScale = 0.5 }),
+            ("unequipping", { app.state.selectAdapter(nil) }),
+        ]
+        for (i, change) in changes.enumerated() {
+            app.state.send("Q\(i)")
+            try await app.answer(i + 1, "a\(i)")
+            try await app.until("the next turn is prepared") { app.backend.prepared.count == i + 1 }
+            change.make()
+            try await app.until("\(change.name) interrupts it") { app.backend.cancelledPreparations == i + 1 }
+            try await app.until("\(change.name) is done") { !app.state.isApplyingAdapter }
+        }
+    }
+
+    func testStrengthSliderDoesNotWaitForABusyEngine() async throws {
+        let downloads = makeDownloads()
+        let adapter = try importAdapter(into: downloads)
+        let engine = try makeTinyEngine()
+        let app = ScriptedApp(engine: engine, adapters: downloads)
+        defer { app.close() }
+        try await app.load()
+        app.state.selectAdapter(adapter)
+        try await app.until("the adapter is equipped") { app.state.activeLoRASummary != nil && !app.state.isApplyingAdapter }
+
+        // An API client's reply, which lasts until the slider has moved, or 3 seconds if that waits for it.
+        let busy = Mutex(false), goOn = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            _ = try? engine.generateTokens(prompt: [1, 2, 3], options: GenerationOptions(maxTokens: 4), isCancelled: {
+                let first = busy.withLock { was in defer { was = true }; return !was }
+                if first { _ = goOn.wait(timeout: .now() + 3) }
+                return false
+            })
+        }
+        try await app.until("the engine is busy") { busy.withLock { $0 } }
+        let start = ContinuousClock.now
+        app.state.adapterScale = 0.5
+        XCTAssertLessThan(ContinuousClock.now - start, .seconds(1))
+        goOn.signal()
+    }
+}

@@ -146,6 +146,15 @@ public struct QMMParams {
         self.xStride = xStride; self.outStride = outStride; self.accumulate = accumulate
     }
 }
+public struct LoRAParams {
+    public var inDim, rank, outDim, rows, xStride, outStride, outOffset: UInt32
+    public var scale: Float
+    public init(inDim: UInt32, rank: UInt32, outDim: UInt32, rows: UInt32,
+                xStride: UInt32, outStride: UInt32, outOffset: UInt32, scale: Float) {
+        self.inDim = inDim; self.rank = rank; self.outDim = outDim; self.rows = rows
+        self.xStride = xStride; self.outStride = outStride; self.outOffset = outOffset; self.scale = scale
+    }
+}
 public struct EmbedParams {
     public var nTokens, dim, bits, rowU32, nGrp, groupSize: UInt32
     public init(nTokens: UInt32, dim: UInt32, bits: UInt32, rowU32: UInt32, nGrp: UInt32, groupSize: UInt32) {
@@ -1666,5 +1675,29 @@ public struct KernelEncoder {
         set(h, 0); set(visionEmbeds, 1); set(rowMap, 2)
         setParams(ScatterVisionParams(rows: Self.u(rows), dim: Self.u(dim)), 3)
         grid(dim, rows, tg: 256)
+    }
+
+    // ---- Runtime PEFT LoRA (BF16 weights, FP32 accumulation)
+
+    public func loraDownBF16(x: BufferRef, a: BufferRef, mid: BufferRef, rows: Int,
+                             inDim: Int, rank: Int, xStride: Int? = nil) throws {
+        guard rows > 0, rank > 0, inDim > 0 else { return }
+        try use("lora_down_bf16")
+        set(x, 0); set(a, 1); set(mid, 2)
+        setParams(LoRAParams(inDim: Self.u(inDim), rank: Self.u(rank), outDim: 0, rows: Self.u(rows),
+                             xStride: Self.u(xStride ?? inDim), outStride: 0, outOffset: 0, scale: 1.0), 3)
+        groups(rank, rows, threads: 32)
+    }
+
+    public func loraUpAddBF16(mid: BufferRef, b: BufferRef, out: BufferRef, rows: Int,
+                              rank: Int, outDim: Int, outStride: Int? = nil, outOffset: Int = 0,
+                              scale: Float) throws {
+        guard rows > 0, rank > 0, outDim > 0 else { return }
+        try use("lora_up_add_bf16")
+        set(mid, 0); set(b, 1); set(out, 2)
+        setParams(LoRAParams(inDim: 0, rank: Self.u(rank), outDim: Self.u(outDim), rows: Self.u(rows),
+                             xStride: 0, outStride: Self.u(outStride ?? outDim),
+                             outOffset: Self.u(outOffset), scale: scale), 3)
+        grid(outDim, rows, tg: 256)
     }
 }

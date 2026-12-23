@@ -18,9 +18,15 @@ struct RootView: View {
                 VStack(spacing: 0) {
                     StatusChromeRow()
                     HRule()
-                    TranscriptView()
+                    if state.activeTab == .wardrobe {
+                        AdapterManagerView()
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        TranscriptView()
+                    }
                     if let err = state.errorBanner {
-                        let offerNano = state.selectedModel != .nano && state.canSwitchModels && err.localizedCaseInsensitiveContains("nano")
+                        let offerNano = state.activeTab == .chat && state.selectedModel != .nano
+                            && state.canSwitchModels && err.localizedCaseInsensitiveContains("nano")
                         ErrorBanner(message: err, actionTitle: offerNano ? "Switch to Nano" : nil, action: offerNano ? {
                             state.selectModel(.nano)
                             state.errorBanner = nil
@@ -28,9 +34,11 @@ struct RootView: View {
                             state.errorBanner = nil
                         }
                     }
-                    PromptComposerView()
+                    if state.activeTab == .chat {
+                        PromptComposerView()
+                    }
                 }
-                if isDropTargeted {
+                if isDropTargeted && state.activeTab == .chat {
                     let ok = state.supportsVision
                     let tint = ok ? Theme.ember : Color.orange
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -55,7 +63,8 @@ struct RootView: View {
                 }
             }
             .onDrop(of: ImageAttachmentActions.dropTypes, isTargeted: $isDropTargeted) { providers in
-                ImageAttachmentActions.handleDrop(providers: providers, into: state)
+                guard state.activeTab == .chat else { return false }
+                return ImageAttachmentActions.handleDrop(providers: providers, into: state)
             }
             .frame(minWidth: 460, maxWidth: .infinity)
 
@@ -77,7 +86,7 @@ struct RootView: View {
     }
 }
 
-/// Top chrome: sidebar toggle, new chat, model picker, inspector toggle.
+/// Top chrome: sidebar toggle, new chat, model and adapter tabs, inspector toggle.
 struct StatusChromeRow: View {
     @Environment(AppState.self) private var state
     /// Height of the titlebar band (traffic lights + chrome controls); the inspector header matches it.
@@ -91,7 +100,7 @@ struct StatusChromeRow: View {
                 ChromeButton(symbol: "square.and.pencil", help: "New Chat (⌘N)") { state.newConversation() }
             }
             Spacer(minLength: 4)
-            ModelPicker()
+            WorkspaceTabs()
             Spacer(minLength: 4)
             ChromeButton(symbol: "slider.horizontal.3", help: "Toggle Inspector (⌘I)", active: state.isInspectorVisible) {
                 state.isInspectorVisible.toggle()
@@ -103,36 +112,69 @@ struct StatusChromeRow: View {
     }
 }
 
-private struct ModelPicker: View {
+private struct WorkspaceTabs: View {
     @Environment(AppState.self) private var state
 
     var body: some View {
-        HStack(spacing: 3) {
-            ForEach(ChatModel.allCases, id: \.self) { model in
-                let selected = model == state.selectedModel
-                Button {
-                    state.selectModel(model)
-                    if state.needsModelFolder { state.isInspectorVisible = true }
-                } label: {
-                    HStack(spacing: 6) {
-                        TabbyView(model: model, placement: .picker)
-                        Text(model.label).font(.system(size: 13, weight: .medium))
-                        Text(model.parameters).font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(selected ? Theme.accentText : .secondary)
-                    }
-                    .padding(.horizontal, 10).frame(height: 34)
-                    .background(RoundedRectangle(cornerRadius: 5).fill(selected ? Theme.surface : .clear)
-                        .shadow(color: .black.opacity(selected ? 0.09 : 0), radius: 1, y: 1))
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(!state.canSwitchModels)
-                .accessibilityAddTraits(selected ? .isSelected : [])
-                .help(selected ? model.name : "Switch to \(model.name) and unload the current model")
-            }
+        ViewThatFits(in: .horizontal) {
+            tabs(showParameters: true)
+            tabs(showParameters: false)
         }
         .padding(3)
         .background(RoundedRectangle(cornerRadius: 8).fill(Theme.soft))
+    }
+
+    private func tabs(showParameters: Bool) -> some View {
+        HStack(spacing: 3) {
+            modelTab(.nano, showParameters: showParameters)
+            tab(selected: state.activeTab == .wardrobe, action: state.openWardrobe) {
+                Group {
+                    if state.adapters.activeDownloadID != nil || state.isApplyingAdapter {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: "square.stack.3d.up")
+                            .foregroundStyle(state.activeAdapter == nil ? Color.secondary : Theme.accentText)
+                    }
+                }
+                .frame(width: 16, height: 18)
+                Text("Adapters")
+            }
+            .help(state.activeAdapter.map { "\($0.name) is equipped" } ?? "Browse LoRA adapters")
+            modelTab(.flash, showParameters: showParameters)
+        }
+        .fixedSize()
+    }
+
+    private func modelTab(_ model: ChatModel, showParameters: Bool) -> some View {
+        let current = model == state.selectedModel
+        let selected = current && state.activeTab == .chat
+        return tab(selected: selected) {
+            state.showChat(for: model)
+            if state.needsModelFolder { state.isInspectorVisible = true }
+        } label: {
+            TabbyView(model: model, placement: .picker, costume: current ? state.activeTabbyCostume.sprite : .none)
+            Text(model.label)
+            if showParameters {
+                Text(model.parameters).font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(selected ? Theme.accentText : .secondary)
+            }
+        }
+        .disabled(!current && !state.canSwitchModels)
+        .help(current ? "Chat with \(model.name)" : "Switch to \(model.name) and unload the current model")
+    }
+
+    private func tab(selected: Bool, action: @escaping () -> Void, @ViewBuilder label: () -> some View) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5, content: label)
+                .font(.system(size: 13, weight: .medium))
+                .padding(.horizontal, 9)
+                .frame(height: 34)
+                .background(RoundedRectangle(cornerRadius: 5).fill(selected ? Theme.surface : .clear)
+                    .shadow(color: .black.opacity(selected ? 0.09 : 0), radius: 1, y: 1))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 

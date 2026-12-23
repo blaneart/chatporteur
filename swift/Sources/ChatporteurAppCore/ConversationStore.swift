@@ -98,17 +98,24 @@ public struct ChatMessage: Codable, Sendable, Equatable, Identifiable {
     public var model: ChatModel?
     /// Attached user images (empty for text-only messages; optional on disk for backwards compatibility).
     public var attachments: [ImageAttachment]
+    /// Optional LoRA adapter active when this assistant reply was generated.
+    public var adapterID: String?
+    public var adapterName: String?
+    public var adapterCostume: TabbyCostume?
 
     public init(id: UUID = UUID(), role: MessageRole, content: String, reasoning: String = "",
                 timestamp: Date = Date(), metrics: TurnMetrics? = nil, note: String? = nil,
-                model: ChatModel? = nil, attachments: [ImageAttachment] = []) {
+                model: ChatModel? = nil, attachments: [ImageAttachment] = [],
+                adapterID: String? = nil, adapterName: String? = nil, adapterCostume: TabbyCostume? = nil) {
         self.id = id; self.role = role; self.content = content; self.reasoning = reasoning
         self.timestamp = timestamp; self.metrics = metrics; self.note = note
         self.model = model; self.attachments = attachments
+        self.adapterID = adapterID; self.adapterName = adapterName; self.adapterCostume = adapterCostume
     }
 
     enum CodingKeys: String, CodingKey {
         case id, role, content, reasoning, timestamp, metrics, note, model, attachments
+        case adapterID, adapterName, adapterCostume
     }
 
     public init(from decoder: Decoder) throws {
@@ -122,6 +129,9 @@ public struct ChatMessage: Codable, Sendable, Equatable, Identifiable {
         note = try c.decodeIfPresent(String.self, forKey: .note)
         model = try c.decodeIfPresent(ChatModel.self, forKey: .model)
         attachments = try c.decodeIfPresent([ImageAttachment].self, forKey: .attachments) ?? []
+        adapterID = try c.decodeIfPresent(String.self, forKey: .adapterID)
+        adapterName = try c.decodeIfPresent(String.self, forKey: .adapterName)
+        adapterCostume = try c.decodeIfPresent(TabbyCostume.self, forKey: .adapterCostume)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -131,6 +141,9 @@ public struct ChatMessage: Codable, Sendable, Equatable, Identifiable {
         try c.encode(timestamp, forKey: .timestamp); try c.encodeIfPresent(metrics, forKey: .metrics)
         try c.encodeIfPresent(note, forKey: .note); try c.encodeIfPresent(model, forKey: .model)
         if !attachments.isEmpty { try c.encode(attachments, forKey: .attachments) }
+        try c.encodeIfPresent(adapterID, forKey: .adapterID)
+        try c.encodeIfPresent(adapterName, forKey: .adapterName)
+        try c.encodeIfPresent(adapterCostume, forKey: .adapterCostume)
     }
 }
 

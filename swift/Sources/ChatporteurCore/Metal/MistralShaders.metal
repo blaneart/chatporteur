@@ -9397,3 +9397,58 @@ kernel void scatter_vision_embeds(device float* h [[buffer(0)]],
     if (src_row < 0) return;
     h[ulong(r) * p.dim + c] = vision_embeds[ulong(src_row) * p.dim + c];
 }
+
+// MARK: - Runtime PEFT LoRA (BF16 weights, FP32 accumulation, arbitrary rank >= 1)
+
+struct LoRAParams {
+    uint in_dim;
+    uint rank;
+    uint out_dim;
+    uint rows;
+    uint x_stride;
+    uint out_stride;
+    uint out_offset;
+    float scale;
+};
+
+// mid[m, r] = sum_k x[m, k] * A[r, k]
+// Grid: threadgroups (rank, rows, 1), 32 threads per threadgroup (1 simdgroup).
+kernel void lora_down_bf16(device const float* x [[buffer(0)]],
+                           device const bfloat* a [[buffer(1)]],
+                           device float* mid [[buffer(2)]],
+                           constant LoRAParams& p [[buffer(3)]],
+                           uint lane [[thread_index_in_simdgroup]],
+                           uint2 tg [[threadgroup_position_in_grid]]) {
+    const uint r = tg.x;
+    const uint m = tg.y;
+    if (r >= p.rank || m >= p.rows) return;
+    const device float* xr = x + ulong(m) * p.x_stride;
+    const device bfloat* ar = a + ulong(r) * p.in_dim;
+    float acc = 0.0f;
+    for (uint k = lane; k < p.in_dim; k += 32u) {
+        acc += xr[k] * float(ar[k]);
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) {
+        mid[ulong(m) * p.rank + r] = acc;
+    }
+}
+
+// out[m, out_offset + o] += scale * sum_r mid[m, r] * B[o, r]
+// Grid: threads (out_dim, rows, 1).
+kernel void lora_up_add_bf16(device const float* mid [[buffer(0)]],
+                             device const bfloat* b [[buffer(1)]],
+                             device float* out [[buffer(2)]],
+                             constant LoRAParams& p [[buffer(3)]],
+                             uint2 gid [[thread_position_in_grid]]) {
+    const uint o = gid.x;
+    const uint m = gid.y;
+    if (o >= p.out_dim || m >= p.rows) return;
+    const device float* mr = mid + ulong(m) * p.rank;
+    const device bfloat* br = b + ulong(o) * p.rank;
+    float acc = 0.0f;
+    for (uint r = 0; r < p.rank; ++r) {
+        acc += mr[r] * float(br[r]);
+    }
+    out[ulong(m) * p.out_stride + p.out_offset + o] += p.scale * acc;
+}

@@ -15,6 +15,7 @@ struct InspectorView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     TelemetrySection()
                     RuntimeSection()
+                    AdapterSection()
                     APIServerSection()
                     SamplingSection()
                     OptimizationsSection()
@@ -315,6 +316,79 @@ struct RuntimeSection: View {
         case .idle:
             Text(state.needsModelFolder ? "Choose a local \(state.selectedModel.label) checkpoint to load it." : "Swift + Metal · Ready to load")
                 .font(.system(size: 11)).foregroundStyle(.secondary)
+        }
+    }
+}
+
+/// Hot-swappable runtime PEFT LoRA adapter & tabby costume controls.
+struct AdapterSection: View {
+    @Environment(AppState.self) private var state
+
+    var body: some View {
+        @Bindable var state = state
+        let active = state.activeAdapter
+        InspectorSection(title: "LoRA Adapter", symbol: "square.stack.3d.up", open: active != nil) {
+            HStack(spacing: 8) {
+                TabbyView(model: state.selectedModel, placement: .picker, costume: state.activeTabbyCostume.sprite)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(active?.name ?? "No adapter")
+                        .font(.system(size: 12, weight: .semibold))
+                        .lineLimit(1)
+                    if let summary = state.activeLoRASummary, active != nil {
+                        Text("r=\(summary.rank) · \(summary.matchedCount) proj · \(String(format: "%.1f MB", Double(summary.totalBytes) / 1e6))")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    } else if let active {
+                        Text("\(active.sizeLabel) · loads with model")
+                            .font(.system(size: 10)).foregroundStyle(.secondary)
+                    } else {
+                        Text("Original \(state.selectedModel.label) weights")
+                            .font(.system(size: 10)).foregroundStyle(.tertiary)
+                    }
+                }
+                Spacer()
+            }
+
+            if active != nil {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack {
+                        Text("Strength").font(.system(size: 12))
+                        Spacer()
+                        Text("\(Format.num(state.adapterScale, 2))×")
+                            .font(.system(size: 11.5)).monospacedDigit().foregroundStyle(.secondary)
+                    }
+                    Slider(value: $state.adapterScale, in: 0.0...1.5, step: 0.05)
+                }
+                .disabled(!state.canSwitchModels)
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    if state.activeTab == .wardrobe {
+                        state.showChat()
+                    } else {
+                        state.openWardrobe()
+                    }
+                } label: {
+                    Label(state.activeTab == .wardrobe ? "Back to Chat" : "Browse Adapters",
+                          systemImage: state.activeTab == .wardrobe ? "bubble.left" : "square.stack.3d.up")
+                        .frame(maxWidth: .infinity)
+                }
+                .controlSize(.small)
+                if active != nil {
+                    Button("Unequip") { state.selectAdapter(nil) }
+                        .controlSize(.small)
+                        .disabled(!state.canSwitchModels)
+                }
+            }
+
+            if let id = state.adapters.activeDownloadID,
+               let prog = state.adapters.progress,
+               let item = state.adapters.adapter(id: id) {
+                ProgressView(value: prog.total > 0 ? prog.fraction : nil) {
+                    Text("Downloading \(item.name)…").font(.caption)
+                }
+            }
         }
     }
 }
