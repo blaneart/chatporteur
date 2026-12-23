@@ -4758,7 +4758,21 @@ struct RescoreParams {
     uint n_cand;
     uint per_tg;      // candidates per threadgroup (each SIMD group takes every other one)
     uint compute_prob;
+    float inv_t;      // 1 / temperature when drafting for a sampled reply, 0 for greedy
+    uint seed_lo, seed_hi, index;
 };
+
+// What a draft ranks tokens by. For a sampled reply that is logit / T plus the random number `Sampler.uniform` gives this
+// token at this position, so the draft tends to pick what the sampler will.
+inline float mf_draft_key(float logit, uint token, constant RescoreParams& p) {
+    if (!(p.inv_t > 0.0f)) return logit;
+    uint4 v = uint4(p.seed_lo, p.seed_hi, p.index, token) * 1664525u + 1013904223u;
+    v.x += v.y * v.w; v.y += v.z * v.x; v.z += v.x * v.y; v.w += v.y * v.z;
+    v ^= v >> 16u;
+    v.x += v.y * v.w; v.y += v.z * v.x; v.z += v.x * v.y; v.w += v.y * v.z;
+    const float u = clamp((float(v.x) + 0.5f) * 0x1p-32f, 0x1p-33f, 1.0f - 0x1p-24f);
+    return logit * p.inv_t - log(-log(u));
+}
 
 // Exact official 8-bit logits for the shortlisted rows (per-row math identical to lm_head_stage1_q8:
 // lane pk = lane + 32j, xsum/bias fma order, simd_sum), reduced to stage-1-style partials.
@@ -4803,7 +4817,7 @@ kernel void lm_head_rescore_q8(device const float* x [[buffer(0)]],
             d = fma(a1, float4(wb[woff + 1u]), d);
             acc = fma(float(scales[g_off]), (d.x + d.y) + (d.z + d.w), fma(float(biases[g_off]), xsum, acc));
         }
-        const float val = simd_sum(acc);
+        const float val = mf_draft_key(simd_sum(acc), row, p);
         if (lane == 0u) mf_am_push(best_v, best_i, online_sum, val, row, prob);
     }
     threadgroup float tg_max[2];
@@ -4916,7 +4930,7 @@ kernel void lm_head_rescore_q4(device const float* x [[buffer(0)]],
             acc = fma(float(scales[goff]), mf_dot4_fast(weight[ulong(row) * n_u32 + pk], xt),
                       fma(float(biases[goff]), xt.xsum, acc));
         }
-        const float val = simd_sum(acc);
+        const float val = mf_draft_key(simd_sum(acc), row, p);
         if (lane == 0u) mf_am_push(best_v, best_i, online_sum, val, row, prob);
     }
     threadgroup float tg_max[2];
@@ -4959,7 +4973,7 @@ kernel void lm_head_rescore_q4_top2(device const float* x [[buffer(0)]],
             acc = fma(float(scales[goff]), mf_dot4_fast(weight[ulong(row) * n_u32 + pk], xt),
                       fma(float(biases[goff]), xt.xsum, acc));
         }
-        const float val = simd_sum(acc);
+        const float val = mf_draft_key(simd_sum(acc), row, p);
         if (lane == 0u) {
             if (row == i0) { if (val > v0) v0 = val; }
             else if (val > v0 || (val == v0 && row < i0)) { v1 = v0; i1 = i0; v0 = val; i0 = row; }
@@ -5026,7 +5040,7 @@ kernel void lm_head_rescore_q8_top2(device const float* x [[buffer(0)]],
             d = fma(a1, float4(wb[woff + 1u]), d);
             acc = fma(float(scales[g_off]), (d.x + d.y) + (d.z + d.w), fma(float(biases[g_off]), xsum, acc));
         }
-        const float val = simd_sum(acc);
+        const float val = mf_draft_key(simd_sum(acc), row, p);
         if (lane == 0u) {
             if (row == i0) { if (val > v0) v0 = val; }
             else if (val > v0 || (val == v0 && row < i0)) { v1 = v0; i1 = i0; v0 = val; i0 = row; }
@@ -8333,7 +8347,7 @@ struct CertBuildParams { uint rows; uint in_dim; uint iters; uint _pad; };
 struct CertNormParams { uint in_dim; uint rows; uint has_mean; float mu_norm; };
 struct CertPass1Params { uint in_dim; uint vocab; uint rows; uint passes; uint n_tg; float slack_scale; float slack_abs; };
 struct CertPass1bParams { uint in_dim; uint n_tg; };
-struct CertFilterParams { uint vocab; uint max_cands; };
+struct CertFilterParams { uint vocab; uint max_cands; float margin; };
 struct CertRescoreParams { uint in_dim; uint vocab; uint max_cands; uint n_tg; };
 
 // Build 1: Column mean mu[0..<in_dim] of official 8-bit lm_head (2-level accumulation for precision).
@@ -8894,7 +8908,8 @@ kernel void lm_head_cert_pass1b_q4(device const float* x [[buffer(0)]],
     }
 }
 
-// Pass 2: Scan FP16 ub[m, 0..<vocab] and collect all surviving vocab indices with !(float(ub) < threshold[m]).
+// Pass 2: Scan FP16 ub[m, 0..<vocab] and collect all surviving vocab indices with !(float(ub) < threshold[m] - margin).
+// A margin of 0 keeps every possible argmax, a larger one every token whose logit may be that close to the largest.
 // Grid: groups((vocab + 2047) / 2048, rows, threads: 256).
 kernel void lm_head_cert_filter(device const half* ub_out [[buffer(0)]],
                                 device const float* threshold [[buffer(1)]],
@@ -8906,7 +8921,7 @@ kernel void lm_head_cert_filter(device const half* ub_out [[buffer(0)]],
                                 uint2 tgp [[threadgroup_position_in_grid]]) {
     const uint m = tgp.y;
     if (overflow[m] != 0u) return;
-    const float thr = threshold[m];
+    const float thr = threshold[m] - p.margin;
     const ulong row_off = ulong(m) * p.vocab;
     const uint lane = tid & 31u;
     for (uint k = 0; k < 8u; ++k) {
@@ -9042,6 +9057,77 @@ kernel void lm_head_cert_rescore_q4(device const float* x [[buffer(0)]],
         part_max[out_off] = fm;
         part_idx[out_off] = int(fi);
         part_sum[out_off] = 0.0f;
+    }
+}
+
+// Pass 3 for sampling: exact official logits of the survivors, in the order of `cand`. Rows that overflowed are left
+// to the caller. Grid: groups(nParts, rows, threads: 64).
+kernel void lm_head_cert_score_q8(device const float* x [[buffer(0)]],
+                                  device const uint* weight [[buffer(1)]],
+                                  device const bfloat* scales [[buffer(2)]],
+                                  device const bfloat* biases [[buffer(3)]],
+                                  device const int* cand [[buffer(4)]],
+                                  device const uint* cand_count [[buffer(5)]],
+                                  device const uint* overflow [[buffer(6)]],
+                                  device float* logits [[buffer(7)]],
+                                  constant CertRescoreParams& p [[buffer(8)]],
+                                  uint tid [[thread_index_in_threadgroup]],
+                                  uint2 tgp [[threadgroup_position_in_grid]]) {
+    const uint m = tgp.y;
+    const uint lane = tid & 31u;
+    const uint cnt = cand_count[m];
+    if (overflow[m] != 0u || cnt > p.max_cands) return;
+    const uint n_grp = p.in_dim >> 6;
+    const uint n_pk = p.in_dim >> 3;
+    const device float4* x4 = (const device float4*)(x + ulong(m) * p.in_dim);
+    for (uint ci = tgp.x * 2u + (tid >> 5); ci < cnt; ci += p.n_tg * 2u) {
+        const uint row = uint(cand[ulong(m) * p.max_cands + ci]);
+        float acc = 0.0f;
+        for (uint pk = lane; pk < n_pk; pk += 32u) {
+            const ulong g_off = ulong(row) * n_grp + (pk >> 3);
+            const float4 a0 = x4[pk * 2u];
+            const float4 a1 = x4[pk * 2u + 1u];
+            const float4 s = a0 + a1;
+            const float xsum = (s.x + s.y) + (s.z + s.w);
+            const device uchar4* wb = (const device uchar4*)weight + ulong(row) * (n_pk * 2u) + pk * 2u;
+            float4 d = a0 * float4(wb[0]);
+            d = fma(a1, float4(wb[1]), d);
+            acc = fma(float(scales[g_off]), (d.x + d.y) + (d.z + d.w), fma(float(biases[g_off]), xsum, acc));
+        }
+        const float val = simd_sum(acc);
+        if (lane == 0u) logits[ulong(m) * p.max_cands + ci] = val;
+    }
+}
+
+kernel void lm_head_cert_score_q4(device const float* x [[buffer(0)]],
+                                  device const uint* weight [[buffer(1)]],
+                                  device const bfloat* scales [[buffer(2)]],
+                                  device const bfloat* biases [[buffer(3)]],
+                                  device const int* cand [[buffer(4)]],
+                                  device const uint* cand_count [[buffer(5)]],
+                                  device const uint* overflow [[buffer(6)]],
+                                  device float* logits [[buffer(7)]],
+                                  constant CertRescoreParams& p [[buffer(8)]],
+                                  uint tid [[thread_index_in_threadgroup]],
+                                  uint2 tgp [[threadgroup_position_in_grid]]) {
+    const uint m = tgp.y;
+    const uint lane = tid & 31u;
+    const uint cnt = cand_count[m];
+    if (overflow[m] != 0u || cnt > p.max_cands) return;
+    const uint n_grp = p.in_dim >> 6;
+    const uint n_pk = p.in_dim >> 3;
+    const device float4* x4 = (const device float4*)(x + ulong(m) * p.in_dim);
+    for (uint ci = tgp.x * 2u + (tid >> 5); ci < cnt; ci += p.n_tg * 2u) {
+        const uint row = uint(cand[ulong(m) * p.max_cands + ci]);
+        float acc = 0.0f;
+        for (uint pk = lane; pk < n_pk; pk += 32u) {
+            const ulong g_off = ulong(row) * n_grp + (pk >> 3);
+            const MfX4 xt = mf_x4_prep(x4[pk * 2u], x4[pk * 2u + 1u]);
+            acc = fma(float(scales[g_off]), mf_dot4_fast(weight[ulong(row) * n_pk + pk], xt),
+                      fma(float(biases[g_off]), xt.xsum, acc));
+        }
+        const float val = simd_sum(acc);
+        if (lane == 0u) logits[ulong(m) * p.max_cands + ci] = val;
     }
 }
 

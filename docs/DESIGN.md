@@ -41,6 +41,17 @@ greedy outputs:
   the survivors exactly — automatically falling back to full FP32 rescoring on
   candidate overflow, NaN, or `|x| > 65,000`. Lowest-index tie-breaking is
   preserved, keeping greedy selection mathematically bit-exact.
+
+  Sampling uses the same bounds. With `min_p` 0.005 at temperature 1, a token can
+  only be sampled if its logit is within ln(200) ≈ 5.3 of the top one, so the
+  filter keeps every row that might be, and the CPU samples from their exact
+  logits. The random numbers come from the seed, the position in the reply and the
+  token ID (Gumbel noise), and a drafted token is kept exactly when it equals the
+  sampled one. The draft layer adds the same noise to its own logits, so its
+  guesses follow the sampled reply and not the likeliest one.
+  So drafting doesn't change the distribution, and a seed gives the same reply
+  with or without it (barring a last-bit rounding tie). A range above 8 logits or
+  a repetition penalty falls back to full logits.
 - **Pure IEEE FP32 `simdgroup_matrix` projections (dense 8-bit and 2-bit MoE).**
   Multi-row verification and prefill dispatch transposed-fragment
   `simdgroup_matrix<float, 8, 8>` kernels (`affine_qmm_q8_m8_f32_sg`,

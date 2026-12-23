@@ -50,6 +50,7 @@ public struct ParsedChatRequest: Sendable, Equatable {
     public var maxTokens: Int
     public var temperature: Float
     public var topP: Float
+    public var minP: Float = 0
     public var repetitionPenalty: Float = 1.0
     public var loopBreaker: Bool = true
     public var reasoningEffort: ReasoningEffort
@@ -95,7 +96,7 @@ public struct ParsedChatRequest: Sendable, Equatable {
         let limit = min(max(1, maxTokens), Self.largestTokenLimit)
         var o = GenerationOptions(maxTokens: limit, temperature: temp, topP: topP, seed: seed,
                                   reasoningEffort: reasoningEffort, useMTP: useMTP && speculative,
-                                  repetitionPenalty: max(1.0, repetitionPenalty), loopBreaker: loopBreaker)
+                                  repetitionPenalty: max(1.0, repetitionPenalty), loopBreaker: loopBreaker, minP: minP)
         o.usePrefixCache = usePrefixCache
         if !speculative { o.usePLD = false }
         o.telemetryInterval = 0
@@ -506,6 +507,7 @@ public enum AnthropicAPI {
                                   maxTokens: try maxTokens(j["max_tokens"], fallback: defaultMaxTokens),
                                   temperature: JSONText.float(j["temperature"]) ?? 0, topP: JSONText.float(j["top_p"]) ?? 1,
                                   reasoningEffort: effort(request: j, fallback: defaultEffort), stream: j["stream"] as? Bool ?? false)
+        if let mp = JSONText.float(j["min_p"]) { r.minP = min(max(mp, 0), 1) }
         if let rp = JSONText.float(j["repetition_penalty"]) { r.repetitionPenalty = max(1.0, rp) }
         if let lb = j["loop_breaker"] as? Bool { r.loopBreaker = lb }
         r.stopSequences = try JSONText.stops(j["stop_sequences"], field: "stop_sequences")
@@ -785,6 +787,7 @@ public enum OpenAIAPI {
         var r = ParsedChatRequest(model: j["model"] as? String, messages: out, maxTokens: limit ?? defaultMaxTokens,
                                   temperature: JSONText.float(j["temperature"]) ?? 0, topP: JSONText.float(j["top_p"]) ?? 1,
                                   reasoningEffort: effort, stream: j["stream"] as? Bool ?? false)
+        if let mp = JSONText.float(j["min_p"]) { r.minP = min(max(mp, 0), 1) }
         if let rp = JSONText.float(j["repetition_penalty"]) { r.repetitionPenalty = max(1.0, rp) }
         if let lb = j["loop_breaker"] as? Bool { r.loopBreaker = lb }
         if let s = j["speculative"] as? Bool { r.speculative = s }

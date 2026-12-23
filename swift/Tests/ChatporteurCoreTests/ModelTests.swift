@@ -322,7 +322,7 @@ final class EngineTests: XCTestCase {
         XCTAssertEqual(ids.count, 10)
         XCTAssertEqual(finished?.0, .maxTokens)
         XCTAssertEqual(finished?.1.generatedTokens, 10)
-        XCTAssertGreaterThan(finished?.1.mtpRounds ?? 0, 0, "sampling supports exact speculative MTP rejection sampling")
+        XCTAssertGreaterThan(finished?.1.mtpRounds ?? 0, 0, "sampling supports MTP drafting")
         // same seed -> same sample path
         let again = try e.generateTokens(prompt: prompt, options: o).tokens
         XCTAssertEqual(again, ids)
@@ -331,7 +331,7 @@ final class EngineTests: XCTestCase {
         var serial = o; serial.useMTP = false; serial.usePLD = false
         let rSerial = try e.generateTokens(prompt: prompt, options: serial)
         XCTAssertEqual(rSerial.telemetry.mtpRounds, 0)
-        XCTAssertEqual(rSerial.tokens.count, 10)
+        XCTAssertEqual(rSerial.tokens, ids, "drafting does not change what is sampled")
     }
 
     func testLoopDetectorThresholdsAndCycleNextToken() {
@@ -368,7 +368,7 @@ final class EngineTests: XCTestCase {
         }
     }
 
-    func testSamplerRepetitionPenaltyAndExactRejectionSampling() throws {
+    func testSamplerRepetitionPenalty() throws {
         // Repetition penalty: positive divided, negative multiplied, duplicates penalized once, -inf preserved
         var logits: [Float] = [4.0, -2.0, 3.0, -Float.infinity]
         logits.withUnsafeMutableBufferPointer { buf in
@@ -378,47 +378,6 @@ final class EngineTests: XCTestCase {
         XCTAssertEqual(logits[1], -4.0, accuracy: 1e-6)
         XCTAssertEqual(logits[2], 3.0, accuracy: 1e-6)
         XCTAssertEqual(logits[3], -Float.infinity)
-
-        // Exact Leviathan/Chen rejection sampling distribution check across all draft choices
-        let targetLogits: [Float] = [2.2, 1.5, 0.7, -0.5, -10.0]
-        let temp: Float = 0.7
-        let topP: Float = 0.95
-        // Exact analytical probabilities for topP = 0.95
-        let maxV = targetLogits.max()!
-        let exps = targetLogits.map { expf(($0 - maxV) / temp) }
-        let sumAll = exps.reduce(0, +)
-        var sortedIdx = targetLogits.indices.sorted { exps[$0] > exps[$1] }
-        var acc: Float = 0
-        var cut = sortedIdx.count
-        for (j, idx) in sortedIdx.enumerated() {
-            acc += exps[idx] / sumAll
-            if acc >= topP { cut = j + 1; break }
-        }
-        sortedIdx = Array(sortedIdx.prefix(cut))
-        let keptSum = sortedIdx.reduce(Float(0)) { $0 + exps[$1] }
-        var expected = [Double](repeating: 0, count: targetLogits.count)
-        for idx in sortedIdx { expected[idx] = Double(exps[idx] / keptSum) }
-
-        let trials = 20_000
-        for draft in [0, 2, 4] {
-            var counts = [Int](repeating: 0, count: targetLogits.count)
-            var rng = SplitMix64(seed: UInt64(100 + draft))
-            targetLogits.withUnsafeBufferPointer { buf in
-                for _ in 0..<trials {
-                    let tok: Int
-                    switch Sampler.verifyDraft(buf.baseAddress!, count: buf.count, draft: draft,
-                                               temperature: temp, topP: topP, rng: &rng) {
-                    case .accept: tok = draft
-                    case .reject(let rep): tok = rep
-                    }
-                    counts[tok] += 1
-                }
-            }
-            for i in 0..<targetLogits.count {
-                let emp = Double(counts[i]) / Double(trials)
-                XCTAssertEqual(emp, expected[i], accuracy: 0.02, "draft=\(draft) token=\(i)")
-            }
-        }
     }
 
     func testRepetitionPenaltySpeculativeMatchesSerialAndLoopBreakerParity() throws {

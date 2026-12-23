@@ -2,9 +2,13 @@ import Foundation
 
 public struct GenerationOptions: Sendable {
     public var maxTokens: Int = 512
-    /// 0 -> greedy; > 0 -> temperature sampling (both support exact MTP / PLD speculative decoding).
+    /// 0 -> greedy; > 0 -> temperature sampling. Drafting (MTP and PLD) changes the speed of either, not the reply.
     public var temperature: Float = 0
+    /// Keeps the likeliest tokens that together reach this share of what `minP` left (`1` = off).
     public var topP: Float = 1
+    /// Drops tokens less likely than this fraction of the likeliest one (`0` = off). Applied after the temperature and
+    /// before `topP`. Greedy decoding ignores it.
+    public var minP: Float = 0
     /// Multiplicative repetition penalty over the last `repetitionWindow` tokens (`1.0` = off; typical `1.05..1.20`).
     public var repetitionPenalty: Float = 1.0
     /// Number of most recent tokens (prompt tail + generated) checked by `repetitionPenalty`.
@@ -144,8 +148,9 @@ public struct GenerationOptions: Sendable {
 
     public init(maxTokens: Int = 512, temperature: Float = 0, topP: Float = 1, seed: UInt64 = 0,
                 reasoningEffort: ReasoningEffort = .high, useMTP: Bool = true, stopOnEOS: Bool = true,
-                repetitionPenalty: Float = 1.0, repetitionWindow: Int = 256, loopBreaker: Bool = true) {
+                repetitionPenalty: Float = 1.0, repetitionWindow: Int = 256, loopBreaker: Bool = true, minP: Float = 0) {
         self.maxTokens = maxTokens; self.temperature = temperature; self.topP = topP; self.seed = seed
+        self.minP = minP
         self.reasoningEffort = reasoningEffort; self.useMTP = useMTP; self.stopOnEOS = stopOnEOS
         self.repetitionPenalty = repetitionPenalty; self.repetitionWindow = repetitionWindow
         self.loopBreaker = loopBreaker
@@ -369,11 +374,6 @@ public enum LoopDetector {
 }
 
 enum Sampler {
-    enum DraftVerdict: Equatable {
-        case accept
-        case reject(replacement: Int)
-    }
-
     /// Standard multiplicative repetition penalty (HuggingFace / llama.cpp convention) over unique token IDs in `recent`.
     static func applyRepetitionPenalty(_ logits: UnsafeMutablePointer<Float>, count: Int,
                                        recent: some Sequence<Int>, penalty: Float) {
@@ -399,77 +399,69 @@ enum Sampler {
         return bestIdx
     }
 
-    private static func distribution(_ logits: UnsafePointer<Float>, count: Int, temperature: Float,
-                                     topP: Float) -> (entries: [(Int, Float)], total: Float) {
+    /// Tokens below this probability relative to the likeliest one are never sampled, whatever `minP` says.
+    static let minRelativeProbability: Float = 1e-9
+
+    /// How far below the top logit a token can be and still be sampled.
+    static func logitMargin(temperature: Float, minP: Float) -> Float {
+        -logf(min(max(minP, minRelativeProbability), 1)) * max(temperature, 1e-5)
+    }
+
+    /// Unnormalized probabilities of the tokens that can be sampled, likeliest first: temperature, then `minP`, then
+    /// `topP` over what is left. `ids` names the token of each logit when only some of the vocabulary is given.
+    static func distribution(_ logits: UnsafePointer<Float>, ids: UnsafePointer<Int32>? = nil, count: Int,
+                             temperature: Float, topP: Float, minP: Float) -> (entries: [(id: Int, weight: Float)], total: Float) {
         var maxV = -Float.infinity
         for i in 0..<count where logits[i] > maxV { maxV = logits[i] }
         guard maxV.isFinite else { return ([(0, 1)], 1) }
-        let t = max(temperature, 1e-5)
-        let invT = 1 / t
-        let cutoff = maxV - 20.723266 * t   // exp(-20.723266) ~= 1e-9
-        var probs: [(Int, Float)] = []
-        probs.reserveCapacity(min(count, 256))
-        var sum: Float = 0
-        for i in 0..<count {
-            let v = logits[i]
-            if v < cutoff { continue }
-            let p = expf((v - maxV) * invT)
-            if p > 1e-9 { probs.append((i, p)); sum += p }
+        let invT = 1 / max(temperature, 1e-5)
+        let cutoff = maxV - logitMargin(temperature: temperature, minP: minP)
+        var kept: [(id: Int, weight: Float)] = []
+        kept.reserveCapacity(min(count, 256))
+        for i in 0..<count where logits[i] >= cutoff {
+            kept.append((ids.map { Int($0[i]) } ?? i, expf((logits[i] - maxV) * invT)))
         }
-        if probs.isEmpty { return ([(argmax(logits, count: count), 1)], 1) }
-        probs.sort { $0.1 > $1.1 }
-        var cut = probs.count
+        kept.sort { $0.weight != $1.weight ? $0.weight > $1.weight : $0.id < $1.id }
+        var total = kept.reduce(Float(0)) { $0 + $1.weight }
         if topP < 1 {
             var acc: Float = 0
-            for (j, e) in probs.enumerated() {
-                acc += e.1 / sum
-                if acc >= topP { cut = j + 1; break }
+            if let last = kept.firstIndex(where: { acc += $0.weight; return acc >= topP * total }) {
+                kept.removeSubrange((last + 1)...)
+                total = acc
             }
         }
-        if cut < probs.count { probs.removeSubrange(cut...) }
-        let total = probs.reduce(Float(0)) { $0 + $1.1 }
-        return (probs, total)
+        return (kept, total)
     }
 
-    /// Temperature + nucleus sampling on CPU logits (`temperature <= 0` returns exact argmax).
-    static func sample(_ logits: UnsafePointer<Float>, count: Int, temperature: Float, topP: Float,
-                       rng: inout SplitMix64) -> Int {
-        if temperature <= 0 { return argmax(logits, count: count) }
-        let (kept, total) = distribution(logits, count: count, temperature: temperature, topP: topP)
-        var r = rng.uniform() * total
-        for (i, p) in kept {
-            r -= p
-            if r <= 0 { return i }
+    /// The random number in (0, 1) that decides whether `token` is sampled as token `index` of a reply (pcg4d hash).
+    /// `mf_draft_key` in MistralShaders.metal computes the same one.
+    static func uniform(seed: UInt64, index: Int, token: Int) -> Double {
+        var v = SIMD4<UInt32>(UInt32(truncatingIfNeeded: seed), UInt32(truncatingIfNeeded: seed >> 32),
+                              UInt32(truncatingIfNeeded: index), UInt32(truncatingIfNeeded: token)) &* 1_664_525 &+ 1_013_904_223
+        for round in 0..<2 {
+            if round == 1 { v ^= v &>> 16 }
+            v.x &+= v.y &* v.w; v.y &+= v.z &* v.x; v.z &+= v.x &* v.y; v.w &+= v.y &* v.z
         }
-        return kept.last?.0 ?? 0
+        return (Double(v.x) + 0.5) / 4_294_967_296
     }
 
-    /// Exact Leviathan/Chen rejection sampling for a deterministic draft (`q(draft) = 1`):
-    /// accepts with probability `p(draft)`, otherwise samples from `p(x) / (1 - p(draft))` over `x != draft`.
-    /// When `temperature <= 0`, accepts iff `argmax(logits) == draft`.
-    static func verifyDraft(_ logits: UnsafePointer<Float>, count: Int, draft: Int,
-                            temperature: Float, topP: Float, rng: inout SplitMix64) -> DraftVerdict {
+    /// Token `index` of the reply that `seed` stands for, sampled with temperature, min-p and top-p from CPU logits
+    /// (`temperature <= 0` returns the exact argmax).
+    ///
+    /// Adding Gumbel noise, -log(-log(u)), to each log probability and taking the largest sum is an exact sample. The draft
+    /// layer does the same with the same noise. The sample itself depends only on the seed, the index and these logits.
+    static func sample(_ logits: UnsafePointer<Float>, ids: UnsafePointer<Int32>? = nil, count: Int, temperature: Float,
+                       topP: Float, minP: Float = 0, seed: UInt64, index: Int) -> Int {
         if temperature <= 0 {
             let best = argmax(logits, count: count)
-            return best == draft ? .accept : .reject(replacement: best)
+            return ids.map { Int($0[best]) } ?? best
         }
-        let (kept, total) = distribution(logits, count: count, temperature: temperature, topP: topP)
-        guard total > 0 else { return .reject(replacement: kept.first?.0 ?? 0) }
-        var draftW: Float = 0
-        for (id, w) in kept where id == draft { draftW = w; break }
-        let pDraft = draftW / total
-        if pDraft > 0 && rng.uniform() < pDraft {
-            return .accept
+        let kept = distribution(logits, ids: ids, count: count, temperature: temperature, topP: topP, minP: minP).entries
+        var best = (id: 0, key: -Double.infinity)
+        for (id, weight) in kept {
+            let key = log(Double(weight)) - log(-log(uniform(seed: seed, index: index, token: id)))
+            if key > best.key { best = (id, key) }
         }
-        let rem = total - draftW
-        guard rem > 0 else { return .accept }
-        var r = rng.uniform() * rem
-        var last = kept.first?.0 ?? 0
-        for (id, w) in kept where id != draft {
-            last = id
-            r -= w
-            if r <= 0 { return .reject(replacement: id) }
-        }
-        return .reject(replacement: last)
+        return best.id
     }
 }

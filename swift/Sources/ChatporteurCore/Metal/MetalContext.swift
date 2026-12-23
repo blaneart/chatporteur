@@ -238,7 +238,26 @@ public struct MoEFastParams {
 public struct WSumNormParams { public var dim, topK: UInt32; public var eps: Float }
 public struct RequantParams { public var rows, inDim, bits, iters: UInt32 }
 public struct ShortlistParams { public var inDim, vocab, passes, cands: UInt32 }
-public struct RescoreParams { public var inDim, nCand, perTG, computeProb: UInt32 }
+/// Makes the draft layer sample with the random numbers `Sampler` will use for the token at `index` of the reply.
+public struct DraftNoise: Sendable {
+    public var temperature: Float
+    public var seed: UInt64
+    public var index: Int
+}
+public struct RescoreParams {
+    public var inDim, nCand, perTG, computeProb: UInt32
+    public var invT: Float = 0
+    public var seedLo: UInt32 = 0, seedHi: UInt32 = 0, index: UInt32 = 0
+
+    init(inDim: Int, nCand: Int, perTG: Int, computeProb: Bool, noise: DraftNoise?) {
+        self.inDim = UInt32(inDim); self.nCand = UInt32(nCand); self.perTG = UInt32(perTG)
+        self.computeProb = computeProb ? 1 : 0
+        guard let n = noise else { return }
+        invT = 1 / n.temperature
+        seedLo = UInt32(truncatingIfNeeded: n.seed); seedHi = UInt32(truncatingIfNeeded: n.seed >> 32)
+        index = UInt32(truncatingIfNeeded: n.index)
+    }
+}
 public struct ShortlistSGParams { public var inDim, vocab, rows, passes, candStride: UInt32 }
 public struct SelectGroupsParams { public var inDim, rows, nSub: UInt32 }
 public struct ShortlistSubKParams { public var inDim, vocab, rows, passes, candStride, nPairs: UInt32 }
@@ -248,7 +267,7 @@ public struct CertBuildParams { public var rows, inDim, iters, pad: UInt32 }
 public struct CertNormParams { public var inDim, rows, hasMean: UInt32; public var muNorm: Float }
 public struct CertPass1Params { public var inDim, vocab, rows, passes, nTg: UInt32; public var slackScale, slackAbs: Float }
 public struct CertPass1bParams { public var inDim, nTg: UInt32 }
-public struct CertFilterParams { public var vocab, maxCands: UInt32 }
+public struct CertFilterParams { public var vocab, maxCands: UInt32; public var margin: Float = 0 }
 public struct CertRescoreParams { public var inDim, vocab, maxCands, nTg: UInt32 }
 public struct OqhHadamardParams {
     public var rows, dim, hasScores: UInt32
@@ -951,13 +970,12 @@ public struct KernelEncoder {
     @discardableResult
     public func lmHeadRescore(x: BufferRef, weight: BufferRef, scales: BufferRef, biases: BufferRef, cand: BufferRef,
                               partMax: BufferRef, partIdx: BufferRef, partSum: BufferRef, inDim: Int, nCand: Int,
-                              perTG: Int, computeProb: Bool, bits: Int = 8) throws -> Int {
+                              perTG: Int, computeProb: Bool, bits: Int = 8, noise: DraftNoise? = nil) throws -> Int {
         guard bits == 8 || bits == 4 else { throw MetalError.unsupported("rescore q\(bits)") }
         let nTg = (nCand + perTG - 1) / perTG
         try use(bits == 4 ? "lm_head_rescore_q4" : "lm_head_rescore_q8")
         set(x, 0); set(weight, 1); set(scales, 2); set(biases, 3); set(cand, 4); set(partMax, 5); set(partIdx, 6); set(partSum, 7)
-        setParams(RescoreParams(inDim: Self.u(inDim), nCand: Self.u(nCand), perTG: Self.u(perTG),
-                                computeProb: computeProb ? 1 : 0), 8)
+        setParams(RescoreParams(inDim: inDim, nCand: nCand, perTG: perTG, computeProb: computeProb, noise: noise), 8)
         groups(nTg, threads: 64)
         return nTg
     }
@@ -1116,10 +1134,10 @@ public struct KernelEncoder {
 
     public func lmHeadCertFilter(ubOut: BufferRef, threshold: BufferRef, cand: BufferRef,
                                  candCount: BufferRef, overflow: BufferRef,
-                                 rows m: Int, vocab: Int, maxCands: Int) throws {
+                                 rows m: Int, vocab: Int, maxCands: Int, margin: Float = 0) throws {
         try use("lm_head_cert_filter")
         set(ubOut, 0); set(threshold, 1); set(cand, 2); set(candCount, 3); set(overflow, 4)
-        setParams(CertFilterParams(vocab: Self.u(vocab), maxCands: Self.u(maxCands)), 5)
+        setParams(CertFilterParams(vocab: Self.u(vocab), maxCands: Self.u(maxCands), margin: margin), 5)
         groups((vocab + 2047) / 2048, m, threads: 256)
     }
 
@@ -1134,6 +1152,19 @@ public struct KernelEncoder {
         set(partMax, 7); set(partIdx, 8); set(partSum, 9)
         setParams(CertRescoreParams(inDim: Self.u(inDim), vocab: Self.u(vocab),
                                     maxCands: Self.u(maxCands), nTg: Self.u(nParts)), 10)
+        groups(nParts, m, threads: 64)
+    }
+
+    /// Exact logits of the `lmHeadCertFilter` survivors, written next to their ids.
+    public func lmHeadCertScore(bits: Int, x: BufferRef, weight: BufferRef, scales: BufferRef, biases: BufferRef,
+                                cand: BufferRef, candCount: BufferRef, overflow: BufferRef, logits: BufferRef,
+                                rows m: Int, inDim: Int, vocab: Int, maxCands: Int, nParts: Int = 256) throws {
+        guard bits == 8 || bits == 4 else { throw MetalError.unsupported("cert score q\(bits)") }
+        try use(bits == 8 ? "lm_head_cert_score_q8" : "lm_head_cert_score_q4")
+        set(x, 0); set(weight, 1); set(scales, 2); set(biases, 3)
+        set(cand, 4); set(candCount, 5); set(overflow, 6); set(logits, 7)
+        setParams(CertRescoreParams(inDim: Self.u(inDim), vocab: Self.u(vocab),
+                                    maxCands: Self.u(maxCands), nTg: Self.u(nParts)), 8)
         groups(nParts, m, threads: 64)
     }
 
@@ -1351,12 +1382,12 @@ public struct KernelEncoder {
     @discardableResult
     public func lmHeadRescoreTop2(bits: Int, x: BufferRef, weight: BufferRef, scales: BufferRef, biases: BufferRef,
                                   cand: BufferRef, partMax: BufferRef, partIdx: BufferRef, inDim: Int, nCand: Int,
-                                  perTG: Int = 16) throws -> Int {
+                                  perTG: Int = 16, noise: DraftNoise? = nil) throws -> Int {
         guard bits == 4 || bits == 8 else { throw MetalError.unsupported("rescore_top2 q\(bits)") }
         let nTg = max(1, (nCand + perTG - 1) / perTG)
         try use(bits == 8 ? "lm_head_rescore_q8_top2" : "lm_head_rescore_q4_top2")
         set(x, 0); set(weight, 1); set(scales, 2); set(biases, 3); set(cand, 4); set(partMax, 5); set(partIdx, 6)
-        setParams(RescoreParams(inDim: Self.u(inDim), nCand: Self.u(nCand), perTG: Self.u(perTG), computeProb: 0), 7)
+        setParams(RescoreParams(inDim: inDim, nCand: nCand, perTG: perTG, computeProb: false, noise: noise), 7)
         groups(nTg, threads: 64)
         return nTg * 2
     }

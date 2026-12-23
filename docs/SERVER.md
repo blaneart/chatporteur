@@ -102,6 +102,14 @@ These apply to the local API server.
   a tool call, so the model skips reasoning. Naming a tool that isn't in the
   request returns HTTP 400. So does requiring one of Anthropic's own server
   tools, such as `web_search`, which can't run here.
+- **Sampling.** Replies are greedy unless a request sets `temperature` above 0.
+  Both formats also accept `top_p` and `min_p` (0 to 1, off by default; out of
+  range values are clamped). They apply in this order: `temperature`, then
+  `min_p`, which drops tokens less likely than that fraction of the likeliest
+  one, then `top_p`, which keeps the likeliest tokens that together reach that
+  share of what `min_p` left. Some servers apply `top_p` first, so with both set
+  they can keep a few more tokens. Mistral recommends `temperature` 1.0, `top_p`
+  1.0 and `min_p` 0.005 for both models.
 - **Reasoning effort.** The models document `low`, `high` and `max`, and default
   to `high`. `reasoning_effort` accepts those names. `medium` becomes `high`,
   `xhigh` becomes `max`, and `none` or `minimal` become `low`. An Anthropic

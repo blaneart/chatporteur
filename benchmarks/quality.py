@@ -2,6 +2,7 @@
 
 import argparse
 import ast
+import itertools
 import json
 import operator
 import re
@@ -44,6 +45,8 @@ PREVIOUS_TURBO = (
     "--half-math --zero-sync --tree-mtp --tree-branch-b 1 --mtp-depth 6 "
     "--router-top-p 0.75 --router-min-k 4 --router-max-k 5 --block-bias 2 --block-exact-j 2"
 ).split()
+# What the model cards recommend. The runner is greedy without it.
+RECOMMENDED_SAMPLING = "--temperature 1 --top-p 1 --min-p 0.005".split()
 BINARY = {
     ast.Add: operator.add,
     ast.Sub: operator.sub,
@@ -232,6 +235,13 @@ def main():
     parser.add_argument(
         "--fresh", metavar="ID", help="run one case three times, reloading the engine each time"
     )
+    parser.add_argument(
+        "--seeds",
+        type=int,
+        default=0,
+        metavar="N",
+        help="sample as the model cards recommend, once for each seed from 1 to N, instead of greedy decoding",
+    )
     args = parser.parse_args()
     suite = (
         LONGFORM if args.longform else VALIDATION if args.validation else TRANSFER if args.transfer else CASES
@@ -243,7 +253,9 @@ def main():
         parser.error(f"unknown case ID {args.fresh}")
     repeats = 3 if args.fresh else 1
     results = {}
-    for mode in args.mode or MODES:
+    seeds = range(1, args.seeds + 1) if args.seeds else [None]
+    passes = {}
+    for mode, seed in itertools.product(args.mode or MODES, seeds):
         label = f"{mode}-fresh-{args.fresh}" if args.fresh else mode
         if args.transfer:
             label = f"{label}-transfer"
@@ -251,6 +263,8 @@ def main():
             label = f"{label}-validation"
         elif args.longform:
             label = f"{label}-longform"
+        if seed is not None:
+            label = f"{label}-seed{seed}"
         forward = (args.score or args.out) / f"{label}.jsonl"
         if args.reverse:
             label = f"{label}-reverse"
@@ -267,6 +281,8 @@ def main():
                 command.extend(PREVIOUS_TURBO)
             elif mode == "resident":
                 command.extend(RESIDENT_TURBO)
+            if seed is not None:
+                command.extend([*RECOMMENDED_SAMPLING, "--seed", str(seed)])
             print(f"Running {label} with {len(cases)} cases, {repeats} process(es)...", flush=True)
             rows = []
             for _ in range(repeats):
@@ -278,7 +294,10 @@ def main():
                     raise ValueError(f"incomplete output from {label}")
                 rows.extend(trial)
         report(rows, label, cases * repeats)
-        results[mode] = rows
+        if seed is None:
+            results[mode] = rows
+        else:
+            passes.setdefault(mode, []).append(sum(r["passed"] for r in rows))
         if args.reverse and not args.fresh and forward.is_file():
             compare_tokens(
                 [json.loads(x) for x in forward.read_text().splitlines()], rows, f"{label} vs forward order"
@@ -286,6 +305,11 @@ def main():
         if not args.score:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("".join(json.dumps(r, sort_keys=True, ensure_ascii=False) + "\n" for r in rows))
+    for mode, counts in passes.items():
+        print(
+            f"{mode} sampled: {sum(counts) / len(counts):.1f}/{len(cases * repeats)} on average "
+            f"over {len(counts)} seeds, from {min(counts)} to {max(counts)}"
+        )
     if "flash" in results and not args.fresh:
         for mode, rows in results.items():
             if mode != "flash":

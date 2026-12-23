@@ -170,6 +170,13 @@ final class FastDraftHead {
     }
 }
 
+/// Certified-head survivors and their exact logits for each verify row, read by the CPU sampler.
+struct SampleCandidates {
+    /// Rows with more survivors fall back to their full logits.
+    static let perRow = 8192
+    let ids, logits, meta: MTLBuffer
+}
+
 /// Mathematically certified 4-bit AMX screening + exact FP32 Q8/Q4 rescoring head (100% provably bit-exact greedy).
 /// Kept separate from `FastDraftHead` so MTP drafting and residency tests remain isolated.
 final class CertifiedVerifyHead {
@@ -413,6 +420,10 @@ public final class MistralEngine: @unchecked Sendable {
     /// and repetition-penalized verify rounds.
     private var verifyLogitsBuffer: MTLBuffer?
     private static let verifyLogitsMaxRows = 8
+    /// Exact logits of the tokens each verify row can sample. Allocated by the first sampled request that uses them.
+    private var sampleCandidates: SampleCandidates?
+    /// Widest logit range the certified head screens for sampling. Beyond it too many tokens qualify to be worth it.
+    private static let maxCertifiedMargin: Float = 8
     private let lmHeadColEnergy: MTLBuffer?
     private var fastHeadExtraCount: Int = 0
     private var fastHeadExtraSet = Set<Int>()
@@ -919,6 +930,16 @@ public final class MistralEngine: @unchecked Sendable {
         let b = try context.makeBuffer(length: cap * config.vocabSize * 4, label: "scratch.verifyLogits")
         verifyLogitsBuffer = b
         return b
+    }
+
+    private func ensureSampleCandidates() throws -> SampleCandidates {
+        if let c = sampleCandidates { return c }
+        let n = maxRows * SampleCandidates.perRow * 4
+        let c = SampleCandidates(ids: try context.makeBuffer(length: n, label: "sample.ids"),
+                                 logits: try context.makeBuffer(length: n, label: "sample.logits"),
+                                 meta: try context.makeBuffer(length: (maxRows + 7) / 8 * 256, label: "sample.meta"))
+        sampleCandidates = c
+        return c
     }
 
     private func ensureSelfSpecBuffers() throws {
@@ -2635,17 +2656,16 @@ public final class MistralEngine: @unchecked Sendable {
         try shW2.encode(s.ke, x: ref(sc.sharedH), out: out, rows: T, accumulate: true)
     }
 
-    /// 5-pass zero-CPU-sync mathematically certified exact argmax (100% provably bit-exact greedy).
-    private func encodeCertifiedArgmax(_ s: GPUSession, _ ch: CertifiedVerifyHead, x: BufferRef, rows m: Int,
-                                       outRow: Int, headScales scl: BufferRef, headBiases bia: BufferRef) throws {
+    /// Collects every token whose exact logit may lie within `margin` of its row's largest one (rows <= 8).
+    /// `meta` gets five blocks of 8 values: |x|, x . mu, candidate count, overflow and threshold.
+    private func encodeCertifiedCandidates(_ s: GPUSession, _ ch: CertifiedVerifyHead, x: BufferRef, rows m: Int,
+                                           headScales scl: BufferRef, headBiases bia: BufferRef,
+                                           cand: BufferRef, meta: BufferRef, maxCands: Int, margin: Float) throws {
         let D = config.hiddenSize
         let V = ch.vocab
         let passes = max(16, options.lmHeadPasses)
-        let xNorm = ref(ch.metaBuf, floats: 0)
-        let muDot = ref(ch.metaBuf, floats: 8)
-        let candCount = ref(ch.metaBuf, floats: 16)
-        let overflow = ref(ch.metaBuf, floats: 24)
-        let threshold = ref(ch.metaBuf, floats: 32)
+        func field(_ i: Int) -> BufferRef { meta.advanced(byBytes: i * 32) }
+        let (xNorm, muDot, candCount, overflow, threshold) = (field(0), field(1), field(2), field(3), field(4))
         try s.ke.lmHeadCertNorms(x: x, mu: ch.mu.map { BufferRef($0) }, xNorm: xNorm, muDot: muDot,
                                  candCount: candCount, overflow: overflow, rows: m, inDim: D, muNorm: ch.muNorm)
         let q4W = ch.weight.map { BufferRef($0) } ?? head.weight
@@ -2661,8 +2681,52 @@ public final class MistralEngine: @unchecked Sendable {
                                   tgMaxLb: ref(scratch.partMax), tgBestLow: ref(scratch.partSum),
                                   tgBestIdx: ref(scratch.partIdx), muDot: muDot, overflow: overflow,
                                   thresholdOut: threshold, rows: m, inDim: D, nTg: nTg)
-        try s.ke.lmHeadCertFilter(ubOut: BufferRef(ch.ubBuf), threshold: threshold, cand: BufferRef(ch.candBuf),
-                                  candCount: candCount, overflow: overflow, rows: m, vocab: V, maxCands: ch.maxCands)
+        try s.ke.lmHeadCertFilter(ubOut: BufferRef(ch.ubBuf), threshold: threshold, cand: cand,
+                                  candCount: candCount, overflow: overflow, rows: m, vocab: V, maxCands: maxCands,
+                                  margin: margin)
+    }
+
+    /// Exact logits of every token within `margin` of the top one, for each of `rows` hidden rows. Read them back with
+    /// `sampleCandidateRow`.
+    func encodeSampleCandidates(_ s: GPUSession, x: BufferRef, rows: Int, margin: Float) throws {
+        guard let ch = certifiedHead, case .affine(_, let scl, let bia) = head.kind else {
+            throw MetalError.unsupported("sampling candidates need the certified lm_head")
+        }
+        let c = try ensureSampleCandidates()
+        let D = config.hiddenSize, cap = SampleCandidates.perRow
+        for r in stride(from: 0, to: rows, by: 8) {
+            let m = min(8, rows - r)
+            let xr = x.advanced(byBytes: r * D * 4)
+            let ids = ref(c.ids, floats: r * cap), meta = ref(c.meta, floats: r * 8)
+            // The logits are compared again on the CPU, so leave room for their rounding.
+            try encodeCertifiedCandidates(s, ch, x: xr, rows: m, headScales: scl, headBiases: bia, cand: ids, meta: meta,
+                                          maxCands: cap, margin: margin + 1e-3)
+            try s.ke.lmHeadCertScore(bits: ch.srcBits, x: xr, weight: head.weight, scales: scl, biases: bia, cand: ids,
+                                     candCount: meta.advanced(byBytes: 64), overflow: meta.advanced(byBytes: 96),
+                                     logits: ref(c.logits, floats: r * cap), rows: m, inDim: D, vocab: ch.vocab, maxCands: cap)
+        }
+    }
+
+    /// Nil when the row had too many candidates or unusual values, and needs its full logits.
+    func sampleCandidateRow(_ r: Int) -> (ids: UnsafePointer<Int32>, logits: UnsafePointer<Float>, count: Int)? {
+        guard let c = sampleCandidates else { return nil }
+        let cap = SampleCandidates.perRow
+        let meta = c.meta.contents().assumingMemoryBound(to: UInt32.self) + r / 8 * 64 + r % 8
+        let count = Int(meta[16])
+        guard meta[24] == 0, count > 0, count <= cap else { return nil }
+        return (UnsafePointer(c.ids.contents().assumingMemoryBound(to: Int32.self) + r * cap),
+                UnsafePointer(c.logits.contents().assumingMemoryBound(to: Float.self) + r * cap), count)
+    }
+
+    /// 5-pass zero-CPU-sync mathematically certified exact argmax (100% provably bit-exact greedy).
+    private func encodeCertifiedArgmax(_ s: GPUSession, _ ch: CertifiedVerifyHead, x: BufferRef, rows m: Int,
+                                       outRow: Int, headScales scl: BufferRef, headBiases bia: BufferRef) throws {
+        let D = config.hiddenSize
+        let V = ch.vocab
+        try encodeCertifiedCandidates(s, ch, x: x, rows: m, headScales: scl, headBiases: bia, cand: BufferRef(ch.candBuf),
+                                      meta: ref(ch.metaBuf), maxCands: ch.maxCands, margin: 0)
+        let candCount = ref(ch.metaBuf, floats: 16)
+        let overflow = ref(ch.metaBuf, floats: 24)
         let rescoreParts = 256
         try s.ke.lmHeadCertRescore(bits: ch.srcBits, x: x, weight: head.weight, scales: scl, biases: bia,
                                    cand: BufferRef(ch.candBuf), candCount: candCount, overflow: overflow,
@@ -2745,7 +2809,8 @@ public final class MistralEngine: @unchecked Sendable {
 
     /// Single-row MTP draft argmax + top-1 prob: fast screening head (shortlist + exact 8-bit/4-bit rescoring) when
     /// enabled, else the full official head. With `diagnose`, also writes the full head's argmax at `outRow + maxRows`.
-    func encodeDraftArgmax(_ s: GPUSession, x: BufferRef, outRow: Int, computeProb: Bool = true, diagnose: Bool = false) throws {
+    func encodeDraftArgmax(_ s: GPUSession, x: BufferRef, outRow: Int, computeProb: Bool = true, diagnose: Bool = false,
+                           noise: DraftNoise? = nil) throws {
         guard useFastDraftHead, let f = fastHead, case .affine(let srcBits, let scl, let bia) = head.kind else {
             try encodeArgmax(s, x: x, rows: 1, outRow: outRow, computeProb: computeProb)
             return
@@ -2756,7 +2821,7 @@ public final class MistralEngine: @unchecked Sendable {
                                           vocab: f.draftVocabLimit, passes: f.passes, cands: f.cands)
         let n = try s.ke.lmHeadRescore(x: x, weight: head.weight, scales: scl, biases: bia, cand: BufferRef(f.draftCand),
                                        partMax: ref(scratch.partMax), partIdx: ref(scratch.partIdx), partSum: ref(scratch.partSum),
-                                       inDim: D, nCand: nc + fastHeadExtraCount, perTG: 16, computeProb: computeProb, bits: srcBits)
+                                       inDim: D, nCand: nc + fastHeadExtraCount, perTG: 16, computeProb: computeProb, bits: srcBits, noise: noise)
         try s.ke.lmHeadStage2(partMax: ref(scratch.partMax), partIdx: ref(scratch.partIdx), partSum: ref(scratch.partSum),
                               outIdx: ref(scratch.outIdx, floats: outRow), outProb: ref(scratch.outProb, floats: outRow),
                               rows: 1, nParts: n, computeProb: computeProb)
@@ -2764,7 +2829,7 @@ public final class MistralEngine: @unchecked Sendable {
     }
 
     /// Single-row MTP draft top-2: writes global #1 to `outIdx[outRow]` and distinct #2 to `outIdx[outRow + 1]`.
-    func encodeDraftTop2(_ s: GPUSession, x: BufferRef, outRow: Int) throws {
+    func encodeDraftTop2(_ s: GPUSession, x: BufferRef, outRow: Int, noise: DraftNoise? = nil) throws {
         guard useFastDraftHead, let f = fastHead, case .affine(let srcBits, let scl, let bia) = head.kind,
               srcBits == 4 || srcBits == 8 else {
             throw MetalError.unsupported("encodeDraftTop2 requires 4-bit or 8-bit head + FastDraftHead")
@@ -2775,7 +2840,7 @@ public final class MistralEngine: @unchecked Sendable {
                                           vocab: f.draftVocabLimit, passes: f.passes, cands: f.cands)
         let nParts = try s.ke.lmHeadRescoreTop2(bits: srcBits, x: x, weight: head.weight, scales: scl, biases: bia,
                                                 cand: BufferRef(f.draftCand), partMax: ref(scratch.partMax),
-                                                partIdx: ref(scratch.partIdx), inDim: D, nCand: nc + fastHeadExtraCount, perTG: 16)
+                                                partIdx: ref(scratch.partIdx), inDim: D, nCand: nc + fastHeadExtraCount, perTG: 16, noise: noise)
         try s.ke.lmHeadStage2Top2(partMax: ref(scratch.partMax), partIdx: ref(scratch.partIdx),
                                   outIdx: ref(scratch.outIdx, floats: outRow), nParts: nParts)
     }
@@ -3482,7 +3547,23 @@ public final class MistralEngine: @unchecked Sendable {
         tel.fastDraftHeadActive = useMTP && useFastDraftHead
         tel.fastMoEActive = o.fastMoEKernel
         let diagnose = o.diagnoseDraftHead && useFastDraftHead
-        var rng = SplitMix64(seed: o.seed)
+        // Sampling needs exact logits only for the tokens it can pick. The certified head finds those, so a sampled reply
+        // can use the same drafting and single command buffer as a greedy one. A repetition penalty can lower the top
+        // logit, which would break the bound.
+        let sampleMargin = Sampler.logitMargin(temperature: o.temperature, minP: o.minP)
+        let certifiedSampling = o.temperature > 0 && o.repetitionPenalty <= 1 && o.certifiedVerifyHead && o.fastMoEKernel
+            && certifiedHead != nil && sampleMargin <= Self.maxCertifiedMargin
+        let shortVerify = pureGreedy || certifiedSampling   // no full logits needed
+        /// The random numbers belong to a token's position, so a reply depends on the seed and not on how it was drafted.
+        func sample(_ logits: UnsafePointer<Float>, ids: UnsafePointer<Int32>? = nil, count: Int, at index: Int,
+                    temperature: Float, topP: Float) -> Int {
+            Sampler.sample(logits, ids: ids, count: count, temperature: temperature, topP: topP, minP: o.minP,
+                           seed: o.seed, index: index)
+        }
+        /// Lets the draft layer guess with the random numbers of the token `offset` places ahead.
+        func draftNoise(_ offset: Int) -> DraftNoise? {
+            certifiedSampling ? DraftNoise(temperature: o.temperature, seed: o.seed, index: generated.count + offset) : nil
+        }
         let maxCtx = options.maxContext
         guard prompt.count < maxCtx else { throw MetalError.unsupported("prompt (\(prompt.count)) exceeds context \(maxCtx)") }
 
@@ -3827,7 +3908,7 @@ public final class MistralEngine: @unchecked Sendable {
                     if o.repetitionPenalty > 1.0 {
                         applyRecentPenalty(lp, penalty: o.repetitionPenalty, window: o.repetitionWindow)
                     }
-                    first = Sampler.sample(lp, count: config.vocabSize, temperature: o.temperature, topP: o.topP, rng: &rng)
+                    first = sample(lp, count: config.vocabSize, at: 0, temperature: o.temperature, topP: o.topP)
                 }
                 if useMTP {
                     var nexts = Array(prompt[(i + 1)..<end]).map { Int32($0) }
@@ -3862,7 +3943,8 @@ public final class MistralEngine: @unchecked Sendable {
         var consecStalls = 0, cooldownRem = 0, cooldownLen = 1
         var lastP1: Float = 1
         // Automatically promote large resident models (e.g. 95B Nano) to 1-CB fused 2-branch Eagle-2 tree MTP
-        // (`2+1`, T=4, 100% bit-exact greedy) when low default adaptive thresholds are active.
+        // (`2+1`, T=4, 100% bit-exact greedy) when low default adaptive thresholds are active. Sampled replies keep the
+        // plain chain: with drafts that share the sampler's noise it was about 7% faster on Nano than the tree.
         let autoResidentTree = streamedLayers.isEmpty && config.numHiddenLayers >= 16 && o.autoResidentTreeMTP
             && !o.treeMTP && o.fastMoEKernel && pureGreedy && !diagnose && useFastDraftHead && fastHead != nil
             && o.minContinueProb <= 0.25 && o.minFirstProb <= 0.15
@@ -3872,7 +3954,7 @@ public final class MistralEngine: @unchecked Sendable {
         // On resident models (zero NVMe cost per draft row), checking per-step confidence at low default thresholds
         // rarely stops early while adding `depth` synchronous GPU-CPU barriers per round. Fuse the full chain/tree +
         // verify into 1 single command buffer instead (100% mathematically bit-exact; high explicit thresholds stay adaptive).
-        let fuseResidentLowThresh = streamedLayers.isEmpty && o.fastMoEKernel && pureGreedy && !diagnose
+        let fuseResidentLowThresh = streamedLayers.isEmpty && o.fastMoEKernel && shortVerify && !diagnose
             && mtpDepth <= 7 && o.minContinueProb <= 0.25 && o.minFirstProb <= 0.15
         let effectiveAdaptive = adaptive && !fuseResidentLowThresh && !effectiveTreeMTP
         let maxFullLogitsDrafts = max(0, min(maxRows, Self.verifyLogitsMaxRows) - 1)
@@ -3942,7 +4024,7 @@ public final class MistralEngine: @unchecked Sendable {
                 }
             }
             let escaping = loopEscapeRemaining > 0 || forceThinkClose
-            let useFullLogits = !pureGreedy || escaping
+            let useFullLogits = !shortVerify || escaping
 
             // Precompute zero-sync verify flags so non-adaptive MTP can fuse Draft + Verify into 1 single GPU command buffer!
             let refreshDue = o.expertCacheRefreshEvery > 0 && tel.verifyRounds > 0
@@ -3964,7 +4046,7 @@ public final class MistralEngine: @unchecked Sendable {
             var treeSplit = 0
             var treeBranchA = 0
             var treeBranchB = 0
-            let draftCap = pureGreedy ? (maxRows - 1) : maxFullLogitsDrafts
+            let draftCap = shortVerify ? (maxRows - 1) : maxFullLogitsDrafts
 
             if !escaping && !isStarveRetry && (useMTP || usePLD || useSelfSpec) && draftCap > 0 {
                 // A. zero-cost seam-aware prompt lookup
@@ -4352,7 +4434,7 @@ public final class MistralEngine: @unchecked Sendable {
                         let committedMTP: Int
                         let bBMax = max(1, min(2, o.treeMTPBranchB))
                         let canTree: Bool = {
-                            guard pureGreedy && effectiveTreeMTP && !effectiveAdaptive && !diagnose && useFastDraftHead && fastHead != nil else { return false }
+                            guard shortVerify && effectiveTreeMTP && !effectiveAdaptive && !diagnose && useFastDraftHead && fastHead != nil else { return false }
                             // Both branches occupy KV rows until the losing one is rolled back, and rows of one batch.
                             let rows = 1 + min(depth, 7 - bBMax) + min(bBMax, budget, ctxRoom)
                             guard position + rows <= maxCtx, rows <= maxRows else { return false }
@@ -4360,7 +4442,7 @@ public final class MistralEngine: @unchecked Sendable {
                             return false
                         }()
                         let canFuseForward = streamedLayers.isEmpty || (allowZeroSyncResident && refreshLayers.isEmpty)
-                        let fuseDV = pureGreedy && !effectiveAdaptive && !diagnose && canFuseForward
+                        let fuseDV = shortVerify && !effectiveAdaptive && !diagnose && canFuseForward
                         if fuseDV { writeTokens([Int32(next)], to: scratch.tokens) }
                         var s = try session()
                         try encodePendingFeed(s)
@@ -4372,13 +4454,13 @@ public final class MistralEngine: @unchecked Sendable {
                             if bB >= 2 {
                                 try s.ke.copyRows(src: ref(scratch.mtpPrev), dst: ref(scratch.mtpRootPrev), rows: 1, cols: D, srcStride: D, dstStride: D)
                             }
-                            try encodeDraftTop2(s, x: ref(scratch.mtpOut, floats: (lastFeedRows - 1) * D), outRow: maxRows)
+                            try encodeDraftTop2(s, x: ref(scratch.mtpOut, floats: (lastFeedRows - 1) * D), outRow: maxRows, noise: draftNoise(0))
                             try s.ke.copyU32(src: ref(scratch.outIdx, floats: maxRows), dst: ref(scratch.outIdx), count: 1)
                             var steps = 1
                             while steps < bA {
                                 try encodeMTP(s, tokens: ref(scratch.outIdx, floats: steps - 1), hidden: ref(scratch.mtpPrev), rows: 1)
                                 mtpPosition += 1
-                                try encodeDraftArgmax(s, x: ref(scratch.mtpOut), outRow: steps, computeProb: false, diagnose: false)
+                                try encodeDraftArgmax(s, x: ref(scratch.mtpOut), outRow: steps, computeProb: false, diagnose: false, noise: draftNoise(steps))
                                 steps += 1
                             }
                             // Branch B: rewind MTP position to committedMTP, seed with b1 = outIdx[maxRows + 1] (zero extra MTP calls when bB == 1!)
@@ -4389,7 +4471,8 @@ public final class MistralEngine: @unchecked Sendable {
                                 let hidRef = (bSteps == 1) ? ref(scratch.mtpRootPrev) : ref(scratch.mtpPrev)
                                 try encodeMTP(s, tokens: ref(scratch.outIdx, floats: bA + bSteps - 1), hidden: hidRef, rows: 1)
                                 mtpPosition += 1
-                                try encodeDraftArgmax(s, x: ref(scratch.mtpOut), outRow: bA + bSteps, computeProb: false, diagnose: false)
+                                try encodeDraftArgmax(s, x: ref(scratch.mtpOut), outRow: bA + bSteps, computeProb: false, diagnose: false,
+                                                          noise: draftNoise(bSteps))
                                 bSteps += 1
                             }
                             mtpPosition = committedMTP
@@ -4404,14 +4487,15 @@ public final class MistralEngine: @unchecked Sendable {
                                 for j in 0..<totalDrafts { drafts.append(Int(outIdxP[j])) }
                             }
                         } else {
-                        try encodeDraftArgmax(s, x: ref(scratch.mtpOut, floats: (lastFeedRows - 1) * D), outRow: 0, computeProb: effectiveAdaptive, diagnose: diagnose)
+                        try encodeDraftArgmax(s, x: ref(scratch.mtpOut, floats: (lastFeedRows - 1) * D), outRow: 0, computeProb: effectiveAdaptive, diagnose: diagnose,
+                                              noise: effectiveAdaptive ? nil : draftNoise(0))
                         var steps = 1
                         if !effectiveAdaptive {
                             // one command buffer: feed + d1 + chained d2..d_depth (argmax output feeds the next embedding)
                             while steps < depth {
                                 try encodeMTP(s, tokens: ref(scratch.outIdx, floats: steps - 1), hidden: ref(scratch.mtpPrev), rows: 1)
                                 mtpPosition += 1
-                                try encodeDraftArgmax(s, x: ref(scratch.mtpOut), outRow: steps, computeProb: false, diagnose: diagnose)
+                                try encodeDraftArgmax(s, x: ref(scratch.mtpOut), outRow: steps, computeProb: false, diagnose: diagnose, noise: draftNoise(steps))
                                 steps += 1
                             }
                             if fuseDV {
@@ -4497,9 +4581,10 @@ public final class MistralEngine: @unchecked Sendable {
             var verifyBuf = scratch.logits
             if !useFullLogits {
                 try encodeForward(s, rows: T, capture: T > 1, treeSplit: treeSplit)
-                try encodeArgmax(s, x: ref(scratch.hidden), rows: T)
+                if pureGreedy { try encodeArgmax(s, x: ref(scratch.hidden), rows: T) }
+                else { try encodeSampleCandidates(s, x: ref(scratch.hidden), rows: T, margin: sampleMargin) }
                 let nDrafts = fusedSession != nil ? fusedSteps : drafts.count
-                if !usedPLD && treeSplit == 0 && o.acceptMargin > 0 && nDrafts > 0, case .affine(let bits, let scl, let bia) = head.kind, bits == 4 {
+                if pureGreedy && !usedPLD && treeSplit == 0 && o.acceptMargin > 0 && nDrafts > 0, case .affine(let bits, let scl, let bia) = head.kind, bits == 4 {
                     // Exact 4-bit logit evaluation of neural MTP drafted tokens (`scratch.tokens[1..<T]`) for near-tie verification.
                     // Never applied to PLD n-gram copy drafts (prevents accepting repetition loops!).
                     try s.ke.lmHeadScoreTokensQ4(x: ref(scratch.hidden), weight: head.weight, scales: scl, biases: bia,
@@ -4536,7 +4621,39 @@ public final class MistralEngine: @unchecked Sendable {
             let roundBasePos = position - T
             let newNext: Int
             var acceptedDrafts: [Int] = []
-            if !useFullLogits {
+            if !pureGreedy && !escaping {
+                // Sample the token after each row in turn, for as long as the samples follow a drafted branch. Rows off
+                // that path would have followed another token. The checks below then treat samples like greedy tokens.
+                func sampleRow(_ r: Int, after path: ArraySlice<Int>) throws -> Int {
+                    let index = generated.count + path.count
+                    if !useFullLogits, let c = sampleCandidateRow(r) {
+                        return sample(c.logits, ids: c.ids, count: c.count, at: index, temperature: o.temperature, topP: o.topP)
+                    }
+                    var lp = verifyBuf.contents().assumingMemoryBound(to: Float.self) + r * config.vocabSize
+                    if !useFullLogits {
+                        let fs = try session()
+                        try sampleLast(fs, row: r)
+                        try finishSession(fs, draft: false)
+                        lp = scratch.logits.contents().assumingMemoryBound(to: Float.self)
+                    }
+                    applyRecentPenalty(lp, extra: path, penalty: o.repetitionPenalty, window: o.repetitionWindow)
+                    return sample(lp, count: config.vocabSize, at: index, temperature: o.temperature, topP: o.topP)
+                }
+                var token = try sampleRow(0, after: [])
+                outIdxP[0] = Int32(token)
+                var branch = treeSplit > 0 ? drafts[..<treeBranchA] : drafts[...]
+                var firstRow = 1
+                if treeSplit > 0 && token != drafts[0] {
+                    branch = drafts[treeBranchA...]
+                    firstRow = treeSplit
+                }
+                for (j, draft) in branch.enumerated() {
+                    guard token == draft else { break }
+                    token = try sampleRow(firstRow + j, after: branch.prefix(j + 1))
+                    outIdxP[firstRow + j] = Int32(token)
+                }
+            }
+            if !escaping {
                 if treeSplit > 0 {
                     // 2-branch Eagle-2 tree verification (100% strict greedy):
                     // Branch A: drafts[0..<treeBranchA] at block rows 1..<treeSplit
@@ -4600,7 +4717,7 @@ public final class MistralEngine: @unchecked Sendable {
                     }
                 } else {
                     let dLogP = scratch.draftLogits.contents().assumingMemoryBound(to: Float.self)
-                    let allowMargin = !usedPLD && o.acceptMargin > 0
+                    let allowMargin = pureGreedy && !usedPLD && o.acceptMargin > 0
                     var rawK = 0
                     while rawK < drafts.count && (Int32(drafts[rawK]) == outIdxP[rawK]
                         || (allowMargin && rawK < 2 && dLogP[rawK] >= outProbP[rawK] - o.acceptMargin)) {
@@ -4632,57 +4749,15 @@ public final class MistralEngine: @unchecked Sendable {
                 loopEscapeRemaining = 0
                 loopConsecutiveBreaks = 0
                 loopBannedTokens.removeAll()
-            } else if escaping {
+            } else {
                 let lp = scratch.logits.contents().assumingMemoryBound(to: Float.self)
                 applyRecentPenalty(lp, penalty: max(o.repetitionPenalty, 1.35), window: max(o.repetitionWindow, 256))
                 for b in loopBannedTokens where b >= 0 && b < config.vocabSize { lp[b] = -Float.infinity }
                 let escTemp: Float = loopConsecutiveBreaks >= 2 ? max(o.temperature, 0.7) : o.temperature
                 let escTopP: Float = loopConsecutiveBreaks >= 2 ? min(o.topP, 0.9) : o.topP
-                newNext = Sampler.sample(lp, count: config.vocabSize, temperature: escTemp, topP: escTopP, rng: &rng)
+                newNext = sample(lp, count: config.vocabSize, at: generated.count, temperature: escTemp, topP: escTopP)
                 loopBannedTokens.removeAll()
                 loopEscapeRemaining = max(0, loopEscapeRemaining - 1)
-            } else {
-                // Exact speculative (or serial) verification with temperature / topP / repetitionPenalty.
-                let V = config.vocabSize
-                let baseLP = verifyBuf.contents().assumingMemoryBound(to: Float.self)
-                let keepTail = o.loopBreaker && !drafts.isEmpty ? min(generated.count, LoopDetector.window) : 0
-                var loopBuf = keepTail > 0 ? Array(generated.suffix(keepTail)) : []
-                if keepTail > 0 { loopBuf.reserveCapacity(keepTail + drafts.count) }
-                var resolved: Int? = nil
-                for j in 0..<drafts.count {
-                    let rowLP = baseLP + j * V
-                    if o.repetitionPenalty > 1.0 {
-                        applyRecentPenalty(rowLP, extra: drafts[0..<j], penalty: o.repetitionPenalty, window: o.repetitionWindow)
-                    }
-                    switch Sampler.verifyDraft(rowLP, count: V, draft: drafts[j],
-                                               temperature: o.temperature, topP: o.topP, rng: &rng) {
-                    case .accept:
-                        if o.loopBreaker {
-                            loopBuf.append(drafts[j])
-                            if LoopDetector.detect(loopBuf) != nil {
-                                k = j
-                                resolved = drafts[j]
-                                break
-                            }
-                        }
-                        k = j + 1
-                    case .reject(let replacement):
-                        k = j
-                        resolved = replacement
-                    }
-                    if resolved != nil { break }
-                }
-                if let r = resolved {
-                    newNext = r
-                } else {
-                    let bonusLP = baseLP + k * V
-                    if o.repetitionPenalty > 1.0 {
-                        applyRecentPenalty(bonusLP, extra: drafts[0..<k], penalty: o.repetitionPenalty, window: o.repetitionWindow)
-                    }
-                    newNext = Sampler.sample(bonusLP, count: V, temperature: o.temperature, topP: o.topP, rng: &rng)
-                }
-                acceptedDrafts = Array(drafts.prefix(k))
-                if T > 1 { rollback(keep: k + 1, of: T) }
             }
             if usedPLD {
                 tel.pldRounds += 1; tel.pldDrafted += drafts.count; tel.pldAccepted += k
