@@ -1,0 +1,41 @@
+swift/Sources/ChatporteurAppCore/AppState.swift
+  s_657c8da0829ca0::t_394a770fb95177 1450,1454,1456-1458,1879-1880
+swift/Sources/ChatporteurCLI/HTTPServer.swift
+  s_657c8da0829ca0::t_3d57f106746898 38
+swift/Sources/ChatporteurCLI/Quality.swift
+  s_657c8da0829ca0::t_af7ed285a2cfec 39
+swift/Sources/ChatporteurCLI/main.swift
+  s_657c8da0829ca0::t_a278f4651e946a 1105,1368
+swift/Sources/ChatporteurCore/Cache/ContextRowBuffer.swift
+  s_657c8da0829ca0::t_429be71e897f2c 4,13,16,18,20,24-26,31-32
+swift/Sources/ChatporteurCore/Metal/MetalContext.swift
+  s_657c8da0829ca0::t_7db426dccdf420 440-442
+swift/Sources/ChatporteurCore/Model/MistralEngine.swift
+  s_657c8da0829ca0::t_12a9cd8e921c31 9-11,295-309,393-394,600,605,688-689,718-719,731-732,737-743,828-829,855,862-863,1384,1544-1545,1728,1732-1735,2351-2353,2424-2434,2444-2454,2459,2466,2482-2489,2514,2516-2521,2526-2536,2538-2543
+swift/Sources/ChatporteurCore/Model/MistralModelConfig.swift
+  s_657c8da0829ca0::t_766f717860d28b 405-415,417-418,420,422
+swift/Tests/ChatporteurCoreTests/ContextGrowthTests.swift
+  s_657c8da0829ca0::t_87479124b76dd8 31-32,109
+swift/Tests/ChatporteurCoreTests/FP8EngineTests.swift
+  s_657c8da0829ca0::t_5637852de057eb 1-117
+swift/Tests/ChatporteurCoreTests/HotSessionTests.swift
+  s_657c8da0829ca0::t_7ac608206eb8a0 156,158-159
+swift/Tests/ChatporteurCoreTests/PromptChunkTests.swift
+  s_657c8da0829ca0::t_d0166d3f451e1a 40-46,57
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "9efb84ff3c6f56482de2f65017be120776918ef2",
+  "prompts": {},
+  "sessions": {
+    "s_657c8da0829ca0": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "454139a4-9281-4ff5-b35f-432b24e5403b",
+        "model": "unknown"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
