@@ -6,6 +6,7 @@ public enum AdapterError: LocalizedError, Equatable {
     case invalidRepoID(String)
     case missingWeightsFile
     case invalidWeights(String)
+    case verificationFailed(String)
     case httpError(Int, String)
     case downloadFailed(String)
 
@@ -17,6 +18,8 @@ public enum AdapterError: LocalizedError, Equatable {
             return "Could not find adapter_model.safetensors or adapter_weights.safetensors in this repository."
         case .invalidWeights(let detail):
             return "Downloaded weights are invalid: \(detail)"
+        case .verificationFailed(let file):
+            return "Verification failed for \(file). Try the download again."
         case .httpError(let code, let file):
             return "Hugging Face returned HTTP \(code) while fetching \(file)."
         case .downloadFailed(let msg):
@@ -136,7 +139,7 @@ public final class AdapterDownloads {
         var comps = URLComponents()
         comps.scheme = "https"
         comps.host = "huggingface.co"
-        var path = "/\(adapter.repoID)/resolve/main"
+        var path = "/\(adapter.repoID)/resolve/\(adapter.pin?.revision ?? "main")"
         if let sub = adapter.subpath?.trimmingCharacters(in: CharacterSet(charactersIn: "/")), !sub.isEmpty {
             path += "/\(sub)"
         }
@@ -145,7 +148,8 @@ public final class AdapterDownloads {
         return comps.url
     }
 
-    /// Download a LoRA adapter's `adapter_config.json` (optional) and weights `.safetensors` into `root/<id>`.
+    /// Download a LoRA adapter's `adapter_config.json` (optional) and weights `.safetensors` into `root/<id>`. A pinned
+    /// adapter needs both files, and they must match its digests.
     public func download(_ adapter: LoRAAdapterDescriptor, onInstalled: (@MainActor () -> Void)? = nil) {
         guard activeDownloadID == nil, adapter.localPath == nil else { return }
         errors[adapter.id] = nil
@@ -174,10 +178,14 @@ public final class AdapterDownloads {
                 let session = URLSession(configuration: sessionConfig)
                 defer { session.finishTasksAndInvalidate() }
 
-                // 1. Optional adapter_config.json (ignore 404).
+                // 1. adapter_config.json, which a repository the user added may lack.
                 if let configURL {
-                    _ = try await fetchFile(url: configURL, to: stage.appendingPathComponent("adapter_config.json"),
-                                            session: session)
+                    let config = stage.appendingPathComponent("adapter_config.json")
+                    let found = try await fetchFile(url: configURL, to: config, session: session)
+                    if let pin = adapter.pin {
+                        guard found else { throw AdapterError.httpError(404, config.lastPathComponent) }
+                        try await verify(config, sha256: pin.config)
+                    }
                 }
                 try Task.checkCancellation()
 
@@ -200,8 +208,9 @@ public final class AdapterDownloads {
                     throw AdapterError.missingWeightsFile
                 }
 
-                // 3. Validate safetensors header before publishing.
+                // 3. Check the digest and the safetensors header before publishing.
                 progress = .init(message: "Verifying weights…", received: 1, total: 1)
+                if let pin = adapter.pin { try await verify(weightsFile, sha256: pin.weights) }
                 do {
                     _ = try SafetensorsReader(path: weightsFile.path, skipVision: false, stripLanguagePrefix: false)
                 } catch {
@@ -222,6 +231,12 @@ public final class AdapterDownloads {
                 }
             }
         }
+    }
+
+    private func verify(_ file: URL, sha256: String) async throws {
+        // Weights are over 100 MB, so hash them off the main actor.
+        let digest = try await Task.detached(priority: .userInitiated) { try CheckpointTransfer.digest(file) }.value
+        guard digest == sha256 else { throw AdapterError.verificationFailed(file.lastPathComponent) }
     }
 
     public func cancelDownload() {

@@ -1,4 +1,5 @@
 import ChatporteurCore
+import CryptoKit
 import Foundation
 import Synchronization
 import XCTest
@@ -70,6 +71,11 @@ final class AdapterManagerTests: XCTestCase {
         return data
     }
 
+    /// An adapter without a pin, as the user adds them, so a test can make up its files.
+    private func unpinned(_ name: String) -> LoRAAdapterDescriptor {
+        LoRAAdapterDescriptor(id: name, name: name, tagline: "", model: .nano, repoID: "owner/\(name)")
+    }
+
     func testAdapterDownloadValidationAndFallback() async throws {
         let validWeights = try makeValidSafetensors()
         let downloads = makeDownloads()
@@ -80,35 +86,35 @@ final class AdapterManagerTests: XCTestCase {
             if req.url!.lastPathComponent == "adapter_model.safetensors" { return .http(200, validWeights) }
             return .http(404, Data())
         }
-        let breadchonk = LoRACatalog.builtIn.first { $0.id == "breadchonk-nano" }!
+        let complete = unpinned("complete")
         var installedCalled = false
-        downloads.download(breadchonk) { installedCalled = true }
+        downloads.download(complete) { installedCalled = true }
         for _ in 0..<400 where downloads.activeDownloadID != nil { try await Task.sleep(for: .milliseconds(5)) }
         XCTAssertTrue(installedCalled)
-        XCTAssertTrue(downloads.isInstalled(breadchonk))
-        XCTAssertNil(downloads.errors[breadchonk.id])
+        XCTAssertTrue(downloads.isInstalled(complete))
+        XCTAssertNil(downloads.errors[complete.id])
 
         // 2. Fallback to adapter_weights.safetensors when adapter_model.safetensors is 404
         AdapterMockProtocol.handler = { req in
             if req.url!.lastPathComponent == "adapter_weights.safetensors" { return .http(200, validWeights) }
             return .http(404, Data())
         }
-        let medical = LoRACatalog.builtIn.first { $0.id == "insight-medical-nano" }!
-        downloads.download(medical)
+        let otherName = unpinned("other-file-name")
+        downloads.download(otherName)
         for _ in 0..<400 where downloads.activeDownloadID != nil { try await Task.sleep(for: .milliseconds(5)) }
-        XCTAssertTrue(downloads.isInstalled(medical))
+        XCTAssertTrue(downloads.isInstalled(otherName))
 
         // 3. Invalid HTML/corrupt weights rejected and not published
         AdapterMockProtocol.handler = { _ in .http(200, Data("<html>not safetensors</html>".utf8)) }
-        let zh = LoRACatalog.builtIn.first { $0.id == "zh-tw-nano" }!
-        downloads.download(zh)
+        let corrupt = unpinned("corrupt")
+        downloads.download(corrupt)
         for _ in 0..<400 where downloads.activeDownloadID != nil { try await Task.sleep(for: .milliseconds(5)) }
-        XCTAssertFalse(downloads.isInstalled(zh))
-        XCTAssertNotNil(downloads.errors[zh.id])
+        XCTAssertFalse(downloads.isInstalled(corrupt))
+        XCTAssertNotNil(downloads.errors[corrupt.id])
 
         // 4. Delete removes installed folder
-        downloads.delete(breadchonk)
-        XCTAssertFalse(downloads.isInstalled(breadchonk))
+        downloads.delete(complete)
+        XCTAssertFalse(downloads.isInstalled(complete))
 
         // 5. Repo ID validation blocks traversal
         XCTAssertThrowsError(try AdapterDownloads.validateRepoID("../evil/repo"))
@@ -116,9 +122,66 @@ final class AdapterManagerTests: XCTestCase {
         XCTAssertEqual(try AdapterDownloads.validateRepoID("owner/my-lora"), "owner/my-lora")
     }
 
+    func testCatalogAdaptersArePinned() throws {
+        for adapter in LoRACatalog.builtIn {
+            let pin = try XCTUnwrap(adapter.pin, adapter.id)
+            XCTAssertNotNil(pin.revision.wholeMatch(of: /[0-9a-f]{40}/), adapter.id)
+            XCTAssertNotNil(pin.config.wholeMatch(of: /[0-9a-f]{64}/), adapter.id)
+            XCTAssertNotNil(pin.weights.wholeMatch(of: /[0-9a-f]{64}/), adapter.id)
+        }
+    }
+
+    func testPinnedAdapterInstallsOnlyTheFilesItWasPinnedTo() async throws {
+        func sha256(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
+        let weights = try makeValidSafetensors(), config = Data(#"{"r":16,"lora_alpha":32}"#.utf8)
+        // Files the author could have uploaded since: just as valid, but not what was pinned.
+        let otherConfig = Data(#"{"r":16,"lora_alpha":64}"#.utf8)
+        var otherWeights = weights
+        otherWeights[otherWeights.count - 1] ^= 1
+        XCTAssertEqual(otherWeights.count, weights.count)
+
+        let revision = String(repeating: "1a", count: 20)
+        var adapter = unpinned("pinned")
+        adapter.subpath = "lora"
+        adapter.pin = AdapterPin(revision: revision, config: sha256(config), weights: sha256(weights))
+        let downloads = makeDownloads()
+        let paths = Mutex<[String]>([])
+        func download(config: Data?, weights: Data) async throws {
+            AdapterMockProtocol.handler = { request in
+                let url = request.url!
+                paths.withLock { $0.append(url.path) }
+                switch url.lastPathComponent {
+                case "adapter_config.json": return config.map { .http(200, $0) } ?? .http(404, Data())
+                case "adapter_model.safetensors": return .http(200, weights)
+                default: return .http(404, Data())
+                }
+            }
+            downloads.download(adapter)
+            for _ in 0..<400 where downloads.activeDownloadID != nil { try await Task.sleep(for: .milliseconds(5)) }
+        }
+
+        for (what, config, weights) in [("other weights", config, otherWeights), ("other config", otherConfig, weights),
+                                        ("no config", nil, weights)] as [(String, Data?, Data)] {
+            try await download(config: config, weights: weights)
+            XCTAssertNotNil(downloads.errors[adapter.id], what)
+            XCTAssertFalse(downloads.isInstalled(adapter), what)
+        }
+        try await download(config: config, weights: weights)
+        XCTAssertNil(downloads.errors[adapter.id])
+        XCTAssertTrue(downloads.isInstalled(adapter))
+        XCTAssertEqual(Set(paths.withLock { $0 }.map { ($0 as NSString).deletingLastPathComponent }),
+                       ["/owner/pinned/resolve/\(revision)/lora"])
+
+        // A changed download leaves the installed copy alone.
+        try await download(config: config, weights: otherWeights)
+        XCTAssertNotNil(downloads.errors[adapter.id])
+        let installed = try XCTUnwrap(downloads.installedURL(for: adapter)).appendingPathComponent("adapter_model.safetensors")
+        XCTAssertEqual(try Data(contentsOf: installed), weights)
+    }
+
     func testDownloadProgressAndCancellation() async throws {
         let downloads = makeDownloads()
-        let adapter = LoRACatalog.builtIn[0]
+        let adapter = unpinned("slow")
         let chunk = Data(repeating: 1, count: 256 * 1024)
         AdapterMockProtocol.handler = { req in
             if req.url!.pathExtension == "json" { return .http(404, Data()) }
@@ -142,7 +205,7 @@ final class AdapterManagerTests: XCTestCase {
         let app = ScriptedApp(adapters: downloads)
         defer { app.close() }
         try await app.load()
-        let adapter = try XCTUnwrap(LoRACatalog.builtIn(for: .nano).first)
+        let adapter = try downloads.addCustomHuggingFace(repoID: "owner/flaky", model: .nano, autoDownload: false)
         let validWeights = try makeValidSafetensors()
         let attempts = Mutex(0)
         AdapterMockProtocol.handler = { req in

@@ -53,6 +53,15 @@ public enum TabbyCostume: String, Codable, CaseIterable, Sendable, Identifiable 
     }
 }
 
+/// The version of a catalog adapter that the app installs. Later uploads by its author reach users only through a new pin.
+public struct AdapterPin: Codable, Sendable, Equatable {
+    /// Commit of the Hugging Face repository.
+    public let revision: String
+    /// SHA-256 of `adapter_config.json` and `adapter_model.safetensors` in that commit.
+    public let config: String
+    public let weights: String
+}
+
 /// Metadata for a built-in catalog LoRA adapter, custom Hugging Face repo, or locally imported folder.
 public struct LoRAAdapterDescriptor: Codable, Sendable, Equatable, Identifiable {
     public var id: String
@@ -67,11 +76,13 @@ public struct LoRAAdapterDescriptor: Codable, Sendable, Equatable, Identifiable 
     public var isBuiltIn: Bool
     /// Set for adapters imported directly from a local folder (never deleted from disk by Chatporteur).
     public var localPath: String?
+    /// Nil for adapters the user added, which come from the current version of their repository.
+    public var pin: AdapterPin?
 
     public init(id: String, name: String, tagline: String, model: ChatModel,
                 repoID: String, subpath: String? = nil, costume: TabbyCostume = .bandana,
                 approxSizeMB: Int = 0, isFeatured: Bool = false, isBuiltIn: Bool = false,
-                localPath: String? = nil) {
+                localPath: String? = nil, pin: AdapterPin? = nil) {
         self.id = id
         self.name = name
         self.tagline = tagline
@@ -83,6 +94,7 @@ public struct LoRAAdapterDescriptor: Codable, Sendable, Equatable, Identifiable 
         self.isFeatured = isFeatured
         self.isBuiltIn = isBuiltIn
         self.localPath = localPath
+        self.pin = pin
     }
 
     public var repositoryURL: URL? {
@@ -99,19 +111,23 @@ public struct LoRAAdapterDescriptor: Codable, Sendable, Equatable, Identifiable 
     }
 }
 
-/// Curated public PEFT LoRA adapters for Mistral 5 Nano and Flash.
+/// Curated public PEFT LoRA adapters for Mistral 5 Nano and Flash, each pinned to one version. Digests of weights come from
+/// the Hugging Face model API. The small config files are hashed from the same revision.
 public enum LoRACatalog {
     public static let builtIn: [LoRAAdapterDescriptor] = [
         LoRAAdapterDescriptor(
             id: "breadchonk-nano",
             name: "Breadchonk Reasoning",
-            tagline: "RLVR reasoning boost on Nano's 8 global attention layers",
+            tagline: "Reasoning fine-tune of global attention and shared experts",
             model: .nano,
             repoID: "chleba/breadchonk-nano-95b-lora",
             costume: .wizard,
             approxSizeMB: 73,
             isFeatured: true,
-            isBuiltIn: true
+            isBuiltIn: true,
+            pin: AdapterPin(revision: "52d2f953f354c24a96113b4e8ceb94d858b9a528",
+                            config: "a183e29aabcaae11bffa54a416ec538ac68aae7d8d78ee24e7ff0be235c028da",
+                            weights: "cb2fe7ca44774b4aba71d10d1e644e0b36163ff73033d86bd5ef6c3808ca6a7c")
         ),
         LoRAAdapterDescriptor(
             id: "insight-medical-nano",
@@ -121,17 +137,10 @@ public enum LoRACatalog {
             repoID: "kantesti/insight-2-95b",
             costume: .nurse,
             approxSizeMB: 74,
-            isBuiltIn: true
-        ),
-        LoRAAdapterDescriptor(
-            id: "zh-tw-nano",
-            name: "Traditional Chinese (zh-TW)",
-            tagline: "Traditional Chinese (Taiwan) phrasing and reasoning",
-            model: .nano,
-            repoID: "ZaoSeqTech/NemoChonk-Nano-95B-A7B-Preview-zh-TW-LoRA",
-            costume: .scholar,
-            approxSizeMB: 236,
-            isBuiltIn: true
+            isBuiltIn: true,
+            pin: AdapterPin(revision: "4c9153c9ecdcfc271c00707596d14d252f06a5ff",
+                            config: "d3fc836423a4cb107214bc236d3a721ec3865b5f1c9b54d65606bc05456bf625",
+                            weights: "c10eba21ca5e28f699904d6414b89e59be843b16dfa24caae09bc86d872558ad")
         ),
         LoRAAdapterDescriptor(
             id: "uncensored-nano",
@@ -142,7 +151,10 @@ public enum LoRACatalog {
             subpath: "lora",
             costume: .shades,
             approxSizeMB: 147,
-            isBuiltIn: true
+            isBuiltIn: true,
+            pin: AdapterPin(revision: "6a7173d26acc2840eaf01b717ba646338c8257c7",
+                            config: "e13fa3e372561f4835b55ec8dcf3bb99eec3db648d763256ba8ac1a7b3f7f487",
+                            weights: "15ce9e2507e3cf906e88ea9ee9f71bb9df356532b169afd8f0c7dcc4681a3102")
         ),
         LoRAAdapterDescriptor(
             id: "insight-medical-flash",
@@ -152,7 +164,10 @@ public enum LoRACatalog {
             repoID: "kantesti/insight-2-422b",
             costume: .nurse,
             approxSizeMB: 167,
-            isBuiltIn: true
+            isBuiltIn: true,
+            pin: AdapterPin(revision: "303e907e06b05b848afb8eeb7abf99b9dcd8854f",
+                            config: "f47a1e3c3d6ec95852b27fe1774a9265b96a051a276c8b881e784cddcde486cb",
+                            weights: "3521e5f677e3f5306389931dda79d1758b4f3bc469d67283e96563f8e99caa62")
         ),
     ]
 
