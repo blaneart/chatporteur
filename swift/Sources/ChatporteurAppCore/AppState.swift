@@ -1382,6 +1382,9 @@ public final class AppState {
 
     // MARK: Embedded Local API Server (shares the loaded MistralEngine)
 
+    /// Closing the last window quits the app, unless API clients may still need it.
+    public var quitsWithLastWindow: Bool { !apiServerEnabled }
+
     private func syncLiveAPIOptions() {
         liveAPIOptions.update(optimizations: optimizations, speculative: speculativeEnabled,
                               effort: reasoningEffort.core, maxTokens: maxTokens,

@@ -26,7 +26,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    /// While the API server is enabled the app stays in the Dock, where a click opens the window again.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { state.quitsWithLastWindow }
 
     func applicationWillTerminate(_ notification: Notification) {
         state.shutdown()

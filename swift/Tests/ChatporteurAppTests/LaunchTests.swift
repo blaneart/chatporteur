@@ -85,6 +85,16 @@ final class LaunchTests: XCTestCase {
         XCTAssertEqual(created.count, 0)
     }
 
+    func testClosingTheWindowQuitsOnlyWithoutTheAPIServer() {
+        let s = launch()
+        XCTAssertTrue(s.quitsWithLastWindow)
+        s.apiServerEnabled = true
+        XCTAssertFalse(s.quitsWithLastWindow)
+        XCTAssertFalse(launch().quitsWithLastWindow, "also after a restart")
+        s.apiServerEnabled = false
+        XCTAssertTrue(s.quitsWithLastWindow)
+    }
+
     func testLaunchAfterACrashDuringTheLoadWaitsForTheUser() async throws {
         launch().modelPath = checkpoint.path
         defaults.set(true, forKey: "autoLoad.running")   // left behind by a process that died
