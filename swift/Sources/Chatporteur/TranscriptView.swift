@@ -46,6 +46,13 @@ struct TranscriptView: View {
                 } action: { _, bottom in
                     atBottom = bottom
                 }
+                // The error banner and a growing composer take their space from the transcript.
+                // `scrollTo(edge:)` does nothing here, because the position already is that edge.
+                .onScrollGeometryChange(for: CGSize.self) { g in
+                    CGSize(width: g.contentSize.height, height: g.containerSize.height)
+                } action: { old, new in
+                    if follow, old.height != new.height { position.scrollTo(y: max(0, new.width - new.height)) }
+                }
                 .onScrollPhaseChange { old, new in
                     if new == .interacting { follow = false }
                     if new == .idle, old != .idle { follow = atBottom }
@@ -622,13 +629,9 @@ struct MarkdownTableView: View {
     var body: some View {
         let widths = MarkdownTable.columnWidths(natural: naturalWidths, available: Double(available)).map { CGFloat($0) }
         let total = widths.reduce(0, +)
-        Group {
-            if total > available + 0.5 {
-                ScrollView(.horizontal) { grid(widths, total) }
-            } else {
-                grid(widths, total)
-            }
-        }
+        // Also when everything fits: a scroll view takes the width it is given, so the table can't stretch the message.
+        ScrollView(.horizontal) { grid(widths, total) }
+        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
         .frame(maxWidth: .infinity, alignment: .leading)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { available = $0 }
     }
