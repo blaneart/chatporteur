@@ -397,6 +397,7 @@ final class VisionTests: XCTestCase {
 
         var eo = EngineOptions()
         eo.maxContext = 512
+        eo.prefillChunkRows = 32
         let engine = try MistralEngine(config: cfg, weights: store, options: eo, context: ctx)
         XCTAssertTrue(engine.supportsVision)
 

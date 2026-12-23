@@ -60,6 +60,13 @@ greedy outputs:
   wired in [WeightStore.swift](../swift/Sources/ChatporteurCore/Model/WeightStore.swift))
   using 1.5 KB of threadgroup memory and zero threadgroup barriers in the
   K-loop, preserving strict IEEE FP32 accumulation.
+- **Long prompt chunks (resident experts).** A prompt is read 256 tokens at a
+  time, in whole blocks of 32. The longer the chunk, the more of its tokens share
+  an expert: the GPU sorts the chunk's expert slots, cuts them into tiles of up
+  to 24 and decodes an expert's weights once per tile (`affine2_w1_tiles`,
+  `affine2_w2_tiles`). These kernels always add in the same order, so a
+  256-token chunk leaves exactly the bits that eight 32-token chunks leave.
+  `EngineOptions.prefillChunkRows` sets the size. Verify blocks stay at 32 rows.
 
 ## One speculative round
 

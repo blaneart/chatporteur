@@ -6452,10 +6452,10 @@ kernel void mqa_sdpa_splitk_reduce(device const float* part_o [[buffer(0)]],
     out[ulong(tq) * p.out_stride + ulong(h) * 256u + tid] = (L > 0.0f) ? (acc / L) : 0.0f;
 }
 
-// ---- 11c. Metal 3 simdgroup_matrix Tiled Prefill GEMM (BM=32, BN=32, BK=32) for Q8, Q4, and BF16.
+// ---- 11c. Metal 3 simdgroup_matrix Tiled Prefill GEMM (BM=32, BN=32 or 64, BK=32) for Q8, Q4, and BF16.
 //      Reads dense projection weights ONCE per 32 prefill tokens instead of 8x (M=4 QMV).
-//      4 simdgroups (128 threads), 9.2 KB TG memory -> high occupancy, exact FP32 accumulation.
-//      Grid: threadgroups ((out_dim + 31) / 32, (rows + 31) / 32, 1), threads (128, 1, 1).
+//      4 simdgroups (128 threads), 9.2 KB (BF16) or 13.3 KB TG memory, exact FP32 accumulation.
+//      BF16 grid: threadgroups ((out_dim + 31) / 32, (rows + 31) / 32, 1), threads (128, 1, 1).
 
 // QMMParams declared above in section 6.
 
@@ -6517,120 +6517,97 @@ inline void mf_qmm_stage_x_32x32(device const float* x, threadgroup float* x_sh,
     }
 }
 
-kernel void affine_qmm_q8_sg(device const float* x [[buffer(0)]],
-                             device const uint* weight [[buffer(1)]],
-                             device const bfloat* scales [[buffer(2)]],
-                             device const bfloat* biases [[buffer(3)]],
-                             device float* out [[buffer(4)]],
-                             constant QMMParams& p [[buffer(5)]],
-                             uint tid [[thread_index_in_threadgroup]],
-                             uint2 tgp [[threadgroup_position_in_grid]]) {
-    constexpr uint STRIDE = 36;
-    const uint n0 = tgp.x * 32u;
-    const uint m0 = tgp.y * 32u;
+// Q8 / Q4 use 64 output columns: rows staged once serve twice the columns, with half the barriers per product.
+// Grid: threadgroups ((out_dim + 63) / 64, (rows + 31) / 32, 1), threads (128, 1, 1).
+template <uint BITS>
+inline void affine_qmm_32x64(device const float* x, device const uint* weight, device const bfloat* scales,
+                            device const bfloat* biases, device float* out, constant QMMParams& p,
+                            threadgroup float* x_sh, threadgroup float* w_sh, uint tid, uint2 tgp) {
+    constexpr uint XS = 36, WS = 68;
+    const uint n0 = tgp.x * 64u, m0 = tgp.y * 32u;
     if (n0 >= p.out_dim || m0 >= p.rows) return;
-
-    const uint sg = tid >> 5;
-    const uint lane = tid & 31u;
+    const uint sg = tid >> 5, lane = tid & 31u;
     const uint n_grp = p.in_dim >> 6;
-    const device uchar4* wb = (const device uchar4*)weight;
-    const uint row_u4 = p.in_dim >> 2;
-
-    threadgroup float x_sh[32 * STRIDE];
-    threadgroup float w_sh[32 * STRIDE];
-
-    simdgroup_matrix<float, 8, 8> c_tiles[4];
-    for (uint i = 0; i < 4u; ++i) c_tiles[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-
-    const uint wn = tid >> 2;          // 0..31 (4 threads per output row)
-    const uint wsub = tid & 3u;        // 0..3  (8 elements per thread)
+    const uint row_u32 = p.in_dim * BITS / 32u;
+    const uint sg_m = 8u * (sg >> 1), sg_n = 32u * (sg & 1u);
+    const uint wn = tid >> 1, k16 = (tid & 1u) * 16u;   // 2 threads per output column, 16 weights each
     const uint wrow = n0 + wn;
-    const bool wvalid = wrow < p.out_dim;
+    const bool w_ok = wrow < p.out_dim;
+    const device uint* wr = weight + (w_ok ? ulong(wrow) * row_u32 + k16 * BITS / 32u : 0ul);
+    const device bfloat* sp = scales + (w_ok ? ulong(wrow) * n_grp : 0ul);
+    const device bfloat* bp = biases + (w_ok ? ulong(wrow) * n_grp : 0ul);
+
+    simdgroup_matrix<float, 8, 8> C[2][4];
+    #pragma unroll
+    for (uint i = 0; i < 2u; ++i)
+        #pragma unroll
+        for (uint j = 0; j < 4u; ++j) C[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
     for (uint k0 = 0; k0 < p.in_dim; k0 += 32u) {
         mf_qmm_stage_x_32x32(x, x_sh, p, m0, k0, tid);
-        const uint k8 = wsub * 8u;
-        if (wvalid) {
-            const uint g = k0 >> 6;
-            const float sc = float(scales[ulong(wrow) * n_grp + g]);
-            const float bi = float(biases[ulong(wrow) * n_grp + g]);
-            const ulong woff = ulong(wrow) * row_u4 + ((k0 + k8) >> 2);
-            const float4 v0 = fma(sc, float4(wb[woff]), bi);
-            const float4 v1 = fma(sc, float4(wb[woff + 1u]), bi);
-            w_sh[(k8 + 0u) * STRIDE + wn] = v0.x;
-            w_sh[(k8 + 1u) * STRIDE + wn] = v0.y;
-            w_sh[(k8 + 2u) * STRIDE + wn] = v0.z;
-            w_sh[(k8 + 3u) * STRIDE + wn] = v0.w;
-            w_sh[(k8 + 4u) * STRIDE + wn] = v1.x;
-            w_sh[(k8 + 5u) * STRIDE + wn] = v1.y;
-            w_sh[(k8 + 6u) * STRIDE + wn] = v1.z;
-            w_sh[(k8 + 7u) * STRIDE + wn] = v1.w;
-        } else {
-            for (uint j = 0; j < 8u; ++j) w_sh[(k8 + j) * STRIDE + wn] = 0.0f;
+        const float sc = float(sp[k0 >> 6]), bi = float(bp[k0 >> 6]);
+        const device uint* wp = wr + k0 * BITS / 32u;
+        #pragma unroll
+        for (uint g = 0; g < 4u; ++g) {
+            float4 v;
+            if (BITS == 8u) {
+                v = float4(as_type<uchar4>(wp[g]));
+            } else {
+                const uint q = wp[g >> 1] >> (16u * (g & 1u));
+                v = float4(uint4(q, q >> 4, q >> 8, q >> 12) & 15u);
+            }
+            v = fma(sc, v, bi);
+            #pragma unroll
+            for (uint i = 0; i < 4u; ++i) w_sh[(k16 + g * 4u + i) * WS + wn] = v[i];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        mf_qmm_mma_32x32(x_sh, w_sh, c_tiles, sg);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    mf_qmm_store_32x32(c_tiles, out, p, m0, n0, sg, lane);
-}
-
-kernel void affine_qmm_q4_sg(device const float* x [[buffer(0)]],
-                             device const uint* weight [[buffer(1)]],
-                             device const bfloat* scales [[buffer(2)]],
-                             device const bfloat* biases [[buffer(3)]],
-                             device float* out [[buffer(4)]],
-                             constant QMMParams& p [[buffer(5)]],
-                             uint tid [[thread_index_in_threadgroup]],
-                             uint2 tgp [[threadgroup_position_in_grid]]) {
-    constexpr uint STRIDE = 36;
-    const uint n0 = tgp.x * 32u;
-    const uint m0 = tgp.y * 32u;
-    if (n0 >= p.out_dim || m0 >= p.rows) return;
-
-    const uint sg = tid >> 5;
-    const uint lane = tid & 31u;
-    const uint n_grp = p.in_dim >> 6;
-    const uint row_u32 = p.in_dim >> 3;
-
-    threadgroup float x_sh[32 * STRIDE];
-    threadgroup float w_sh[32 * STRIDE];
-
-    simdgroup_matrix<float, 8, 8> c_tiles[4];
-    for (uint i = 0; i < 4u; ++i) c_tiles[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-
-    const uint wn = tid >> 2;
-    const uint wsub = tid & 3u;
-    const uint wrow = n0 + wn;
-    const bool wvalid = wrow < p.out_dim;
-
-    for (uint k0 = 0; k0 < p.in_dim; k0 += 32u) {
-        mf_qmm_stage_x_32x32(x, x_sh, p, m0, k0, tid);
-        const uint k8 = wsub * 8u;
-        if (wvalid) {
-            const uint g = k0 >> 6;
-            const float sc = float(scales[ulong(wrow) * n_grp + g]);
-            const float bi = float(biases[ulong(wrow) * n_grp + g]);
-            const uint word = weight[ulong(wrow) * row_u32 + ((k0 + k8) >> 3)];
-            w_sh[(k8 + 0u) * STRIDE + wn] = fma(sc, float((word >>  0u) & 15u), bi);
-            w_sh[(k8 + 1u) * STRIDE + wn] = fma(sc, float((word >>  4u) & 15u), bi);
-            w_sh[(k8 + 2u) * STRIDE + wn] = fma(sc, float((word >>  8u) & 15u), bi);
-            w_sh[(k8 + 3u) * STRIDE + wn] = fma(sc, float((word >> 12u) & 15u), bi);
-            w_sh[(k8 + 4u) * STRIDE + wn] = fma(sc, float((word >> 16u) & 15u), bi);
-            w_sh[(k8 + 5u) * STRIDE + wn] = fma(sc, float((word >> 20u) & 15u), bi);
-            w_sh[(k8 + 6u) * STRIDE + wn] = fma(sc, float((word >> 24u) & 15u), bi);
-            w_sh[(k8 + 7u) * STRIDE + wn] = fma(sc, float((word >> 28u) & 15u), bi);
-        } else {
-            for (uint j = 0; j < 8u; ++j) w_sh[(k8 + j) * STRIDE + wn] = 0.0f;
+        #pragma unroll
+        for (uint kk = 0; kk < 32u; kk += 8u) {
+            simdgroup_matrix<float, 8, 8> a0, a1;
+            simdgroup_load(a0, x_sh + sg_m * XS + kk, XS);
+            simdgroup_load(a1, x_sh + (sg_m + 16u) * XS + kk, XS);
+            #pragma unroll
+            for (uint j = 0; j < 4u; ++j) {
+                simdgroup_matrix<float, 8, 8> b;
+                simdgroup_load(b, w_sh + kk * WS + sg_n + j * 8u, WS);
+                simdgroup_multiply_accumulate(C[0][j], a0, b, C[0][j]);
+                simdgroup_multiply_accumulate(C[1][j], a1, b, C[1][j]);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        mf_qmm_mma_32x32(x_sh, w_sh, c_tiles, sg);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const uint qid = lane >> 2;
+    const uint fm = (qid & 4u) + ((lane >> 1) & 3u);
+    const uint fn = ((qid & 2u) << 1) + ((lane & 1u) << 1);
+    #pragma unroll
+    for (uint i = 0; i < 2u; ++i) {
+        const uint r = m0 + sg_m + i * 16u + fm;
+        if (r >= p.rows) continue;
+        device float* o = out + ulong(r) * p.out_stride;
+        #pragma unroll
+        for (uint j = 0; j < 8u; ++j) {
+            const uint c = n0 + sg_n + (j >> 1) * 8u + fn + (j & 1u);
+            const float v = C[i][j >> 1].thread_elements()[j & 1u];
+            if (c < p.out_dim) o[c] = p.accumulate != 0u ? o[c] + v : v;
+        }
+    }
+}
+
+#define MF_AFFINE_QMM_KERNEL(NAME, BITS)                                                         \
+    kernel void NAME(device const float* x [[buffer(0)]],                                        \
+                     device const uint* weight [[buffer(1)]],                                    \
+                     device const bfloat* scales [[buffer(2)]],                                  \
+                     device const bfloat* biases [[buffer(3)]],                                  \
+                     device float* out [[buffer(4)]],                                            \
+                     constant QMMParams& p [[buffer(5)]],                                        \
+                     uint tid [[thread_index_in_threadgroup]],                                   \
+                     uint2 tgp [[threadgroup_position_in_grid]]) {                               \
+        threadgroup float x_sh[32 * 36], w_sh[32 * 68];                                          \
+        affine_qmm_32x64<BITS>(x, weight, scales, biases, out, p, x_sh, w_sh, tid, tgp);         \
     }
 
-    mf_qmm_store_32x32(c_tiles, out, p, m0, n0, sg, lane);
-}
+MF_AFFINE_QMM_KERNEL(affine_qmm_q8_sg, 8)
+MF_AFFINE_QMM_KERNEL(affine_qmm_q4_sg, 4)
 
 kernel void dense_qmm_bf16_sg(device const float* x [[buffer(0)]],
                               device const bfloat* weight [[buffer(1)]],
@@ -6682,6 +6659,175 @@ kernel void dense_qmm_bf16_sg(device const float* x [[buffer(0)]],
 
     mf_qmm_store_32x32(c_tiles, out, p, m0, n0, sg, lane);
 }
+
+// ---- 11c2. Routed experts for prompt chunks. The more tokens a chunk has, the more of them share an expert, so the slots are
+//      sorted by expert and cut into tiles of up to 24, and an expert's weights are decoded once per tile. The GPU sizes
+//      the dispatches itself: no empty threadgroups for unused slots, and no limit on the number of slots.
+//      One kernel serves every tile size and always adds in the same order, so a slot's result doesn't depend, even in
+//      the last bit, on how many other tokens of the chunk use its expert. (`affine2_w1_fast_f32_sg` is faster for one or
+//      two slots per expert but adds those in another order.)
+
+struct MoETileParams {
+    uint n_slots;
+    uint n_experts;   // <= 1024
+    uint w1_groups;   // threadgroups per tile
+    uint w2_groups;
+};
+
+constant uint MF_TILE_SLOTS = 24u;
+
+inline float mf_clamped_relu2(float v, float lim) {
+    const float z = v > 0.0f ? lim * tanh(v / lim) : 0.0f;
+    return z * z;
+}
+
+// tiles: {expert, first index into slots, count, 0}. args: indirect dispatches {groups, tiles, 1, 0} for W1 and W2.
+// Skips scores of 0 and negative indices. The order of slots within an expert varies and has no effect on their results.
+// Grid: one threadgroup of 256.
+kernel void moe_expert_tiles(device const int* indices [[buffer(0)]],
+                             device const float* scores [[buffer(1)]],
+                             device uint* args [[buffer(2)]],
+                             device uint4* tiles [[buffer(3)]],
+                             device uint* slots [[buffer(4)]],
+                             constant MoETileParams& p [[buffer(5)]],
+                             uint tid [[thread_index_in_threadgroup]],
+                             uint tg_size [[threads_per_threadgroup]]) {
+    threadgroup atomic_uint next[1024];
+    for (uint e = tid; e < p.n_experts; e += tg_size) atomic_store_explicit(&next[e], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = tid; s < p.n_slots; s += tg_size) {
+        if (scores[s] != 0.0f && uint(indices[s]) < p.n_experts)
+            atomic_fetch_add_explicit(&next[indices[s]], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint first = 0u, n = 0u;
+        for (uint e = 0; e < p.n_experts; ++e) {
+            const uint count = atomic_load_explicit(&next[e], memory_order_relaxed);
+            atomic_store_explicit(&next[e], first, memory_order_relaxed);
+            for (uint i = 0; i < count; i += MF_TILE_SLOTS) tiles[n++] = uint4(e, first + i, min(MF_TILE_SLOTS, count - i), 0u);
+            first += count;
+        }
+        args[0] = p.w1_groups; args[1] = n; args[2] = 1u; args[3] = 0u;
+        args[4] = p.w2_groups; args[5] = n; args[6] = 1u; args[7] = 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = tid; s < p.n_slots; s += tg_size) {
+        if (scores[s] != 0.0f && uint(indices[s]) < p.n_experts)
+            slots[atomic_fetch_add_explicit(&next[indices[s]], 1u, memory_order_relaxed)] = s;
+    }
+}
+
+// 16 output rows x up to 8 * MT slots in one SIMD group: C = W @ X^T in 8x8 tiles, 128 inputs per step.
+// Lane (fm, fn) holds W[row0 + fm, k + 16 fn ..] and X[slot fn, k + 16 fm ..], as in `affine2_w1_fast_f32_sg`.
+template <bool W1, uint MT>
+inline void affine2_tile_mma(device const float* x, device const uint* we, device const bfloat* se,
+                             device const bfloat* be, device const uint* slots, uint count, device float* out,
+                             constant MoEFastParams& p, uint lane, uint row0) {
+    const uint qid = lane >> 2;
+    const uint fm = (qid & 4u) + ((lane >> 1) & 3u);
+    const uint fn = ((qid & 2u) << 1) + ((lane & 1u) << 1);
+    const uint n_u32 = p.in_dim >> 4, n_grp = p.in_dim >> 6;
+    const uint row[2] = { row0 + fm, row0 + 8u + fm };
+    const bool row_ok[2] = { row[0] < p.out_dim, row[1] < p.out_dim };
+
+    uint slot[MT][2];
+    uint src[MT][2];
+    bool ok[MT][2];
+    simdgroup_matrix<float, 8, 8> C[MT][2];
+    #pragma unroll
+    for (uint m = 0; m < MT; ++m) {
+        #pragma unroll
+        for (uint j = 0; j < 2u; ++j) {
+            ok[m][j] = m * 8u + fn + j < count;
+            slot[m][j] = slots[ok[m][j] ? m * 8u + fn + j : 0u];
+            src[m][j] = (W1 ? slot[m][j] / p.top_k : slot[m][j]) * p.in_dim + 16u * fm;
+            C[m][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+    for (uint k = 0; k < p.in_dim; k += 128u) {
+        const bool x_ok = k + 16u * fm < p.in_dim;
+        const uint kw = k + 16u * fn;
+        uint lo[2], hi[2];
+        float sc[2], bi[2];
+        #pragma unroll
+        for (uint t = 0; t < 2u; ++t) {
+            const bool w_ok = row_ok[t] && kw < p.in_dim;
+            const device uint* wp = we + ulong(w_ok ? row[t] * n_u32 + (kw >> 4) : 0u);
+            const uint g = w_ok ? row[t] * n_grp + (kw >> 6) : 0u;
+            lo[t] = wp[0]; hi[t] = wp[1];
+            sc[t] = w_ok ? float(se[g]) : 0.0f;
+            bi[t] = w_ok ? float(be[g]) : 0.0f;
+        }
+        #pragma unroll
+        for (uint g = 0; g < 4u; ++g) {
+            float4 xv[MT][2];
+            #pragma unroll
+            for (uint m = 0; m < MT; ++m) {
+                #pragma unroll
+                for (uint j = 0; j < 2u; ++j)
+                    xv[m][j] = (ok[m][j] && x_ok) ? *(const device float4*)(x + src[m][j] + k + 4u * g) : float4(0.0f);
+            }
+            #pragma unroll
+            for (uint i = 0; i < 4u; ++i) {
+                const uint sh = 8u * g + 2u * i;
+                #pragma unroll
+                for (uint t = 0; t < 2u; ++t) {
+                    const float2 w = fma(float2(float((lo[t] >> sh) & 3u), float((hi[t] >> sh) & 3u)), sc[t], bi[t]);
+                    #pragma unroll
+                    for (uint m = 0; m < MT; ++m) mf_mma_f32(C[m][t], w, float2(xv[m][0][i], xv[m][1][i]));
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (uint m = 0; m < MT; ++m) {
+        #pragma unroll
+        for (uint j = 0; j < 2u; ++j) {
+            if (!ok[m][j]) continue;
+            device float* o = out + ulong(slot[m][j]) * p.out_dim;
+            #pragma unroll
+            for (uint t = 0; t < 2u; ++t) {
+                float v = C[m][t].thread_elements()[j];
+                if (W1) v = mf_clamped_relu2(v, p.limit);
+                if (row_ok[t]) o[row[t]] = v;
+            }
+        }
+    }
+}
+
+template <bool W1>
+inline void affine2_tile_impl(device const float* x, device const uint* weight, device const bfloat* scales,
+                              device const bfloat* biases, device const uint4* tiles, device const uint* slots,
+                              device float* out, constant MoEFastParams& p, uint lane, uint2 tgp) {
+    const uint4 tile = tiles[tgp.y];
+    const uint row0 = tgp.x * 16u, count = tile.z;
+    const device uint* we = weight + ulong(tile.x) * p.w_stride;
+    const device bfloat* se = scales + ulong(tile.x) * p.s_stride;
+    const device bfloat* be = biases + ulong(tile.x) * p.s_stride;
+    const device uint* s = slots + tile.y;
+    if (count <= 8u) affine2_tile_mma<W1, 1>(x, we, se, be, s, count, out, p, lane, row0);
+    else if (count <= 16u) affine2_tile_mma<W1, 2>(x, we, se, be, s, count, out, p, lane, row0);
+    else affine2_tile_mma<W1, 3>(x, we, se, be, s, count, out, p, lane, row0);
+}
+
+// Indirect grid: (out_dim + 15) / 16 x tiles, 32 threads. Requires in_dim % 64 == 0.
+#define MF_MOE_TILE_KERNEL(NAME, W1)                                                             \
+    kernel void NAME(device const float* x [[buffer(0)]],                                        \
+                     device const uint* weight [[buffer(1)]],                                    \
+                     device const bfloat* scales [[buffer(2)]],                                  \
+                     device const bfloat* biases [[buffer(3)]],                                  \
+                     device const uint4* tiles [[buffer(4)]],                                    \
+                     device const uint* slots [[buffer(5)]],                                     \
+                     device float* out [[buffer(6)]],                                            \
+                     constant MoEFastParams& p [[buffer(7)]],                                    \
+                     uint lane [[thread_index_in_simdgroup]],                                    \
+                     uint2 tgp [[threadgroup_position_in_grid]]) {                               \
+        affine2_tile_impl<W1>(x, weight, scales, biases, tiles, slots, out, p, lane, tgp);       \
+    }
+
+MF_MOE_TILE_KERNEL(affine2_w1_tiles, true)
+MF_MOE_TILE_KERNEL(affine2_w2_tiles, false)
 
 // ---- 11d. Vectorized MXFP4 MoE kernels (oMLX PR #6729: bit-twiddled E2M1 -> half4, uint4 loads,
 //           bank-conflict-free TG-cached x for W1, and 5-simdgroup fused weighted sum for W2).
