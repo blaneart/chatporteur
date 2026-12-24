@@ -116,7 +116,7 @@ func serve(_ dir: String, _ args: [String]) throws {
                       Date().timeIntervalSince(t0), engine.hasMTP ? "on" : "off",
                       engine.supportsVision ? "on" : "off", cfg.usePrefixCache ? "on" : "off",
                       diskNote, eo.maxContext, extraNote, cfg.host, server.boundPort))
-    server.log("  OpenAI:    POST /v1/chat/completions   Anthropic: POST /v1/messages, /v1/messages/count_tokens")
+    server.log("  OpenAI:    POST /v1/chat/completions, /v1/responses   Anthropic: POST /v1/messages, /v1/messages/count_tokens")
     server.runBlocking()
     engine.releaseResources()
 }

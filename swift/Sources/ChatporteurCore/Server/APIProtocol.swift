@@ -1,7 +1,8 @@
 import Foundation
 
 // Wire formats for `chatporteur-swift serve`: OpenAI Chat Completions and Anthropic Messages (Claude Code /
-// OpenCode compatible). Pure Foundation JSON, no networking, so every helper is unit-testable.
+// OpenCode compatible). OpenAI Responses (Codex) is in `ResponsesAPI.swift`. Pure Foundation JSON, no networking, so
+// every helper is unit-testable.
 
 public struct APIRequestError: Error, CustomStringConvertible, Equatable {
     public let message: String
@@ -65,6 +66,13 @@ public struct ParsedChatRequest: Sendable, Equatable {
 
     /// True if any message carries one or more image inputs.
     public var hasImages: Bool { messages.contains(where: \.hasImages) }
+
+    /// Decoding settings every endpoint accepts beyond its own API.
+    mutating func readExtensions(_ j: [String: Any]) {
+        if let mp = JSONText.float(j["min_p"]) { minP = min(max(mp, 0), 1) }
+        if let rp = JSONText.float(j["repetition_penalty"]) { repetitionPenalty = max(1.0, rp) }
+        if let lb = j["loop_breaker"] as? Bool { loopBreaker = lb }
+    }
 
     private var forcedReply: [PromptSegment] { toolChoice.forcedReply(continuing: messages.last?.role == .assistant) }
 
@@ -507,9 +515,7 @@ public enum AnthropicAPI {
                                   maxTokens: try maxTokens(j["max_tokens"], fallback: defaultMaxTokens),
                                   temperature: JSONText.float(j["temperature"]) ?? 0, topP: JSONText.float(j["top_p"]) ?? 1,
                                   reasoningEffort: effort(request: j, fallback: defaultEffort), stream: j["stream"] as? Bool ?? false)
-        if let mp = JSONText.float(j["min_p"]) { r.minP = min(max(mp, 0), 1) }
-        if let rp = JSONText.float(j["repetition_penalty"]) { r.repetitionPenalty = max(1.0, rp) }
-        if let lb = j["loop_breaker"] as? Bool { r.loopBreaker = lb }
+        r.readExtensions(j)
         r.stopSequences = try JSONText.stops(j["stop_sequences"], field: "stop_sequences")
         if let choice {
             r.toolChoice = try choice.validated(tools: tools.all)
@@ -787,9 +793,7 @@ public enum OpenAIAPI {
         var r = ParsedChatRequest(model: j["model"] as? String, messages: out, maxTokens: limit ?? defaultMaxTokens,
                                   temperature: JSONText.float(j["temperature"]) ?? 0, topP: JSONText.float(j["top_p"]) ?? 1,
                                   reasoningEffort: effort, stream: j["stream"] as? Bool ?? false)
-        if let mp = JSONText.float(j["min_p"]) { r.minP = min(max(mp, 0), 1) }
-        if let rp = JSONText.float(j["repetition_penalty"]) { r.repetitionPenalty = max(1.0, rp) }
-        if let lb = j["loop_breaker"] as? Bool { r.loopBreaker = lb }
+        r.readExtensions(j)
         if let s = j["speculative"] as? Bool { r.speculative = s }
         r.stopSequences = try JSONText.stops(j["stop"], field: "stop")
         if let choice = try toolChoice(j["tool_choice"]) {

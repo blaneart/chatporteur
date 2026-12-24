@@ -89,19 +89,68 @@ curl -sS "$base/v1/messages" \
   }'
 ```
 
-The Swift server also implements `POST /v1/messages/count_tokens`. Both chat
+### OpenAI Responses
+
+```bash
+curl -sS "$base/v1/responses" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "nemochonk-nano-oq2e",
+    "instructions": "Answer in one sentence.",
+    "input": "What is a sparse expert?"
+  }'
+```
+
+See [Use Codex](#use-codex) for the client this is mostly for, and
+[Responses requests](#responses-requests) for what it supports.
+
+The Swift server also implements `POST /v1/messages/count_tokens`. All three
 formats support streaming, tool-call messages, and image inputs when vision
 weights are present (included on Nano; optional 3.16 GiB sidecar on Flash via
 `scripts/download_flash_vision.py` — OpenAI `image_url` data URIs or public
-`http(s)` URLs, and Anthropic `image` `base64` or `url` blocks; text-only
-checkpoints without vision weights return HTTP 400 for image requests).
+`http(s)` URLs, the same in Responses `input_image`, and Anthropic `image` `base64`
+or `url` blocks; text-only checkpoints without vision weights return HTTP 400 for image requests).
 Images over 20 MB, 100 megapixels or 32,768 pixels per side are rejected. A
 client decides which tools to run and sends back the results. See the
 [wire formats](../swift/Sources/ChatporteurCore/Server/APIProtocol.swift)
+([Responses](../swift/Sources/ChatporteurCore/Server/ResponsesAPI.swift))
 and [request tests](../swift/Tests/ChatporteurAppTests/ServerProtocolTests.swift)
+([Responses](../swift/Tests/ChatporteurAppTests/ResponsesAPITests.swift))
 for the supported fields.
 
-### Request behavior
+## Use Codex
+
+Codex CLI only speaks the Responses API. Tested with version 0.172.0 and Nano. Add
+this to `~/.codex/config.toml`, with the port shown by the app or CLI:
+
+```toml
+model = "nemochonk-nano-oq2e"
+model_provider = "chatporteur"
+model_context_window = 65536
+model_reasoning_effort = "high"
+web_search = "disabled"
+
+[model_providers.chatporteur]
+name = "Chatporteur"
+base_url = "http://127.0.0.1:8766/v1"
+wire_api = "responses"
+
+[features]
+multi_agent = false
+goals = false
+```
+
+- `model_context_window` should match the server's. Codex otherwise assumes 272,000
+  tokens and doesn't shorten a long conversation in time.
+- The last three settings leave out tools that Nano doesn't need or that can't run
+  here. They make the first prompt shorter. Sub-agents would also wait for each
+  other, since the server answers one request at a time.
+- Codex warns that it has no metadata for this model. You can ignore that.
+
+To keep your usual Codex setup, put the file in another folder and start Codex with
+`CODEX_HOME=/path/to/folder codex`.
+
+## Request behavior
 
 These apply to the local API server.
 
@@ -112,7 +161,7 @@ These apply to the local API server.
   request returns HTTP 400. So does requiring one of Anthropic's own server
   tools, such as `web_search`, which can't run here.
 - **Sampling.** Replies are greedy unless a request sets `temperature` above 0.
-  Both formats also accept `top_p` and `min_p` (0 to 1, off by default; out of
+  All formats also accept `top_p` and `min_p` (0 to 1, off by default; out of
   range values are clamped). They apply in this order: `temperature`, then
   `min_p`, which drops tokens less likely than that fraction of the likeliest
   one, then `top_p`, which keeps the likeliest tokens that together reach that
@@ -125,9 +174,12 @@ These apply to the local API server.
   thinking budget below 4,096 tokens selects `low`, a larger one `high`.
   Anthropic's `output_config.effort` takes the same names. It wins over a
   thinking budget, but not over disabled thinking or `reasoning_effort`.
+  Responses requests use `reasoning.effort`, with the same names.
 - **Token limit.** OpenAI requests with a limit below 1, such as the -1 some
   clients send for "no limit", get the server's default of 4,096 tokens or the
   one you set. In Anthropic requests such a `max_tokens` returns HTTP 400.
+  Responses requests without `max_output_tokens` can use the rest of the context
+  window, whatever default you set.
 - **System messages.** An Anthropic message with the role `system` joins the user
   turn it follows, ahead of the user's own text and in `<system-reminder>` tags.
   Before the first turn, it joins the system prompt.
@@ -145,10 +197,12 @@ These apply to the local API server.
 - **Long prompts.** A prompt that doesn't fit the context window returns HTTP
   400 with `prompt is too long`. While a prompt is being read, a streaming
   response sends a ping about every 10 seconds.
+  Responses streams send it as a `keepalive` event, because Codex gives up after
+  five minutes without an event and doesn't count SSE comments.
 - **Cut-off tool calls.** If a reply reaches the token limit or fills the
   context window inside a tool call, that call isn't sent, because its name or
-  arguments may be incomplete. The reply still ends with `length` or
-  `max_tokens`, and includes any calls it finished earlier.
+  arguments may be incomplete. The reply still ends with `length`,
+  `max_tokens` or the status `incomplete`, and includes any calls it finished earlier.
 - **Disconnects.** When a client disconnects, its request stops, even while the
   prompt is still being read. The next request with the same prompt continues
   from the part already read.
@@ -156,3 +210,25 @@ These apply to the local API server.
   The rest of its reply waits in memory until it reads again or disconnects.
 - **Control tokens.** Text such as `[INST]` or `</s>` in a message, file or tool
   result is passed to the model as plain text.
+
+### Responses requests
+
+- **Nothing is stored.** Send the whole conversation in `input` every time, as Codex
+  does. `previous_response_id`, `conversation` and `item_reference` items return HTTP
+  400. `store` is accepted, but replies always say `"store": false`.
+- **Input.** `input` is a string or a list of messages, `function_call`,
+  `custom_tool_call`, their outputs and `reasoning` items. Leading `system` and
+  `developer` messages join `instructions`. Later ones reach the model as a user turn
+  in `<system-reminder>` tags. Other item types return HTTP 400, except records of
+  OpenAI's own tools such as `web_search_call`, which are skipped.
+- **Reasoning.** The model's reasoning comes back as `reasoning_text` in a `reasoning`
+  item, with an empty `summary`. Send the item back to keep it in the conversation.
+  Encrypted reasoning and summaries from other models are ignored.
+- **Tools.** The model sees every tool as a function. One in a `namespace` is called
+  `namespace__name` in the prompt, and a `custom` tool takes its text in one string
+  argument. Replies use the client's own names and item types. A custom tool's grammar
+  is only described to the model, not enforced. Hosted tools such as `web_search`
+  can't run here, so the model isn't offered them, and requiring one returns HTTP 400.
+- **Not supported.** `background`, `prompt`, files, audio, and a `text.format` other
+  than `text` return HTTP 400. That includes `codex exec --output-schema`.
+  `parallel_tool_calls: false` is ignored, as it is in Chat Completions.
