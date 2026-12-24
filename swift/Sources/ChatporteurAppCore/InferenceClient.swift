@@ -392,15 +392,17 @@ public struct InferenceRequest: Sendable, Equatable {
     public var optimizations: ZeroLossOptimizations
     /// Chat this turn belongs to, so its saved sessions can be deleted together with it.
     public var conversationID: UUID?
+    /// Start with the answer: the prompt ends with an empty reasoning block.
+    public var skipsReasoning: Bool
 
     public init(messages: [PromptMessage], reasoningEffort: ReasoningEffortLevel = .high, temperature: Double = 0,
                 topP: Double = 1.0, repetitionPenalty: Double = 1.0, loopBreaker: Bool = true,
                 maxTokens: Int = 1024, speculative: Bool = true, optimizations: ZeroLossOptimizations = .allOn,
-                conversationID: UUID? = nil) {
+                conversationID: UUID? = nil, skipsReasoning: Bool = false) {
         self.messages = messages; self.reasoningEffort = reasoningEffort; self.temperature = temperature
         self.topP = topP; self.repetitionPenalty = repetitionPenalty; self.loopBreaker = loopBreaker
         self.maxTokens = maxTokens; self.speculative = speculative; self.optimizations = optimizations
-        self.conversationID = conversationID
+        self.conversationID = conversationID; self.skipsReasoning = skipsReasoning
     }
 }
 
@@ -663,7 +665,8 @@ public actor NativeMetalInferenceClient: InferenceBackend {
             upstream = engine.generate(promptTokens: prompt.isEmpty ? [1] : Array(prompt.suffix(512)), options: o)
         } else {
             if let tok = engine.tokenizer,
-               let prompt = try? Self.encode(r.messages, tokenizer: tok, config: engine.config, options: &o) {
+               var prompt = try? Self.encode(r.messages, tokenizer: tok, config: engine.config, options: &o) {
+                if r.skipsReasoning, let open = tok.thinkStartId, let close = tok.thinkEndId { prompt.tokens += [open, close] }
                 upstream = engine.generate(prompt: prompt, options: o)
             } else {
                 upstream = engine.generate(messages: Self.chat(r.messages), options: o)

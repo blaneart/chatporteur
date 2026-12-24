@@ -48,6 +48,10 @@ base=http://127.0.0.1:8766
 curl -sS "$base/v1/models"
 ```
 
+The model reasons before it answers, and `max_tokens` covers both. If you set it too low,
+the reply can end without an answer. For quicker replies, add `"reasoning_effort": "low"`,
+or `"reasoning": {"effort": "low"}` in the Responses format.
+
 **Chat Completions**
 
 ```bash
@@ -56,7 +60,7 @@ curl -N "$base/v1/chat/completions" \
   -d '{
     "model": "nemochonk-nano-oq2e",
     "messages": [{"role":"user","content":"Explain unified memory in two sentences."}],
-    "max_tokens": 512, "stream": true
+    "max_tokens": 4096, "stream": true
   }'
 ```
 
@@ -68,7 +72,7 @@ curl -sS "$base/v1/messages" \
   -d '{
     "model": "nemochonk-nano-oq2e",
     "messages": [{"role":"user","content":"What is a sparse expert?"}],
-    "max_tokens": 512
+    "max_tokens": 4096
   }'
 ```
 
