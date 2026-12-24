@@ -226,8 +226,10 @@ can be reused.
 import a local folder. `adapter_config.json` and `adapter_model.safetensors` must be
 at the top level, in [PEFT](https://huggingface.co/docs/peft) format and trained for
 Nano or Flash. LoRA and rsLoRA work. DoRA doesn't, and neither do changes to the
-routed experts, the embeddings or the output head. Parts that don't fit are skipped,
-so compare the number of projections in the inspector with what you trained.
+routed experts, the embeddings or the output head. The app refuses an adapter with
+parts it can't use. The command line skips such parts, except in DoRA, NeMo and MLX
+adapters, which it refuses too, so compare the number of projections it prints with
+what you trained.
 
 **Update.** Catalog adapters show an **Update** button when a new release of the app
 uses a newer version. For the ones you added from Hugging Face, click **Check for
