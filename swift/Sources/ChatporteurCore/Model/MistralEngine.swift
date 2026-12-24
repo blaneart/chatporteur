@@ -4301,6 +4301,9 @@ public final class MistralEngine: @unchecked Sendable {
             return nil
         }
 
+        // A chat that is nearly full leaves less room than `maxTokens`. The answer gets its share of that too.
+        let reasoningLimit = o.reasoningLimit.map { min($0, maxCtx - prompt.count - (o.maxTokens - $0)) }
+
         while running {
             let budget = o.maxTokens - generated.count
             let ctxRoom = maxCtx - position - 2
@@ -4318,6 +4321,10 @@ public final class MistralEngine: @unchecked Sendable {
                 } else {
                     loopEscapeRemaining = min(max(hit.period, 8), 24)
                 }
+            }
+            if think.inThink, tokenizer?.thinkEndId != nil,
+               o.reasoningStop?.isRequested == true || reasoningLimit.map({ generated.count >= $0 }) == true {
+                forceThinkClose = true
             }
             let escaping = loopEscapeRemaining > 0 || forceThinkClose
             let useFullLogits = !shortVerify || escaping

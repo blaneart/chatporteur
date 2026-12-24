@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import ChatporteurCore
 
 // MARK: - Settings enums
@@ -388,6 +389,8 @@ public struct InferenceRequest: Sendable, Equatable {
     public var repetitionPenalty: Double
     public var loopBreaker: Bool
     public var maxTokens: Int
+    /// The model has to start its answer after this many tokens. Nil: it can reason until `maxTokens`.
+    public var reasoningLimit: Int?
     public var speculative: Bool
     public var optimizations: ZeroLossOptimizations
     /// Chat this turn belongs to, so its saved sessions can be deleted together with it.
@@ -397,11 +400,12 @@ public struct InferenceRequest: Sendable, Equatable {
 
     public init(messages: [PromptMessage], reasoningEffort: ReasoningEffortLevel = .high, temperature: Double = 0,
                 topP: Double = 1.0, repetitionPenalty: Double = 1.0, loopBreaker: Bool = true,
-                maxTokens: Int = 1024, speculative: Bool = true, optimizations: ZeroLossOptimizations = .allOn,
+                maxTokens: Int = 1024, reasoningLimit: Int? = nil, speculative: Bool = true, optimizations: ZeroLossOptimizations = .allOn,
                 conversationID: UUID? = nil, skipsReasoning: Bool = false) {
         self.messages = messages; self.reasoningEffort = reasoningEffort; self.temperature = temperature
         self.topP = topP; self.repetitionPenalty = repetitionPenalty; self.loopBreaker = loopBreaker
-        self.maxTokens = maxTokens; self.speculative = speculative; self.optimizations = optimizations
+        self.maxTokens = maxTokens; self.reasoningLimit = reasoningLimit
+        self.speculative = speculative; self.optimizations = optimizations
         self.conversationID = conversationID; self.skipsReasoning = skipsReasoning
     }
 }
@@ -437,6 +441,8 @@ public protocol InferenceBackend: AnyObject, Sendable {
     /// Process the history in `request`, which ends with a finished answer, ahead of the user's next message, so that the
     /// next request only has the new message to read. Returns when done or soon after the calling task is cancelled.
     func prepareNextTurn(_ request: InferenceRequest) async
+    /// End the reasoning of the running reply, so that the answer starts.
+    func answerNow()
     /// Call before a request that `stream` doesn't see (one from an API client): keeps what Retry in the prepared chat needs.
     func keepRetryState()
     /// Returns the live in-process engine when loaded (used to attach the shared Local API Server; nil for mocks).
@@ -448,6 +454,7 @@ public protocol InferenceBackend: AnyObject, Sendable {
 public extension InferenceBackend {
     func loadedEngine() async -> (engine: MistralEngine, modelName: String)? { nil }
     func prepareNextTurn(_ request: InferenceRequest) async {}
+    func answerNow() {}
     func keepRetryState() {}
     func applyLoRA(path: String?, scale: Float) async throws -> LoadedLoRASummary? { nil }
 }
@@ -487,6 +494,8 @@ public actor NativeMetalInferenceClient: InferenceBackend {
     private var loadedModelName = ""
     private var isDemo = false
     private nonisolated let retryState = RetryState()
+    /// Ends the reasoning of the newest reply.
+    private nonisolated let reasoningStop = Mutex(ReasoningStop())
 
     public init() {}
 
@@ -597,6 +606,7 @@ public actor NativeMetalInferenceClient: InferenceBackend {
                                   reasoningEffort: r.reasoningEffort.core, useMTP: r.speculative,
                                   repetitionPenalty: Float(max(1.0, r.repetitionPenalty)),
                                   loopBreaker: r.loopBreaker)
+        o.reasoningLimit = r.reasoningLimit
         r.optimizations.apply(to: &o)
         // "Speculative MTP + PLD" off means plain serial decode: no prompt-lookup or self-spec drafts either.
         if !r.speculative { o.usePLD = false; o.selfSpeculate = false }
@@ -651,6 +661,9 @@ public actor NativeMetalInferenceClient: InferenceBackend {
         guard let engine else { return AsyncThrowingStream { $0.finish(throwing: InferenceError.notLoaded) } }
         retryState.keep(for: r.conversationID)
         var o = Self.generationOptions(for: r)
+        let stop = ReasoningStop()
+        reasoningStop.withLock { $0 = stop }
+        o.reasoningStop = stop
         let demo = isDemo
         let upstream: AsyncThrowingStream<GenerationEvent, Error>
         var demoWords: [String] = []
@@ -813,6 +826,8 @@ public actor NativeMetalInferenceClient: InferenceBackend {
             }
         } onCancel: { cancelled.set() }
     }
+
+    public nonisolated func answerNow() { reasoningStop.withLock { $0.request() } }
 
     public nonisolated func keepRetryState() { retryState.keep(for: nil) }
 

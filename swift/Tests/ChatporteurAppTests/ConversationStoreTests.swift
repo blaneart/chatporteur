@@ -128,4 +128,49 @@ final class ConversationStoreTests: XCTestCase {
             XCTAssertEqual(reopened().reasoningEffort, new, old)
         }
     }
+
+    @MainActor
+    func testReplyLimitsLeaveRoomForAnAnswer() {
+        for effort in ReasoningEffortLevel.allCases {
+            for context in AppState.contextWindowOptions {
+                let l = ReplyLimit(for: effort, context: context)
+                XCTAssertLessThanOrEqual(l.total, context)
+                XCTAssertGreaterThanOrEqual(l.total - l.reasoning, min(context, 8_192) / 4, "\(effort) in \(context)")
+            }
+        }
+        XCTAssertEqual(ReplyLimit(for: .high, context: 131_072), ReplyLimit(total: 16_384))
+        XCTAssertEqual(ReplyLimit(for: .high, context: 131_072).reasoning, 12_288)
+        XCTAssertEqual(ReplyLimit(total: 8_192).reasoning, 6_144)
+        XCTAssertEqual(ReplyLimit(total: 131_072).reasoning, 122_880)
+    }
+
+    @MainActor
+    func testMaxTokensFollowTheEffortUntilTheUserChooses() throws {
+        let suite = "mf-test-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        func opened() -> AppState {
+            AppState(store: ConversationStore(directory: dir), defaults: defaults, sampleMemory: false)
+        }
+        // Earlier versions saved their default of 4,096 like a choice.
+        defaults.set(4_096, forKey: "maxTokens")
+        let s = opened()
+        s.maxContext = 131_072
+        XCTAssertNil(s.customMaxTokens)
+        XCTAssertEqual(s.maxTokens, 16_384)
+        s.reasoningEffort = .max
+        XCTAssertEqual(s.maxTokens, 40_960)
+        s.maxContext = 8_192
+        XCTAssertEqual(s.maxTokens, 8_192, "no more than the context")
+        s.maxContext = 131_072
+        XCTAssertEqual(s.maxTokens, 40_960)
+
+        s.maxTokens = 4_096
+        XCTAssertEqual(opened().customMaxTokens, 4_096, "now it is a choice")
+        s.customMaxTokens = nil
+        XCTAssertNil(opened().customMaxTokens)
+
+        defaults.set(9_000, forKey: "maxTokens")
+        XCTAssertEqual(opened().customMaxTokens, 9_000, "a limit chosen in an earlier version is kept")
+    }
 }
