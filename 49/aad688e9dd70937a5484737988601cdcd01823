@@ -1,0 +1,41 @@
+swift/Sources/Chatporteur/InspectorView.swift
+  s_40d3cf0c3616ab::t_3092f1a5c58395 822-831
+swift/Sources/Chatporteur/PromptComposerView.swift
+  s_40d3cf0c3616ab::t_f8c153474f14ae 219,284-296
+swift/Sources/ChatporteurAppCore/AppState.swift
+  s_40d3cf0c3616ab::t_d7d0103efa081c 415,453-458,594,1380-1393,1417-1420,1425,1428-1429,1462,1934,2395,2408-2409,2453-2454,2498-2500
+swift/Sources/ChatporteurAppCore/InferenceClient.swift
+  s_40d3cf0c3616ab::t_b7696d285984f2 2,392-393,403,407-408,444-445,457,497-498,609,664-666,830-831
+swift/Sources/ChatporteurAppCore/ReplyLimit.swift
+  s_40d3cf0c3616ab::t_10a5a19f3287c9 1-26
+swift/Sources/ChatporteurCore/Model/Generation.swift
+  s_40d3cf0c3616ab::t_ed24527137f338 20-23
+swift/Sources/ChatporteurCore/Model/MistralEngine.swift
+  s_40d3cf0c3616ab::t_964b3eee0d523e 4304-4306,4325-4328
+swift/Sources/ChatporteurCore/Model/ReasoningStop.swift
+  s_40d3cf0c3616ab::t_d420942f71dc1b 1-11
+swift/Tests/ChatporteurAppTests/ConversationStoreTests.swift
+  s_40d3cf0c3616ab::t_5fb2d1b089e6e3 131-175
+swift/Tests/ChatporteurAppTests/MessageQueueTests.swift
+  s_40d3cf0c3616ab::t_7a429845e45e50 89-118
+swift/Tests/ChatporteurAppTests/ScriptedBackend.swift
+  s_40d3cf0c3616ab::t_b84b8d9fd0b9f9 41-43
+swift/Tests/ChatporteurCoreTests/HotSessionTests.swift
+  s_40d3cf0c3616ab::t_d5205b1e34da33 505-536
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "49aad688e9dd70937a5484737988601cdcd01823",
+  "prompts": {},
+  "sessions": {
+    "s_40d3cf0c3616ab": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "e22603f9-f04b-43db-94cf-a96198051146",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
