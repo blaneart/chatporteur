@@ -23,11 +23,15 @@ private final class ScriptedTranscriber: SpeechTranscriber, @unchecked Sendable 
     let log: Log
     final class Log: @unchecked Sendable {
         private let lock = NSLock()
+        let processed = DispatchSemaphore(value: 0)
         private var _pieces: [Int] = []
         private var _failure: Error?
         var pieces: [Int] { lock.withLock { _pieces } }
         var failure: Error? { get { lock.withLock { _failure } } set { lock.withLock { _failure = newValue } } }
-        func add(_ n: Int) { lock.withLock { _pieces.append(n) } }
+        func add(_ n: Int) {
+            lock.withLock { _pieces.append(n) }
+            processed.signal()
+        }
     }
     init(_ log: Log) { self.log = log }
     func feed(_ s: [Float]) throws -> String {
@@ -61,8 +65,8 @@ final class DictationTests: XCTestCase {
         defaults.removePersistentDomain(forName: suite)
     }
 
-    private func app(enabled: Bool = true) -> AppState {
-        let log = log, backend = ScriptedBackend()
+    private func app(enabled: Bool = true, supportsVision: Bool = false) -> AppState {
+        let log = log, backend = ScriptedBackend(supportsVision: supportsVision)
         self.backend = backend
         let state = AppState(store: ConversationStore(directory: root.appendingPathComponent("chats")), defaults: defaults,
                              sampleMemory: false, downloads: ModelDownloads(root: root.appendingPathComponent("models")),
@@ -132,6 +136,93 @@ final class DictationTests: XCTestCase {
         XCTAssertEqual(s.conversations.first?.messages.first?.content, "w1 w2.")
         XCTAssertEqual(s.composerText, "")
         XCTAssertFalse(mic.isRecording)
+    }
+
+    func testHidingComposerStopsRecording() async throws {
+        let s = app()
+        defer { s.shutdown() }
+        s.apiServerEnabled = true
+        try await listen(s)
+        s.openWardrobe()
+        XCTAssertFalse(mic.isRecording)
+        XCTAssertEqual(s.dictation.phase, .idle)
+        s.toggleDictation()  // The keyboard shortcut must not record in Adapters.
+        XCTAssertEqual(s.dictation.phase, .idle)
+        s.showChat()
+        try await listen(s)
+        XCTAssertFalse(s.quitsWithLastWindow)
+        s.composerDidDisappear()
+        XCTAssertFalse(mic.isRecording)
+        XCTAssertEqual(s.dictation.phase, .idle)
+    }
+
+    func testDictatedSendStaysInOriginalChat() async throws {
+        let s = app(supportsVision: true)
+        defer { s.shutdown() }
+        s.load()
+        try await until("model loaded") { s.loadState.isReady }
+        let a = s.newConversation()
+        s.send("first message")
+        try await until("first reply starts") { self.backend.requests.count == 1 }
+        let b = s.newConversation()
+        XCTAssertNotEqual(a, b)
+        s.select(a)
+        let image = PendingImageAttachment(input: ImageInput(data: Data([1])), width: 1, height: 1, displayName: "A")
+        s.pendingAttachments = [image]
+        try await listen(s)
+        mic.speak(1)
+        try await until("first word") { s.composerText == "w1" }
+        mic.speak(2)
+        s.sendComposer()
+        XCTAssertEqual(s.dictation.phase, .finishing)
+        s.select(b)
+        s.composerText = "draft B"
+        s.clearPendingAttachments()
+        try await until("final words received") { s.dictation.phase == .idle }
+        XCTAssertEqual(s.queuedMessages(in: a).map(\.text), ["w1 w2."])
+        XCTAssertEqual(s.queuedMessages(in: a).first?.attachments, [image])
+        XCTAssertTrue(s.queuedMessages(in: b).isEmpty)
+        XCTAssertEqual(s.selectedConversationID, b)
+        XCTAssertEqual(s.composerText, "draft B")
+    }
+
+    func testDisablingDictationCancelsPendingSend() async throws {
+        let s = app()
+        defer { s.shutdown() }
+        s.load()
+        try await until("model loaded") { s.loadState.isReady }
+        try await listen(s)
+        mic.speak(5)
+        try await until("first word") { s.composerText == "w5" }
+        s.sendComposer()
+        XCTAssertEqual(s.dictation.phase, .finishing)
+        s.dictationEnabled = false
+        XCTAssertEqual(s.dictation.phase, .idle)
+        XCTAssertFalse(s.isGenerating)
+        XCTAssertTrue(s.queuedMessages.isEmpty)
+        XCTAssertTrue(backend.requests.isEmpty)
+        XCTAssertEqual(s.composerText, "w5")
+        XCTAssertTrue(s.canSend)
+    }
+
+    func testCancelledRecordingCannotWriteIntoNextDraft() async throws {
+        let s = app()
+        defer { s.shutdown() }
+        try await listen(s)
+        let oldInterruption = mic.interrupt
+        mic.speak(7)
+        // Cancel after the worker has processed the samples, before the main actor can receive the text.
+        XCTAssertEqual(log.processed.wait(timeout: .now() + 2), .success)
+        s.dictationEnabled = false
+        s.composerText = "New"
+        s.dictationEnabled = true
+        try await listen(s)
+        oldInterruption?()
+        XCTAssertEqual(s.dictation.phase, .listening)
+        mic.speak(8)
+        s.toggleDictation()
+        try await until("new recording finishes") { s.dictation.phase == .idle }
+        XCTAssertEqual(s.composerText, "New w8.")
     }
 
     func testDictationInterruptsThePreparationAndStartsItAgain() async throws {

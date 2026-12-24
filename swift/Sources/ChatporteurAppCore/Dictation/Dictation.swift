@@ -17,6 +17,7 @@ public typealias GPUTurn = @Sendable (() -> Void) -> Void
 @MainActor @Observable
 public final class Dictation {
     public enum Phase: Equatable, Sendable { case idle, starting, listening, finishing }
+    enum End { case finished, cancelled, failed(String) }
 
     public private(set) var phase = Phase.idle
     public var isActive: Bool { phase != .idle }
@@ -24,12 +25,12 @@ public final class Dictation {
     @ObservationIgnored private let source: any DictationAudioSource
     @ObservationIgnored private let makeTranscriber: @Sendable (URL) throws -> any SpeechTranscriber
     @ObservationIgnored private var worker: DictationWorker?
+    @ObservationIgnored private var recordingID: UUID?
     @ObservationIgnored private var starting: Task<Void, Never>?
 
     /// Text spoken since the last call, on the main actor.
     @ObservationIgnored var onText: (String) -> Void = { _ in }
-    /// The dictation ended, with what went wrong if anything did.
-    @ObservationIgnored var onEnd: (_ error: String?) -> Void = { _ in }
+    @ObservationIgnored var onEnd: (End) -> Void = { _ in }
 
     init(source: any DictationAudioSource, makeTranscriber: @escaping @Sendable (URL) throws -> any SpeechTranscriber) {
         self.source = source
@@ -40,19 +41,37 @@ public final class Dictation {
     func start(model: URL, turn: @escaping GPUTurn) {
         guard phase == .idle else { return }
         phase = .starting
-        let make = makeTranscriber
-        let worker = DictationWorker(turn: turn, make: { try make(model) },
-                                     onText: { [weak self] text in Task { @MainActor in self?.onText(text) } },
-                                     onEnd: { [weak self] error in Task { @MainActor in self?.ended(error) } })
+        let make = makeTranscriber, id = UUID()
+        recordingID = id
+        // The worker emits text and completion in order. Keep that order on the main queue
+        // and reject callbacks that were already in flight when this recording was cancelled.
+        let worker = DictationWorker(turn: turn, make: { try make(model) }, onText: { [weak self] text in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.recordingID == id else { return }
+                self.onText(text)
+            }
+        }, onEnd: { [weak self] error in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.recordingID == id else { return }
+                self.ended(error.map(End.failed) ?? .finished)
+            }
+        })
         self.worker = worker
         starting = Task { [weak self, source] in
             do {
-                try await source.start(onSamples: { worker.push($0) }, onInterruption: { [weak self] in self?.stop() })
-                guard let self, self.worker === worker, !Task.isCancelled else { return source.stop() }
+                try Task.checkCancellation()
+                try await source.start(onSamples: { worker.push($0) }, onInterruption: { [weak self] in
+                    guard let self, self.recordingID == id else { return }
+                    self.stop()
+                })
+                guard let self, self.recordingID == id else {
+                    if self?.recordingID == nil { source.stop() }
+                    return
+                }
                 self.phase = .listening
             } catch {
-                guard let self, self.worker === worker else { return }
-                self.ended(error is CancellationError ? nil : error.localizedDescription)
+                guard let self, self.recordingID == id else { return }
+                self.ended(error is CancellationError ? .cancelled : .failed(error.localizedDescription))
             }
         }
     }
@@ -60,7 +79,7 @@ public final class Dictation {
     /// Stops recording. The rest of the text still arrives.
     public func stop() {
         switch phase {
-        case .starting: ended(nil)
+        case .starting: ended(.finished)
         case .listening:
             source.stop()
             phase = .finishing
@@ -70,17 +89,18 @@ public final class Dictation {
     }
 
     /// Stops recording and drops the text that hasn't arrived yet.
-    func cancel() { if isActive { ended(nil) } }
+    func cancel() { ended(.cancelled) }
 
-    private func ended(_ error: String?) {
+    private func ended(_ result: End) {
         guard isActive else { return }
+        recordingID = nil
         starting?.cancel()
         starting = nil
         source.stop()
         worker?.cancel()
         worker = nil
         phase = .idle
-        onEnd(error)
+        onEnd(result)
     }
 }
 

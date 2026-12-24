@@ -330,7 +330,9 @@ public final class AppState {
     public let adapters: AdapterDownloads
     public let voxtral: VoxtralDownload
     public let dictation: Dictation
-    public var activeTab: WorkspaceTab = .chat
+    public var activeTab: WorkspaceTab = .chat {
+        didSet { if activeTab != .chat { composerDidDisappear() } }
+    }
 
     public func openWardrobe() { activeTab = .wardrobe }
     public func showChat(for model: ChatModel? = nil) {
@@ -541,7 +543,8 @@ public final class AppState {
     private let preparation = NextTurnPreparation()
     /// What the last finished reply had the app prepare, to start over after a dictation interrupted it.
     @ObservationIgnored private var lastPreparation: (chat: UUID, apiRequests: Int)?
-    @ObservationIgnored private var sendsAfterDictation = false
+    /// Keep the draft visible until transcription succeeds. Later edits belong to the next message.
+    private var pendingDictationSend: (draft: QueuedMessage, tail: String)?
     /// How long the app stays quiet after a reply before it prepares the next turn. Requests that are already waiting for
     /// the model go first, and so does a quick Retry.
     @ObservationIgnored var preparationDelay: Duration = .milliseconds(300)
@@ -600,7 +603,7 @@ public final class AppState {
         self.makeBackend = backendFactory
         restoreSettings()
         self.dictation.onText = { [weak self] in self?.appendDictated($0) }
-        self.dictation.onEnd = { [weak self] in self?.dictationEnded(error: $0) }
+        self.dictation.onEnd = { [weak self] in self?.dictationEnded($0) }
         syncLiveAPIOptions()
         conversations = store.loadAll()
         selectedConversationID = conversations.first?.id
@@ -982,7 +985,8 @@ public final class AppState {
     }
 
     public var canSend: Bool {
-        loadState.isReady && (!composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingAttachments.isEmpty)
+        pendingDictationSend == nil && loadState.isReady
+            && (!composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingAttachments.isEmpty)
     }
 
     public func attachmentURL(for attachment: ImageAttachment) -> URL {
@@ -1060,7 +1064,8 @@ public final class AppState {
     @discardableResult
     public func newConversation() -> UUID {
         activeTab = .chat
-        if let cur = selectedConversation, cur.messages.isEmpty, queuedMessages(in: cur.id).isEmpty { return cur.id }
+        if let cur = selectedConversation, cur.messages.isEmpty, queuedMessages(in: cur.id).isEmpty,
+           pendingDictationSend?.draft.conversationID != cur.id { return cur.id }
         let rec = (try? store.create()) ?? ConversationRecord()
         conversations.insert(rec, at: 0)
         selectedConversationID = rec.id
@@ -1081,6 +1086,7 @@ public final class AppState {
     }
 
     public func delete(_ id: UUID) {
+        if pendingDictationSend?.draft.conversationID == id { dictation.cancel() }
         queuedMessages.removeAll { $0.conversationID == id }
         if id == generatingConversationID { stop() }
         preparation.cancel(in: id)
@@ -1109,6 +1115,7 @@ public final class AppState {
     // MARK: Generation
 
     public func sendComposer() {
+        guard pendingDictationSend == nil else { return }
         let text = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
         let attachments = pendingAttachments
         guard !text.isEmpty || !attachments.isEmpty else { return }
@@ -1118,8 +1125,9 @@ public final class AppState {
             return
         }
         if dictation.isActive {
-            // The last words are still on their way.
-            sendsAfterDictation = true
+            let id = selectedConversation?.id ?? newConversation()
+            let draft = QueuedMessage(conversationID: id, text: composerText, attachments: attachments)
+            pendingDictationSend = (draft, "")
             dictation.stop()
             return
         }
@@ -1139,7 +1147,12 @@ public final class AppState {
         }
     }
 
-    public var showsMicrophone: Bool { dictationEnabled && voxtral.isInstalled }
+    public var showsMicrophone: Bool { activeTab == .chat && dictationEnabled && voxtral.isInstalled }
+
+    /// A pending Send has already stopped the microphone and only needs the final words.
+    public func composerDidDisappear() {
+        if pendingDictationSend == nil { dictation.cancel() }
+    }
 
     /// Starts recording into the message box, or stops.
     public func toggleDictation() {
@@ -1171,16 +1184,30 @@ public final class AppState {
     }
 
     private func appendDictated(_ text: String) {
+        if pendingDictationSend != nil {
+            pendingDictationSend?.tail += text
+            return
+        }
         // Voxtral starts most words with a space. The first one only needs it after other text.
         let atStart = composerText.isEmpty || composerText.last!.isWhitespace
         composerText += atStart ? String(text.drop { $0.isWhitespace }) : text
     }
 
-    private func dictationEnded(error: String?) {
-        if let error { errorBanner = error }
-        let send = sendsAfterDictation
-        sendsAfterDictation = false
-        if send && error == nil { sendComposer() }
+    private func dictationEnded(_ result: Dictation.End) {
+        let pending = pendingDictationSend
+        pendingDictationSend = nil
+        if case .failed(let error) = result { errorBanner = error }
+        if case .finished = result, let (draft, tail) = pending {
+            let suffix = draft.text.last?.isWhitespace == true ? String(tail.drop { $0.isWhitespace }) : tail
+            let text = (draft.text + suffix).trimmingCharacters(in: .whitespacesAndNewlines)
+            if loadState.isReady, index(of: draft.conversationID) != nil {
+                if composerText == draft.text { composerText = "" }
+                pendingAttachments.removeAll { item in draft.attachments.contains { $0.id == item.id } }
+                send(text, attachments: draft.attachments, in: draft.conversationID)
+            } else if composerText == draft.text {
+                composerText += suffix
+            }
+        }
         // This also brings the chat model's memory back, which macOS may have moved out while Voxtral worked.
         if !isGenerating, let last = lastPreparation { prepareNextTurn(in: last.chat, since: last.apiRequests) }
     }
@@ -1193,8 +1220,11 @@ public final class AppState {
     /// Send a message in the open chat, or queue it while the model is busy.
     public func send(_ text: String, attachments: [PendingImageAttachment] = []) {
         guard backend != nil, loadState.isReady else { return }
-        if selectedConversation == nil { newConversation() }
-        guard let id = selectedConversationID else { return }
+        let id = selectedConversation?.id ?? newConversation()
+        send(text, attachments: attachments, in: id)
+    }
+
+    private func send(_ text: String, attachments: [PendingImageAttachment], in id: UUID) {
         let message = QueuedMessage(conversationID: id, text: text, attachments: attachments)
         // Messages of one chat stay in the order they were written, also after an error held the queue.
         if isGenerating || isApplyingAdapter || !queuedMessages(in: id).isEmpty {

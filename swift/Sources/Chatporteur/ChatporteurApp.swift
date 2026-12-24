@@ -27,7 +27,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// While the API server is enabled the app stays in the Dock, where a click opens the window again.
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { state.quitsWithLastWindow }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        state.composerDidDisappear()
+        return state.quitsWithLastWindow
+    }
 
     func applicationWillTerminate(_ notification: Notification) {
         state.shutdown()
@@ -77,7 +80,10 @@ struct ChatporteurApp: App {
                     .keyboardShortcut("a", modifiers: [.command, .shift])
                 Button("Paste Image") { ImageAttachmentActions.pasteImageIfPresent(into: state, explicit: true) }
                     .keyboardShortcut("v", modifiers: [.command, .option])
-                Button(state.dictation.isActive ? "Stop Dictation" : "Start Dictation") { state.toggleDictation() }
+                Button(state.dictation.isActive ? "Stop Dictation" : "Start Dictation") {
+                    guard state.dictation.isActive || NSApp.keyWindow != nil else { return }
+                    state.toggleDictation()
+                }
                     .keyboardShortcut("d", modifiers: .command)
                     .disabled(!state.showsMicrophone || state.dictation.phase == .finishing)
                 Divider()
