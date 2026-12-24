@@ -830,6 +830,8 @@ public final class LocalHTTPServer: @unchecked Sendable {
         if let message = promptTooLong(prompt.tokens, e) {
             c.respond(400, json: OpenAIAPI.error(message, code: "context_length_exceeded")); return
         }
+        countActive(1)
+        defer { countActive(-1) }
         let stream = req.chat.stream
         var enc = ResponsesAPI.Encoder(id: Self.newID("resp_"), model: model, created: Int(Date().timeIntervalSince1970), request: req)
         var calls: [ToolCall] = []

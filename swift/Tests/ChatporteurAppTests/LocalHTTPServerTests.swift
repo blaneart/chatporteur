@@ -445,9 +445,12 @@ final class LocalHTTPServerTests: XCTestCase {
         _ = try await Self.post(base + "/v1/messages", body: body("hello"))
         try await settled(4)
         XCTAssertEqual(seen.all, [1, 0, 1, 0])
+        _ = try await Self.post(base + "/v1/responses", body: Self.jsonData(["max_output_tokens": 2, "input": "hello"]))
+        try await settled(6)
+        XCTAssertEqual(seen.all, [1, 0, 1, 0, 1, 0])
         let (rejected, _) = try await Self.post(base + "/v1/messages", body: body(String(repeating: "a", count: 400)))
         XCTAssertEqual(rejected, 400)
-        XCTAssertEqual(seen.all, [1, 0, 1, 0], "a rejected request never reaches the model")
+        XCTAssertEqual(seen.all, [1, 0, 1, 0, 1, 0], "a rejected request never reaches the model")
     }
 
     @MainActor
