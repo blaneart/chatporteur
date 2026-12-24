@@ -406,6 +406,12 @@ public final class AppState {
     public var apiServerPort: Int = 8766 {
         didSet { persist(); if !restoring && oldValue != apiServerPort { syncAPIServer() } }
     }
+    /// Show the tabby in the menu bar while the API server is on.
+    public var showsMenuBarIcon = true { didSet { persist() } }
+    /// The window is closed and the app has left the Dock, so the menu bar icon is the only way back in.
+    public var runsInMenuBar = false
+    /// Turning the server off from the menu must not remove the last way into the app.
+    public var isMenuBarIconVisible: Bool { showsMenuBarIcon && (apiServerEnabled || runsInMenuBar) }
 
     // MARK: Sampling settings (persisted)
     public var reasoningEffort: ReasoningEffortLevel = .high { didSet { persist(); syncLiveAPIOptions() } }
@@ -538,6 +544,10 @@ public final class AppState {
     @ObservationIgnored private let speech = SpeechHost()
     private var apiServer: LocalHTTPServer?
     private var apiServerRequestedPort: Int?
+    /// API requests being answered or waiting for their turn.
+    public private(set) var activeAPIRequests = 0
+    /// Keeps App Nap from slowing the server down while no window is open.
+    private var apiServerActivity: NSObjectProtocol?
     private let liveAPIOptions = LiveAPIOptionsBox()
     private var generationTask: Task<Void, Never>?
     private let preparation = NextTurnPreparation()
@@ -953,8 +963,20 @@ public final class AppState {
         apiServerStatus.port.map { "http://127.0.0.1:\($0)" }
     }
 
+    /// Claude Code doesn't know local models and assumes a 1M-token context, so the command names the model and the
+    /// real window. Then it shortens long conversations before they stop fitting.
     public var claudeCodeCommand: String? {
-        apiBaseURL.map { "ANTHROPIC_BASE_URL=\($0) ANTHROPIC_API_KEY=local claude" }
+        guard let url = apiBaseURL, let (engine, name) = attachedEngine else { return nil }
+        return "CLAUDE_CODE_MAX_CONTEXT_TOKENS=\(engine.options.maxContext) ANTHROPIC_BASE_URL=\(url) ANTHROPIC_API_KEY=local "
+            + "claude --model \(Self.shellQuoted(name))"
+    }
+
+    /// The model is named after its folder, which can contain spaces and quotes.
+    nonisolated static func shellQuoted(_ s: String) -> String {
+        let plain = !s.isEmpty && s.utf8.allSatisfy { c in
+            (48...57).contains(c) || (65...90).contains(c) || (97...122).contains(c) || "-_./".utf8.contains(c)
+        }
+        return plain ? s : "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
     public var engineSummary: String {
@@ -1752,8 +1774,28 @@ public final class AppState {
 
     // MARK: Embedded Local API Server (shares the loaded MistralEngine)
 
-    /// Closing the last window quits the app, unless API clients may still need it.
-    public var quitsWithLastWindow: Bool { !apiServerEnabled }
+    /// Closing the last window quits the app, unless API clients may still need it. macOS also asks when the menu bar
+    /// menu closes, and turning the server off there must not quit.
+    public var quitsWithLastWindow: Bool { !apiServerEnabled && !runsInMenuBar }
+
+    /// One line for the menu bar: what the server is doing.
+    public var apiServerSummary: String {
+        switch apiServerStatus {
+        case .failed: return "Server couldn't start"
+        case .running(let port, _):
+            switch activeAPIRequests {
+            case 0: return "Ready on port \(port)"
+            case 1: return "Answering a request"
+            case let n: return "Answering a request, \(n - 1) waiting"   // the model takes one at a time
+            }
+        case .stopped:
+            if !apiServerEnabled { return "Server is off" }
+            return loadState.isLoading ? "Loading \(selectedModel.label)…" : "Waiting for a model"
+        }
+    }
+
+    /// Base URL for OpenAI-compatible clients, which expect the `/v1`.
+    public var openAIBaseURL: String? { apiBaseURL.map { $0 + "/v1" } }
 
     private func syncLiveAPIOptions() {
         liveAPIOptions.update(optimizations: optimizations, speculative: speculativeEnabled,
@@ -1791,8 +1833,17 @@ public final class AppState {
                     self?.handleAPIRequestCompleted(telemetry: telemetry, count: count)
                 }
             }
+            server.onActivityChanged = { [weak self, weak server] in
+                Task { @MainActor [weak self, weak server] in
+                    guard let self, let server, self.apiServer === server else { return }
+                    let active = server.activeRequests
+                    if self.activeAPIRequests != active { self.activeAPIRequests = active }
+                }
+            }
             server.attach(engine, name: name)
             server.start()
+            apiServerActivity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep,
+                                                                      reason: "Serving the local API")
             apiServer = server
             apiServerRequestedPort = requestedPort
             apiServerStatus = .running(port: server.boundPort, requests: 0)
@@ -1808,6 +1859,9 @@ public final class AppState {
         apiServer = nil
         apiServerRequestedPort = nil
         apiServerStatus = .stopped
+        activeAPIRequests = 0
+        if let activity = apiServerActivity { ProcessInfo.processInfo.endActivity(activity) }
+        apiServerActivity = nil
     }
 
     private func handleAPIRequestCompleted(telemetry: TelemetrySnapshot, count: Int) {
@@ -2182,7 +2236,7 @@ public final class AppState {
         static let model = "modelPath", packed = "packedExpertsPath"
         static let useNVMe = "nvme.useStreaming", packScope = "nvme.packScope"
         static let ram = "ramBudgetGB", maxContext = "maxContext", selection = "selectedModel"
-        static let apiEnabled = "api.enabled", apiPort = "api.port"
+        static let apiEnabled = "api.enabled", apiPort = "api.port", menuBarIcon = "api.menuBarIcon"
         static let effort = "reasoningEffort", temp = "temperature", topP = "topP"
         static let repPenalty = "repetitionPenalty", loopBreaker = "loopBreaker"
         static let maxTok = "maxTokens", spec = "speculative"
@@ -2233,6 +2287,7 @@ public final class AppState {
         restoreModelSettings()
         if d.object(forKey: Key.apiEnabled) != nil { apiServerEnabled = d.bool(forKey: Key.apiEnabled) }
         if d.object(forKey: Key.apiPort) != nil { apiServerPort = d.integer(forKey: Key.apiPort) }
+        if d.object(forKey: Key.menuBarIcon) != nil { showsMenuBarIcon = d.bool(forKey: Key.menuBarIcon) }
         if let v = d.string(forKey: Key.effort).flatMap(ReasoningEffortLevel.init(stored:)) { reasoningEffort = v }
         if d.object(forKey: Key.temp) != nil { temperature = d.double(forKey: Key.temp) }
         if d.object(forKey: Key.topP) != nil { topP = min(max(d.double(forKey: Key.topP), 0.05), 1.0) }
@@ -2274,6 +2329,7 @@ public final class AppState {
         d.set(adapterScale, forKey: modelKey(Key.adapterScale))
         d.set(apiServerEnabled, forKey: Key.apiEnabled)
         d.set(apiServerPort, forKey: Key.apiPort)
+        d.set(showsMenuBarIcon, forKey: Key.menuBarIcon)
         d.set(reasoningEffort.rawValue, forKey: Key.effort)
         d.set(temperature, forKey: Key.temp)
         d.set(topP, forKey: Key.topP)

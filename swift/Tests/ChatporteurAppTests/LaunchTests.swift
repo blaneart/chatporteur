@@ -161,6 +161,29 @@ final class LaunchTests: XCTestCase {
         XCTAssertTrue(s.quitsWithLastWindow)
     }
 
+    func testMenuBarIconFollowsTheAPIServer() {
+        let s = launch()
+        XCTAssertFalse(s.isMenuBarIconVisible, "nothing to show without the server")
+        s.apiServerEnabled = true
+        XCTAssertTrue(s.isMenuBarIconVisible)
+        XCTAssertEqual(s.apiServerSummary, "Waiting for a model")
+
+        // The window is closed and the server is turned off from the menu.
+        s.runsInMenuBar = true
+        s.apiServerEnabled = false
+        XCTAssertTrue(s.isMenuBarIconVisible, "it is the only way back into the app")
+        XCTAssertEqual(s.apiServerSummary, "Server is off")
+        XCTAssertFalse(s.quitsWithLastWindow, "closing the menu must not quit the app")
+        s.runsInMenuBar = false
+        XCTAssertFalse(s.isMenuBarIconVisible)
+        XCTAssertTrue(s.quitsWithLastWindow)
+
+        s.apiServerEnabled = true
+        s.showsMenuBarIcon = false
+        XCTAssertFalse(s.isMenuBarIconVisible)
+        XCTAssertFalse(launch().showsMenuBarIcon, "also after a restart")
+    }
+
     func testLaunchAfterACrashDuringTheLoadWaitsForTheUser() async throws {
         launch().modelPath = checkpoint.path
         defaults.set(true, forKey: "autoLoad.running")   // left behind by a process that died

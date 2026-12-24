@@ -289,6 +289,27 @@ enum Tabby {
         return bitmap.image()
     }
 
+    /// One-color head for the menu bar, as alpha only: the face and the edges of a costume are cut out, the rest is solid.
+    /// A busy tabby has a dot in the corner.
+    static func menuBarIcon(costume: Costume, busy: Bool) -> CGImage {
+        var bitmap = Bitmap(21, 19)
+        bitmap.draw(face(lid: 0), 0, 4)
+        drawHeadCostume(costume, into: &bitmap, headX: 0, headY: 4)
+        let cutOut = Set("bndqmx".compactMap { palette[$0]?.bigEndian })
+        for i in bitmap.pixels.indices where bitmap.pixels[i] != 0 {
+            bitmap.pixels[i] = cutOut.contains(bitmap.pixels[i]) ? 0 : UInt32(0x000000FF).bigEndian
+        }
+        bitmap.pixels[14 * 21 + 10] = 0   // the nose has the same color as the outline
+        if busy {
+            for (j, row) in ["..___.", "._###_", "_#####", "_#####", "_#####", "._###_"].enumerated() {
+                for (i, key) in row.enumerated() where key != "." {
+                    bitmap.pixels[(13 + j) * 21 + 15 + i] = key == "#" ? UInt32(0x000000FF).bigEndian : 0
+                }
+            }
+        }
+        return bitmap.image()
+    }
+
     static let idle = (0..<120).map { frame($0, knead: false, costume: .none, headroom: 0) }
     static let thinking = (0..<48).map { frame($0, knead: true, costume: .none, headroom: 0) }
 

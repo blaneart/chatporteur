@@ -10,6 +10,16 @@ The app leaves the API off on a fresh install and remembers your preference on u
 Chat and the API share the loaded weights. The app prefers port `8766` and picks a
 nearby port if needed. Use the address shown in the inspector.
 
+While the API is on, a tabby sits in the menu bar. It wears the costume of the equipped
+[LoRA adapter](../README.md#use-lora-adapters), has a dot while it answers a request and
+is faded while the server isn't running. Its menu copies the Claude Code command or the
+OpenAI base URL, turns the server on or off, and loads or unloads the model. Closing the
+window moves the app from the Dock to the menu bar, and the server keeps running. Choose
+**Open Chatporteur** there to get the window back. To keep the app in the Dock instead,
+turn off **Show in menu bar** under **Local API server**.
+
+The model answers one request at a time. Requests that arrive together wait their turn.
+
 The app listens on `127.0.0.1` and accepts browser requests only from loopback origins.
 Other local programs can send requests without a key. Turn it off when you don't need it.
 
@@ -19,9 +29,15 @@ the API doesn't report which one is on. A new strength applies from the next req
 Equipping or unequipping waits until the running request is done, and the first
 request after any of these changes reads its whole prompt again.
 
-For Claude Code, click **Copy Claude Code** in the inspector to copy the
-launch command (`ANTHROPIC_BASE_URL=http://127.0.0.1:8766 ANTHROPIC_API_KEY=local claude`,
-adjusted for the active port).
+For Claude Code, click **Copy Claude Code** in the inspector to copy the launch
+command, with the port, context window and model that are in use:
+
+```bash
+CLAUDE_CODE_MAX_CONTEXT_TOKENS=65536 ANTHROPIC_BASE_URL=http://127.0.0.1:8766 ANTHROPIC_API_KEY=local claude --model nemochonk-nano-oq2e
+```
+
+Without the limit, Claude Code assumes a window of 1M tokens and doesn't shorten a long
+conversation before it stops fitting. If you change the context window, copy it again.
 
 ## From the terminal
 

@@ -303,6 +303,13 @@ public final class LocalHTTPServer: @unchecked Sendable {
         configTransform?(&c)
         return c
     }
+    /// Runs on a server thread each time `activeRequests` changes. Read the count there, since calls can arrive out of order.
+    public var onActivityChanged: (@Sendable () -> Void)? {
+        get { stateLock.withLock { _onActivityChanged } }
+        set { stateLock.withLock { _onActivityChanged = newValue } }
+    }
+    /// Requests being answered by the model or waiting for their turn.
+    public var activeRequests: Int { stateLock.withLock { _activeRequests } }
     /// Optional completion hook `(telemetry, totalCompletedRequests)` for live UI telemetry.
     public var onRequestCompleted: (@Sendable (TelemetrySnapshot, Int) -> Void)? {
         get { stateLock.withLock { _onRequestCompleted } }
@@ -319,6 +326,8 @@ public final class LocalHTTPServer: @unchecked Sendable {
     private var _loopStarted = false
     private var _socketsClosed = false
     private var _requestCount = 0
+    private var _activeRequests = 0
+    private var _onActivityChanged: (@Sendable () -> Void)?
     private var _active: [ObjectIdentifier: HTTPConnection] = [:]
     private var _optionsTransform: (@Sendable (inout GenerationOptions) -> Void)?
     private var _configTransform: (@Sendable (inout LocalServerConfig) -> Void)?
@@ -713,6 +722,11 @@ public final class LocalHTTPServer: @unchecked Sendable {
         return prompt.count > limit ? "prompt is too long: \(prompt.count) tokens > \(limit) maximum" : nil
     }
 
+    private func countActive(_ change: Int) {
+        stateLock.withLock { _activeRequests += change }
+        onActivityChanged?()
+    }
+
     private func recordCompletion(_ t: TelemetrySnapshot, toolCalls: [ToolCall]) {
         let count = stateLock.withLock { () -> Int in
             _requestCount += 1
@@ -745,6 +759,8 @@ public final class LocalHTTPServer: @unchecked Sendable {
         if let message = promptTooLong(prompt.tokens, e) {
             c.respond(400, json: OpenAIAPI.error(message, code: "context_length_exceeded")); return
         }
+        countActive(1)
+        defer { countActive(-1) }
         let id = Self.newID("chatcmpl-"), created = Int(Date().timeIntervalSince1970)
         var content = "", reasoning = ""
         var calls: [ToolCall] = []
@@ -814,6 +830,8 @@ public final class LocalHTTPServer: @unchecked Sendable {
         if let message = promptTooLong(prompt.tokens, e) {
             c.respond(400, json: AnthropicAPI.error("invalid_request_error", message)); return
         }
+        countActive(1)
+        defer { countActive(-1) }
         let id = Self.newID("msg_"), model = req.model ?? defaultModel
         var enc = AnthropicAPI.StreamEncoder(id: id, model: model, inputTokens: prompt.tokens.count)
         var content = "", reasoning = ""
