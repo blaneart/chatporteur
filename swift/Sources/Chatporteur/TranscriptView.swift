@@ -162,7 +162,7 @@ struct EmptyStateView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(prompt.prompt)
+            .help(prompt.prompt + "\n\nExamples reason little or not at all, so the answer starts soon.")
         }
     }
 

@@ -53,6 +53,39 @@ final class MessageQueueTests: XCTestCase {
         XCTAssertEqual(try s.store.load(id: a).messages.map(\.content), ["question A", "half and half"], "also on disk")
     }
 
+    func testExamplePromptsReasonLittleAndLeaveTheSettingAlone() async throws {
+        XCTAssertEqual(s.reasoningEffort, .high, "the default")
+        s.useStarter(s.starterPrompts[0])
+        let first = try await app.reply(1)
+        XCTAssertEqual(app.backend.requests.last?.skipsReasoning, true)
+        XCTAssertEqual(s.reasoningEffort, .high)
+
+        // A second example waits its turn, and still has its own effort when it is sent.
+        s.useStarter(s.starterPrompts[1])
+        XCTAssertEqual(s.queuedMessages.map(\.reasoning), [.effort(.low)])
+        first.yield(.content("answer"))
+        first.finish()
+        let second = try await app.reply(2)
+        XCTAssertEqual(app.backend.requests.last?.skipsReasoning, false)
+        XCTAssertEqual(app.backend.requests.last?.reasoningEffort, .low)
+        second.yield(.content("answer"))
+        second.finish()
+        try await app.until("the reply ends") { !s.isGenerating }
+
+        s.send("my own question")
+        let third = try await app.reply(3)
+        XCTAssertEqual(app.backend.requests.last?.skipsReasoning, false, "typed messages use the setting")
+        XCTAssertEqual(app.backend.requests.last?.reasoningEffort, .high)
+        third.yield(.content("answer"))
+        third.finish()
+        try await app.until("the reply ends") { !s.isGenerating }
+
+        s.regenerate()
+        _ = try await app.reply(4)
+        XCTAssertEqual(app.backend.requests.last?.skipsReasoning, false, "so does Retry")
+        XCTAssertEqual(app.backend.requests.last?.reasoningEffort, .high)
+    }
+
     func testMessagesGoOutInOrderWhenRepliesEnd() async throws {
         let a = try await begin("A1")
         s.composerText = "A2"

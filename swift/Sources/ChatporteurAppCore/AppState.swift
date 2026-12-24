@@ -42,10 +42,20 @@ public struct QueuedMessage: Sendable, Equatable, Identifiable {
     public let conversationID: UUID
     public let text: String
     public let attachments: [PendingImageAttachment]
+    /// Reason differently about this message than the setting says.
+    public let reasoning: ReasoningOverride?
 
-    public init(id: UUID = UUID(), conversationID: UUID, text: String, attachments: [PendingImageAttachment] = []) {
+    public init(id: UUID = UUID(), conversationID: UUID, text: String, attachments: [PendingImageAttachment] = [],
+                reasoning: ReasoningOverride? = nil) {
         self.id = id; self.conversationID = conversationID; self.text = text; self.attachments = attachments
+        self.reasoning = reasoning
     }
+}
+
+public enum ReasoningOverride: Sendable, Equatable {
+    /// Answer right away.
+    case skip
+    case effort(ReasoningEffortLevel)
 }
 
 /// How much of the prompt of the running reply has been processed.
@@ -174,6 +184,9 @@ public struct StarterPrompt: Identifiable, Sendable, Equatable {
     public var symbol: String
     public var title: String
     public var prompt: String
+    /// These are often the first thing people try, and Nano can reason about them for over a minute, even at low effort,
+    /// or until it reaches the token limit. So most of them skip it.
+    public var reasoning = ReasoningOverride.skip
 }
 
 /// How many MoE layers `Pack Experts` writes (first N trunk MoE layers; more layers = more RAM saved, more disk).
@@ -545,7 +558,9 @@ public final class AppState {
               prompt: "Write a thread-safe LRU cache in Swift 6 as an actor, with a short usage example."),
         .init(category: "Reasoning", symbol: "function",
               title: "Dice puzzle",
-              prompt: "Two dice are rolled. Given that at least one shows a 6, what is the probability both do? Reason step by step."),
+              prompt: "Two dice are rolled. Given that at least one shows a 6, what is the probability both do? Reason step by step.",
+              // Asked to reason, Nano does so in the answer if it can't do it before. Low effort takes a few seconds.
+              reasoning: .effort(.low)),
         .init(category: "Systems", symbol: "cpu",
               title: "Explain MoE",
               prompt: "Explain how a mixture-of-experts model can stream experts from NVMe with an LFRU cache, and what limits decode speed."),
@@ -1268,20 +1283,21 @@ public final class AppState {
         if !isGenerating, let last = lastPreparation { prepareNextTurn(in: last.chat, since: last.apiRequests) }
     }
 
+    /// Send an example prompt with its own reasoning. The setting stays as it is.
     public func useStarter(_ s: StarterPrompt) {
         activeTab = .chat
-        if acceptsMessages { send(s.prompt) } else { composerText = s.prompt }
+        if acceptsMessages { send(s.prompt, reasoning: s.reasoning) } else { composerText = s.prompt }
     }
 
     /// Send a message in the open chat, or queue it while the model is busy or not loaded yet.
-    public func send(_ text: String, attachments: [PendingImageAttachment] = []) {
+    public func send(_ text: String, attachments: [PendingImageAttachment] = [], reasoning: ReasoningOverride? = nil) {
         guard acceptsMessages else { return }
         let id = selectedConversation?.id ?? newConversation()
-        send(text, attachments: attachments, in: id)
+        send(text, attachments: attachments, reasoning: reasoning, in: id)
     }
 
-    private func send(_ text: String, attachments: [PendingImageAttachment], in id: UUID) {
-        let message = QueuedMessage(conversationID: id, text: text, attachments: attachments)
+    private func send(_ text: String, attachments: [PendingImageAttachment], reasoning: ReasoningOverride? = nil, in id: UUID) {
+        let message = QueuedMessage(conversationID: id, text: text, attachments: attachments, reasoning: reasoning)
         guard loadState.isReady else {
             queuedMessages.append(message)
             if !loadState.isLoading { load() }   // sends the queue once the model is ready
@@ -1334,7 +1350,7 @@ public final class AppState {
         guard var i = index(of: message.conversationID) else { return false }
         conversations[i].append(ChatMessage(role: .user, content: message.text, attachments: saved))
         i = bumpToTop(i)
-        startAssistantTurn(in: i, backend: backend)
+        startAssistantTurn(in: i, backend: backend, reasoning: message.reasoning)
         return true
     }
 
@@ -1379,11 +1395,13 @@ public final class AppState {
     }
 
     /// The request that continues a chat with the current settings.
-    private func request(for rec: ConversationRecord) -> InferenceRequest {
-        InferenceRequest(messages: promptMessages(for: rec), reasoningEffort: reasoningEffort,
-                         temperature: temperature, topP: topP, repetitionPenalty: repetitionPenalty,
-                         loopBreaker: loopBreaker, maxTokens: maxTokens, speculative: speculativeEnabled,
-                         optimizations: optimizations, conversationID: rec.id)
+    private func request(for rec: ConversationRecord, reasoning: ReasoningOverride? = nil) -> InferenceRequest {
+        var effort = reasoningEffort
+        if case .effort(let e) = reasoning { effort = e }
+        return InferenceRequest(messages: promptMessages(for: rec), reasoningEffort: effort,
+                                temperature: temperature, topP: topP, repetitionPenalty: repetitionPenalty,
+                                loopBreaker: loopBreaker, maxTokens: maxTokens, speculative: speculativeEnabled,
+                                optimizations: optimizations, conversationID: rec.id, skipsReasoning: reasoning == .skip)
     }
 
     /// Let the model read the finished answer in the background while the user does. The next prompt contains it without
@@ -1400,11 +1418,11 @@ public final class AppState {
         }
     }
 
-    private func startAssistantTurn(in i: Int, backend: any InferenceBackend) {
+    private func startAssistantTurn(in i: Int, backend: any InferenceBackend, reasoning: ReasoningOverride? = nil) {
         preparation.cancel()
         lastPreparation = nil
         let apiRequests = preparation.apiRequests
-        let request = request(for: conversations[i])
+        let request = request(for: conversations[i], reasoning: reasoning)
         let adapter = activeAdapter
         let msg = ChatMessage(role: .assistant, content: "", model: selectedModel,
                               adapterID: adapter?.id, adapterName: adapter?.name,
