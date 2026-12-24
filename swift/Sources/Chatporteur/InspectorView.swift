@@ -819,6 +819,16 @@ struct SamplingSection: View {
                 Slider(value: Binding(get: { min(max(Double(state.maxTokens), 64), Double(sliderUpper)) },
                                       set: { state.maxTokens = Int($0) }),
                        in: 64...Double(sliderUpper), step: 64)
+                HStack(alignment: .firstTextBaseline) {
+                    Text("Up to \(state.replyLimit(for: state.reasoningEffort).reasoning.formatted()) for reasoning")
+                        .font(.system(size: 10)).monospacedDigit().foregroundStyle(.tertiary)
+                    Spacer()
+                    if state.customMaxTokens != nil {
+                        Button("Automatic") { state.customMaxTokens = nil }
+                            .buttonStyle(.link).font(.system(size: 10))
+                            .help("Choose the limit by reasoning effort")
+                    }
+                }
             }
 
             Toggle(isOn: $state.loopBreaker) {

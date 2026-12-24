@@ -216,6 +216,7 @@ struct PromptComposerView: View {
                         TabbyView(model: state.selectedModel, placement: .composer, thinking: state.isAnsweringSelectedChat, costume: state.activeTabbyCostume.sprite)
                     }
                     if state.showsMicrophone { DictationButton() }
+                    if state.canAnswerNow { answerNowButton }
                     if state.isAnsweringSelectedChat { stopButton }
                     if !state.isAnsweringSelectedChat || state.canSend { sendButton }
                 }
@@ -278,6 +279,19 @@ struct PromptComposerView: View {
         case .idle where state.acceptsMessages: return "Ask Mistral anything. \(state.selectedModel.label) loads when you send…"
         default: return state.setupStage == nil ? "Load a model in the Inspector, then type a message…" : "Follow the steps above to start chatting"
         }
+    }
+
+    private var answerNowButton: some View {
+        Button { state.answerNow() } label: {
+            Text("Answer now")
+                .font(.system(size: 13, weight: .semibold))
+                .frame(width: 98, height: 36)
+                .background(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.separator))
+                .foregroundStyle(Theme.ink)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Stop thinking and write the answer")
     }
 
     private var stopButton: some View {

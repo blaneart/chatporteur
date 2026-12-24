@@ -502,6 +502,38 @@ final class HotSessionTests: XCTestCase {
         }
     }
 
+    /// A limit and a request both close the reasoning, after which the model goes on with the answer.
+    func testReasoningEndsAtItsLimitOrOnRequest() throws {
+        for mtp in [false, true] {
+            let p = prompt(50, 29)
+            let free = try cold(p, 24, mtp: mtp)
+            let start = free[0], end = (100...).first { !free.contains($0) }!
+            let e = try makeEngine(slots: 3, mtp: mtp, tokenizer: try makeThinkTokenizer(thinkStartId: start, thinkEndId: end))
+            func run(_ set: (inout GenerationOptions) -> Void, onToken: @escaping (Int) -> Void = { _ in }) throws -> [Int] {
+                var o = opts(24, mtp: mtp, cache: false)
+                set(&o)
+                var n = 0
+                return try e.generateTokens(prompt: p, options: o) { if case .token = $0 { n += 1; onToken(n) } }.tokens
+            }
+            XCTAssertEqual(try run { _ in }, free, "nothing closes it by itself, MTP=\(mtp)")
+
+            let limited = try run { $0.reasoningLimit = 8 }
+            let at = try XCTUnwrap(limited.firstIndex(of: end), "MTP=\(mtp)")
+            // Drafts are accepted several at a time, so it can end a few tokens late, never early.
+            XCTAssertTrue((8...12).contains(at), "closed at \(at), MTP=\(mtp)")
+            XCTAssertEqual(Array(limited[..<at]), Array(free[..<at]), "the reasoning itself doesn't change")
+            XCTAssertEqual(limited.count, 24, "the answer gets the rest")
+            XCTAssertEqual(limited.filter { $0 == end }.count, 1)
+            XCTAssertEqual(Array(limited[(at + 1)...]), try cold(p + limited[...at], 23 - at, mtp: mtp),
+                           "the model reads the closed block like any other prompt, MTP=\(mtp)")
+
+            let stop = ReasoningStop()
+            let stopped = try run({ $0.reasoningStop = stop }, onToken: { if $0 == 5 { stop.request() } })
+            let when = try XCTUnwrap(stopped.firstIndex(of: end), "MTP=\(mtp)")
+            XCTAssertTrue((5...9).contains(when), "closed at \(when), MTP=\(mtp)")
+        }
+    }
+
     /// Two chats sharing a system prompt prefix captured via `checkpointPositions`: the second chat hits `.checkpoint`
     /// even after the first chat completes and displaces into a longer `.session`, and matches cold bit-exact even
     /// when the very next token after `sysLen` diverges.

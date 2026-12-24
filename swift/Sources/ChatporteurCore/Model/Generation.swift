@@ -17,6 +17,10 @@ public struct GenerationOptions: Sendable {
     /// (or closes `[/THINK]` if trapped inside reasoning). Changes the output once it fires, so `LoopDetector` only
     /// flags long runs: ordinary repetition (tables, zero matrices, identical records) must pass untouched.
     public var loopBreaker: Bool = true
+    /// Close `[/THINK]` once the reply has this many tokens, which leaves the rest of `maxTokens` for the answer.
+    public var reasoningLimit: Int? = nil
+    /// Close `[/THINK]` as soon as this is requested.
+    public var reasoningStop: ReasoningStop? = nil
     public var seed: UInt64 = 0
     public var reasoningEffort: ReasoningEffort = .high
     public var useMTP: Bool = true

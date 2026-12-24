@@ -414,7 +414,7 @@ public final class AppState {
     }
     public var maxContext: Int = 32_768 {
         didSet {
-            if !restoring && maxTokens > maxContext { maxTokens = maxContext }
+            if !restoring, let custom = customMaxTokens, custom > maxContext { customMaxTokens = maxContext }
             runtimeChanged(oldValue != maxContext, offload: false)
             packedInputsChanged(oldValue != maxContext)
         }
@@ -452,7 +452,12 @@ public final class AppState {
     public var topP: Double = 0.95 { didSet { persist() } }
     public var repetitionPenalty: Double = 1.0 { didSet { persist(); syncLiveAPIOptions() } }
     public var loopBreaker = true { didSet { persist(); syncLiveAPIOptions() } }
-    public var maxTokens: Int = 4_096 { didSet { persist(); syncLiveAPIOptions() } }
+    /// Tokens per reply that the user chose. Nil: `ReplyLimit` picks a number for the effort.
+    public var customMaxTokens: Int? { didSet { persist(); syncLiveAPIOptions() } }
+    public var maxTokens: Int {
+        get { replyLimit(for: reasoningEffort).total }
+        set { customMaxTokens = newValue }
+    }
     public var speculativeEnabled = true { didSet { persist(); syncLiveAPIOptions() } }
     public var systemPrompt: String = "" { didSet { persist() } }
     /// Collapse the reasoning drawer once the answer starts streaming (off: reasoning stays visible). UI only.
@@ -588,6 +593,7 @@ public final class AppState {
     private var apiServerActivity: NSObjectProtocol?
     private let liveAPIOptions = LiveAPIOptionsBox()
     private var generationTask: Task<Void, Never>?
+    private var answerRequested = false
     private let preparation = NextTurnPreparation()
     /// What the last finished reply had the app prepare, to start over after a dictation interrupted it.
     @ObservationIgnored private var lastPreparation: (chat: UUID, apiRequests: Int)?
@@ -1382,6 +1388,20 @@ public final class AppState {
         generationTask?.cancel()
     }
 
+    /// The open chat's reply is still reasoning, so the user can ask for the answer.
+    public var canAnswerNow: Bool {
+        guard isAnsweringSelectedChat, !answerRequested, !nativeDemoMode,
+              let reply = selectedConversation?.messages.last(where: { $0.id == streamingMessageID }) else { return false }
+        return !reply.reasoning.isEmpty && reply.content.isEmpty
+    }
+
+    /// End the reasoning of the running reply and start the answer.
+    public func answerNow() {
+        guard canAnswerNow else { return }
+        answerRequested = true
+        backend?.answerNow()
+    }
+
     func promptMessages(for rec: ConversationRecord) -> [PromptMessage] {
         var out: [PromptMessage] = []
         let sys = systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1405,13 +1425,19 @@ public final class AppState {
         return out
     }
 
+    public func replyLimit(for effort: ReasoningEffortLevel) -> ReplyLimit {
+        customMaxTokens.map { ReplyLimit(total: $0) } ?? ReplyLimit(for: effort, context: maxContext)
+    }
+
     /// The request that continues a chat with the current settings.
     private func request(for rec: ConversationRecord, reasoning: ReasoningOverride? = nil) -> InferenceRequest {
         var effort = reasoningEffort
         if case .effort(let e) = reasoning { effort = e }
+        let limit = replyLimit(for: effort)
         return InferenceRequest(messages: promptMessages(for: rec), reasoningEffort: effort,
                                 temperature: temperature, topP: topP, repetitionPenalty: repetitionPenalty,
-                                loopBreaker: loopBreaker, maxTokens: maxTokens, speculative: speculativeEnabled,
+                                loopBreaker: loopBreaker, maxTokens: limit.total, reasoningLimit: limit.reasoning,
+                                speculative: speculativeEnabled,
                                 optimizations: optimizations, conversationID: rec.id, skipsReasoning: reasoning == .skip)
     }
 
@@ -1463,6 +1489,7 @@ public final class AppState {
         streamingMessageID = msg.id
         generatingConversationID = convID
         isGenerating = true
+        answerRequested = false
         liveMetrics = nil
         promptProgress = nil
         errorBanner = nil
@@ -1935,7 +1962,7 @@ public final class AppState {
 
     private func syncLiveAPIOptions() {
         liveAPIOptions.update(optimizations: optimizations, speculative: speculativeEnabled,
-                              effort: reasoningEffort.core, maxTokens: maxTokens,
+                              effort: reasoningEffort.core, maxTokens: customMaxTokens ?? 4_096,
                               repetitionPenalty: repetitionPenalty, loopBreaker: loopBreaker)
     }
 
@@ -2396,7 +2423,7 @@ public final class AppState {
         static let loadAtLaunch = "load.atLaunch"
         static let effort = "reasoningEffort", temp = "temperature", topP = "topP"
         static let repPenalty = "repetitionPenalty", loopBreaker = "loopBreaker"
-        static let maxTok = "maxTokens", spec = "speculative"
+        static let customMaxTokens = "maxTokens.custom", spec = "speculative"
         static let system = "systemPrompt"
         static let fastDraftHead = "opt.fastDraftHead", fastMoE = "opt.fastMoEKernel", pld = "opt.usePLD"
         static let adaptiveMTP = "opt.adaptiveMTP", lowLatency = "opt.lowLatencyScheduling"
@@ -2409,6 +2436,8 @@ public final class AppState {
         static let adapterScale = "lora.scale"
         /// Set while the model loads at launch.
         static let autoLoading = "autoLoad.running"
+        /// Earlier versions always saved the limit, even when it was the default.
+        static let oldMaxTokens = "maxTokens", oldDefaultMaxTokens = 4_096
         /// Flash Turbo left the app on 2026-12-22. The key is only used to clear what earlier versions saved.
         static let retiredFlashTurbo = "opt.flashTurbo"
     }
@@ -2452,7 +2481,8 @@ public final class AppState {
         if d.object(forKey: Key.topP) != nil { topP = min(max(d.double(forKey: Key.topP), 0.05), 1.0) }
         if d.object(forKey: Key.repPenalty) != nil { repetitionPenalty = min(max(d.double(forKey: Key.repPenalty), 1.0), 2.0) }
         if d.object(forKey: Key.loopBreaker) != nil { loopBreaker = d.bool(forKey: Key.loopBreaker) }
-        if d.object(forKey: Key.maxTok) != nil { maxTokens = max(16, d.integer(forKey: Key.maxTok)) }
+        if let v = (d.object(forKey: Key.customMaxTokens) ?? d.object(forKey: Key.oldMaxTokens)) as? Int,
+           d.object(forKey: Key.customMaxTokens) != nil || v != Key.oldDefaultMaxTokens { customMaxTokens = max(16, v) }
         if d.object(forKey: Key.spec) != nil { speculativeEnabled = d.bool(forKey: Key.spec) }
         if let v = d.string(forKey: Key.system) { systemPrompt = v }
         if d.object(forKey: Key.fastDraftHead) != nil { fastDraftHead = d.bool(forKey: Key.fastDraftHead) }
@@ -2496,7 +2526,9 @@ public final class AppState {
         d.set(topP, forKey: Key.topP)
         d.set(repetitionPenalty, forKey: Key.repPenalty)
         d.set(loopBreaker, forKey: Key.loopBreaker)
-        d.set(maxTokens, forKey: Key.maxTok)
+        if let customMaxTokens { d.set(customMaxTokens, forKey: Key.customMaxTokens) }
+        else { d.removeObject(forKey: Key.customMaxTokens) }
+        d.removeObject(forKey: Key.oldMaxTokens)
         d.set(speculativeEnabled, forKey: Key.spec)
         d.set(systemPrompt, forKey: Key.system)
         d.set(fastDraftHead, forKey: Key.fastDraftHead)

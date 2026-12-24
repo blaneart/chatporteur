@@ -86,6 +86,36 @@ final class MessageQueueTests: XCTestCase {
         XCTAssertEqual(app.backend.requests.last?.reasoningEffort, .high)
     }
 
+    func testAnswerNowIsOfferedWhileTheOpenChatIsReasoning() async throws {
+        let a = try await begin("question A")
+        XCTAssertFalse(s.canAnswerNow, "nothing to end yet")
+        app.backend.replies[0].yield(.reasoning("Let me check. "))
+        try await app.until("the reasoning arrives") { s.canAnswerNow }
+        _ = s.newConversation()
+        XCTAssertFalse(s.canAnswerNow, "another chat is open")
+        s.select(a)
+
+        s.answerNow()
+        XCTAssertEqual(app.backend.answersNow, 1)
+        XCTAssertFalse(s.canAnswerNow, "asked once")
+        s.answerNow()
+        XCTAssertEqual(app.backend.answersNow, 1)
+        app.backend.replies[0].yield(.content("answer"))
+        app.backend.replies[0].finish()
+        try await app.until("the reply ends") { !s.isGenerating }
+        XCTAssertEqual(texts(a), ["question A", "answer"])
+
+        s.send("again")
+        let second = try await app.reply(2)
+        second.yield(.reasoning("Hmm. "))
+        try await app.until("the next reply can be hurried too") { s.canAnswerNow }
+        try await Task.sleep(for: .milliseconds(50))   // the app shows new text at most 30 times a second
+        second.yield(.content("yes"))
+        try await app.until("the answer has begun") { !s.canAnswerNow }
+        second.finish()
+        try await app.until("the reply ends") { !s.isGenerating }
+    }
+
     func testMessagesGoOutInOrderWhenRepliesEnd() async throws {
         let a = try await begin("A1")
         s.composerText = "A2"

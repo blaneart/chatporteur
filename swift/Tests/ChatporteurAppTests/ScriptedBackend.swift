@@ -41,6 +41,9 @@ final class ScriptedBackend: InferenceBackend, @unchecked Sendable {
     }
     func unload() async {}
     func loadedEngine() async -> (engine: MistralEngine, modelName: String)? { engine.map { ($0, "scripted") } }
+    private var _answersNow = 0
+    var answersNow: Int { lock.withLock { _answersNow } }
+    func answerNow() { lock.withLock { _answersNow += 1 } }
     func keepRetryState() { lock.withLock { _keptRetryStates += 1 } }
     func applyLoRA(path: String?, scale: Float) async throws -> LoadedLoRASummary? {
         while holdsLoRA { try? await Task.sleep(for: .milliseconds(5)) }
