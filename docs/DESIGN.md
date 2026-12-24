@@ -117,6 +117,16 @@ after a restart. It checks that the weights haven't changed, and the app and `se
 share it. Chats aren't reused after a restart if the model is on an exFAT disk. Deleting a
 chat in the app deletes its saved copy, and turning the disk cache off deletes them all.
 
+**Images.** The app starts reading an image as soon as you attach it, while you're still
+typing. That works because images come before the text of a message. On Nano, a 1000-pixel
+screenshot takes about 9 seconds to read and a 1540×1540 image about 75. If that's done
+before you send, the answer starts in about a second. If you send sooner, you only wait for
+the rest.
+
+If you remove the image, the model goes back to the conversation before it. An image you
+never send isn't saved to the disk cache. Encoding needs up to 1.1 GiB of extra GPU memory,
+so a very long chat steps out of GPU memory until it's done.
+
 **Staying in memory.** macOS only protects the model while the GPU is using it. A few
 seconds later, it may move parts of it to the SSD, and the next reply can take a minute or
 more to start. So the app [touches the model](../swift/Sources/ChatporteurAppCore/Dictation/MemoryKeeper.swift)

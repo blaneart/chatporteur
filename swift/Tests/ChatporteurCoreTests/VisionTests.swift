@@ -364,40 +364,12 @@ final class VisionTests: XCTestCase {
         cfg.imageEndTokenId = 13
 
         let store = try SyntheticCheckpoint.build(config: cfg, context: ctx, seed: 7)
-        // Add synthetic BF16 Pixtral vision tower + projector weights
-        var rng = SplitMix64(seed: 777)
-        func addBF16(_ name: String, _ shape: [Int], scale: Float = 0.08) throws {
-            let n = shape.reduce(1, *)
-            let arr: [UInt16] = (0..<n).map { _ in BF16.fromFloat(Float(rng.uniform() * 2 - 1) * scale) }
-            try store.add(name, dtype: .bf16, shape: shape, array: arr)
-        }
-        func addNorm(_ name: String, _ dim: Int) throws {
-            let arr: [UInt16] = (0..<dim).map { _ in BF16.fromFloat(1.0) }
-            try store.add(name, dtype: .bf16, shape: [dim], array: arr)
-        }
-        let vd = 64, vi = 128, td = cfg.hiddenSize
-        try addBF16("vision_tower.patch_conv.weight", [vd, 14, 14, 3], scale: 0.04)
-        try addNorm("vision_tower.ln_pre.weight", vd)
-        for l in 0..<2 {
-            let p = "vision_tower.transformer.layers.\(l)"
-            try addNorm("\(p).attention_norm.weight", vd)
-            try addBF16("\(p).attention.q_proj.weight", [vd, vd])
-            try addBF16("\(p).attention.k_proj.weight", [vd, vd])
-            try addBF16("\(p).attention.v_proj.weight", [vd, vd])
-            try addBF16("\(p).attention.o_proj.weight", [vd, vd])
-            try addNorm("\(p).ffn_norm.weight", vd)
-            try addBF16("\(p).feed_forward.gate_proj.weight", [vi, vd])
-            try addBF16("\(p).feed_forward.up_proj.weight", [vi, vd])
-            try addBF16("\(p).feed_forward.down_proj.weight", [vd, vi])
-        }
-        try addNorm("multi_modal_projector.norm.weight", vd)
-        try addBF16("multi_modal_projector.patch_merger.merging_layer.weight", [vd, vd * 4])
-        try addBF16("multi_modal_projector.linear_1.weight", [td, vd])
-        try addBF16("multi_modal_projector.linear_2.weight", [td, td])
+        try SyntheticCheckpoint.addVision(to: store, config: cfg)
 
         var eo = EngineOptions()
         eo.maxContext = 512
         eo.prefillChunkRows = 32
+        eo.contextGrowthStep = 128
         let engine = try MistralEngine(config: cfg, weights: store, options: eo, context: ctx)
         XCTAssertTrue(engine.supportsVision)
 
@@ -467,14 +439,92 @@ final class VisionTests: XCTestCase {
                 _ = try engine.generateTokens(prompt: prompt(imgA), options: opts, isCancelled: { engine.position >= 32 })
                 return engine.liveTokens.count
             }
-            XCTAssertEqual(try cancelAfterOneChunk(), offset == 2 ? 32 : 0, "half an image is not kept")
+            XCTAssertEqual(try cancelAfterOneChunk(), 32, "half an image is kept too")
+            XCTAssertEqual(engine.liveMediaSpans, prompt(imgA).mediaSpans)
             let (resumed, telResumed) = try engine.generateTokens(prompt: prompt(imgA), options: opts)
-            XCTAssertEqual(telResumed.cachedPrefixTokens, offset == 2 ? 32 : 0)
+            XCTAssertEqual(telResumed.cachedPrefixTokens, 32)
             XCTAssertEqual(resumed, try engine.generateTokens(prompt: prompt(imgA), options: coldOpts).tokens)
             _ = try cancelAfterOneChunk()
             let (_, telOther) = try engine.generateTokens(prompt: prompt(imgB), options: opts)
             XCTAssertEqual(telOther.cachedPrefixTokens, 0, "another image can't reuse it")
         }
+
+        // Stopped while an image is encoded: the state before it stays, and the same image goes on where it was
+        let encoder = try XCTUnwrap(engine.visionEncoder)
+        for (next, layers) in [(imgA, 1), (imgB, 2)] {
+            engine.reset()
+            engine.sessionPool.removeAll()
+            encoder.clearCache()
+            _ = try engine.generateTokens(prompt: baseTokens[..<2] + [30, 31], options: opts)
+            let before = engine.liveTokens, rest = [10, 10, 12, 10, 10, 13, 20, 21, 4]
+            func prompt(_ image: ImageInput) -> MultimodalPrompt {
+                MultimodalPrompt(tokens: before + rest,
+                                 images: [ScheduledImage(image: image, span: MediaSpan(position: before.count, count: 6, digest: image.digest64),
+                                                         mergedRows: 2, mergedCols: 2, tokenPositions: [0, 1, 3, 4].map { $0 + before.count })])
+            }
+            let start = encoder.layersRun
+            let (none, stopped) = try engine.generateTokens(prompt: prompt(imgA), options: opts, isCancelled: { encoder.layersRun > start })
+            XCTAssertEqual(none, [])
+            XCTAssertEqual(encoder.layersRun, start + 1)
+            XCTAssertEqual(stopped.cachedPrefixTokens, before.count)
+            XCTAssertEqual(engine.liveTokens, before)
+            let (tokens, t) = try engine.generateTokens(prompt: prompt(next), options: opts)
+            XCTAssertEqual(t.cachedPrefixTokens, before.count)
+            XCTAssertEqual(encoder.layersRun, start + 1 + layers, "only the same image can go on")
+            encoder.clearCache()
+            XCTAssertEqual(tokens, try engine.generateTokens(prompt: prompt(next), options: coldOpts).tokens)
+        }
+
+        // 6. A long conversation makes room for the encoder and continues as if nothing happened
+        func turns(limited: Bool) throws -> [Int] {
+            engine.reset()
+            engine.sessionPool.removeAll()
+            engine.visionEncoder?.clearCache()
+            engine.gpuMemoryLimit = .max
+            let text = (0..<340).map { 20 + $0 * 7 % 400 }
+            let first = try engine.generateTokens(prompt: text, options: opts).tokens
+            XCTAssertGreaterThan(engine.contextCapacity, 128)
+            let start = text.count + first.count
+            let next = MultimodalPrompt(tokens: text + first + baseTokens[2...],
+                                        images: [ScheduledImage(image: imgA, span: MediaSpan(position: start, count: 6, digest: imgA.digest64),
+                                                                mergedRows: 2, mergedCols: 2, tokenPositions: imgPos.map { $0 - 2 + start })])
+            // The caches fit beside the reserve for replies, but the encoder needs more than that.
+            if limited { engine.gpuMemoryLimit = ctx.device.currentAllocatedSize + (384 << 20) }
+            var smallest = Int.max
+            let (tokens, t) = try engine.generateTokens(prompt: next, options: opts, isCancelled: {
+                smallest = min(smallest, engine.contextCapacity)
+                return false
+            })
+            XCTAssertEqual(smallest, limited ? 128 : engine.contextCapacity)
+            XCTAssertGreaterThan(t.visionEncodeSeconds, 0)
+            XCTAssertGreaterThanOrEqual(t.cachedPrefixTokens, start - 1)
+            XCTAssertEqual(engine.liveTokens.count, next.tokens.count + tokens.count - 1)
+            engine.gpuMemoryLimit = .max
+            return tokens
+        }
+        XCTAssertEqual(try turns(limited: true), try turns(limited: false))
+    }
+
+    /// Needs the real vision weights, but not the language model.
+    func testTheEncoderStaysWithinItsEstimate() throws {
+        guard FileManager.default.fileExists(atPath: realModelDir + "/config.json") else {
+            throw XCTSkip("real Nano checkpoint not present")
+        }
+        let ctx = try MetalContext.shared(), cfg = try MistralModelConfig.load(path: realModelDir)
+        let enc = try XCTUnwrap(PixtralVisionEncoder(config: cfg, source: .safetensors(try SafetensorsReader(path: realModelDir)), context: ctx))
+        let before = ctx.device.currentAllocatedSize
+        final class Peak: @unchecked Sendable { var bytes = 0, done = false }
+        let peak = Peak(), device = ctx.device
+        let sampler = Thread { while !peak.done { peak.bytes = max(peak.bytes, device.currentAllocatedSize); usleep(500) } }
+        sampler.start()
+        let image = ImageInput(data: makeTestPNG(width: 1540, height: 1540), mimeType: "image/png")
+        let out = try autoreleasepool { try enc.encode(image: image) }
+        peak.done = true
+        let used = peak.bytes - before, estimate = enc.workingBytes(tokens: out.tokenCount)
+        print(String(format: "1540x1540: %.2f s, peak %.3f GiB, estimate %.3f GiB", out.encodeSeconds, Double(used) / 1_073_741_824,
+                     Double(estimate) / 1_073_741_824))
+        XCTAssertLessThanOrEqual(used, estimate)
+        XCTAssertGreaterThan(used, estimate / 2)
     }
 
     // MARK: - Real Nano Pixtral Numerical Parity vs MLX Reference
