@@ -76,8 +76,13 @@ it is about 9% faster than Flash on long replies and no faster on short ones.
 Most long replies still differ from Flash in wording. These are small local
 suites, not full benchmarks such as GPQA or SWE-bench.
 
-**Does speculative decoding help?** Both models now get a bit-exact speedup from
-speculative decoding by default. On a separate
+**Does speculative decoding help?** Yes, and it is on by default for both models.
+The full model checks every drafted token, so greedy replies usually match serial
+decoding, but not always. Checking several tokens at once can change the last bits
+of a number and flip a near tie. In a check of ten 192-token Nano replies on
+2026-12-24, nine matched and one split where the top two tokens were almost equal.
+
+On a separate
 [128-token test](docs/BENCHMARKS.md#decode-throughput), Nano rose from 37.2 to
 **55.7 tokens/s** (1.50×, 55 ms prefill) using a single-command-buffer 2+1
 speculative tree and certified exact output head — and reached **59.2 tokens/s**
@@ -87,8 +92,8 @@ rose from 7.0 to **9.5 tokens/s** median (9.6 peak, +36% vs serial; up from 6.1
 with plain MTP) warm and **6.7 tokens/s** cold (4.87 s prefill) via
 **self-speculative prefetching** — drafting from resident RAM while streaming
 predicted missing experts from SSD in the background (97.4% hit rate on
-predicted misses, zero late arrivals). Both standard modes matched their serial
-token sequences bit-for-bit across all 128 tokens. Flash Turbo reached
+predicted misses, zero late arrivals). In this test, both standard modes matched
+their serial replies on all 128 tokens. Flash Turbo reached
 **9.6 tokens/s** warm and **7.0 tokens/s** on a fresh engine, against 9.5 and
 6.6 for Flash in the same session.
 Decode rates include reasoning tokens and exclude prompt processing.
