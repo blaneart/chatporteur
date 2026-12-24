@@ -1,0 +1,35 @@
+docs/DESIGN.md
+  s_657c8da0829ca0::t_0178efb9f6c7ff 192-199
+swift/Sources/Chatporteur/InfoButton.swift
+  s_657c8da0829ca0::t_2e671dcc6cda03 88
+swift/Sources/ChatporteurAppCore/AppState.swift
+  s_657c8da0829ca0::t_b437ac70f97fdb 1164,1198
+swift/Sources/ChatporteurAppCore/Dictation/MemoryKeeper.swift
+  s_657c8da0829ca0::t_941c4d047978c4 1-56
+swift/Sources/ChatporteurAppCore/Dictation/SpeechHost.swift
+  s_657c8da0829ca0::t_e215e544e2eddc 4,14,17-37,56-57,60-65
+swift/Sources/ChatporteurCore/Metal/MetalContext.swift
+  s_657c8da0829ca0::t_34e9748f8f63bb 369-370,597,602-642,648
+swift/Sources/ChatporteurCore/Model/MistralEngine.swift
+  s_657c8da0829ca0::t_f11de4d6a49f80 542-545,1309-1318,3666
+swift/Tests/ChatporteurAppTests/DictationTests.swift
+  s_657c8da0829ca0::t_57eada74d975c9 312-313,363-369
+swift/Tests/ChatporteurCoreTests/ResidencyTests.swift
+  s_657c8da0829ca0::t_412e1f562c7f9e 44-87
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f43074315662a1dddd47f9f359cd8890b0c3c87e",
+  "prompts": {},
+  "sessions": {
+    "s_657c8da0829ca0": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "454139a4-9281-4ff5-b35f-432b24e5403b",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
