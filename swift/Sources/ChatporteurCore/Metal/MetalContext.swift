@@ -366,6 +366,8 @@ public final class MetalContext: @unchecked Sendable {
         return p
     }()
     private var residencySet: (any MTLResidencySet)?
+    /// Buffers `makeRoom` unpinned for now.
+    private var unpinned: [MTLBuffer] = []
 
     public static let pageSize: Int = Int(getpagesize())
 
@@ -592,8 +594,50 @@ public final class MetalContext: @unchecked Sendable {
         guard let rs = residencySet, !buffers.isEmpty else { return }
         lock.lock(); defer { lock.unlock() }
         for b in buffers { rs.removeAllocation(b) }
+        unpinned.removeAll { u in buffers.contains { $0 === u } }
         rs.commit()
         if rs.allocationCount == 0 { rs.endResidency() }
+    }
+
+    /// Use the pinned buffers for a moment, so that macOS keeps them in memory. It can move them out when the GPU hasn't
+    /// used them for a few seconds and something else needs room. Blocks until they are in memory.
+    public func touchResident() {
+        lock.lock()
+        let pinned = residencySet.map { $0.allocationCount > 0 } ?? false
+        if pinned { residencySet?.requestResidency() }
+        lock.unlock()
+        // The residency set belongs to the queue, so any work on it needs all of its buffers in memory.
+        guard pinned, let cb = queue.makeCommandBuffer(), let e = cb.makeComputeCommandEncoder() else { return }
+        e.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
+    }
+
+    /// Unpin at least `bytes` of buffers, so that another model fits on the GPU beside the rest. macOS fails command buffers
+    /// when everything pinned and in use exceeds its limit. The buffers stay allocated and usable.
+    public func makeRoom(bytes: Int) {
+        guard let rs = residencySet else { return }
+        lock.lock(); defer { lock.unlock() }
+        var room = unpinned.reduce(0) { $0 + $1.length }
+        guard room < bytes else { return }
+        // Buffers of up to 1 GiB first: a checkpoint file can be one buffer of 5 GiB, far more than needed.
+        let pinned = rs.allAllocations.compactMap { $0 as? MTLBuffer }.sorted { $0.length > $1.length }
+        for b in pinned.filter({ $0.length <= 1 << 30 }) + pinned.filter({ $0.length > 1 << 30 }) {
+            guard room < bytes else { break }
+            rs.removeAllocation(b)
+            unpinned.append(b)
+            room += b.length
+        }
+        rs.commit()
+    }
+
+    /// Pin what `makeRoom` unpinned.
+    public func takeBackRoom() {
+        lock.lock()
+        let buffers = unpinned
+        unpinned = []
+        lock.unlock()
+        makeResident(buffers)
     }
 
     /// Drop every pinned allocation.
@@ -601,6 +645,7 @@ public final class MetalContext: @unchecked Sendable {
         guard let rs = residencySet else { return }
         lock.lock(); defer { lock.unlock() }
         rs.removeAllAllocations()
+        unpinned = []
         rs.commit()
         rs.endResidency()
     }

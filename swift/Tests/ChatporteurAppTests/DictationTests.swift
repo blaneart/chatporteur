@@ -309,6 +309,8 @@ final class DictationTests: XCTestCase {
         let gib = 1 << 30
         XCTAssertFalse(SpeechHost.fitsTogether(allocated: 35 * gib, limit: 37 * gib), "Nano on a 48 GB Mac")
         XCTAssertTrue(SpeechHost.fitsTogether(allocated: 35 * gib, limit: 48 * gib), "Nano on a 64 GB Mac")
+        XCTAssertEqual(Double(SpeechHost.roomNeeded(allocated: 35 * gib, limit: 37 * gib)) / Double(gib), 2.4, accuracy: 0.01)
+        XCTAssertEqual(SpeechHost.roomNeeded(allocated: 20 * gib, limit: 37 * gib), 0)
     }
 
     func testResamplesMicrophoneBuffersWithoutGaps() throws {
@@ -357,5 +359,12 @@ final class DictationTests: XCTestCase {
         XCTAssertFalse(d.isInstalled)
         d.discardPartial()
         XCTAssertFalse(d.canResume)
+    }
+
+    func testChatModelIsProtectedWhileInUse() {
+        XCTAssertTrue(MemoryKeeper.protects(dictating: true, lastUse: -.infinity, now: 1_000), "nothing said yet")
+        XCTAssertTrue(MemoryKeeper.protects(dictating: false, lastUse: 1_000, now: 1_100))
+        XCTAssertFalse(MemoryKeeper.protects(dictating: false, lastUse: 1_000, now: 1_200), "other apps get the memory back")
+        XCTAssertFalse(MemoryKeeper.protects(dictating: false, lastUse: -.infinity, now: 1_000), "loaded but never used")
     }
 }

@@ -1161,6 +1161,7 @@ public final class AppState {
         errorBanner = nil
         preparation.cancel()
         let speech = speech
+        speech.dictationStarted()
         dictation.start(model: model) { speech.takeTurn($0) }
     }
 
@@ -1194,6 +1195,7 @@ public final class AppState {
     }
 
     private func dictationEnded(_ result: Dictation.End) {
+        speech.dictationEnded()
         let pending = pendingDictationSend
         pendingDictationSend = nil
         if case .failed(let error) = result { errorBanner = error }
@@ -1208,7 +1210,6 @@ public final class AppState {
                 composerText += suffix
             }
         }
-        // This also brings the chat model's memory back, which macOS may have moved out while Voxtral worked.
         if !isGenerating, let last = lastPreparation { prepareNextTurn(in: last.chat, since: last.apiRequests) }
     }
 

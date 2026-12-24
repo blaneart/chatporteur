@@ -539,6 +539,10 @@ public final class MistralEngine: @unchecked Sendable {
     }
     private let generationLock = NSLock()
     private var isReleased = false
+    private let lastUseLock = NSLock()
+    private var _lastUse = -Double.infinity
+    /// When the last reply ended, in seconds of system uptime.
+    public var lastUse: Double { lastUseLock.withLock { _lastUse } }
     private var gpuSecondsTotal = 0.0
 
     public var hasMTP: Bool { mtp != nil }
@@ -1301,6 +1305,16 @@ public final class MistralEngine: @unchecked Sendable {
         activeLoRAScale = requested
         discardState(ifLoRAChangedFrom: oldKey)
     }
+
+    /// Stop macOS from moving the model out of memory while the GPU does something else. Safe during a reply and after
+    /// unloading. Blocks until the model is in memory, so never call it on the main thread.
+    public func keepInMemory() { context.touchResident() }
+
+    /// Let macOS move up to `bytes` of the model out while another model works. Call it inside `withExclusiveGPU`.
+    public func makeRoom(bytes: Int) { context.makeRoom(bytes: bytes) }
+
+    /// Protect the whole model again. Call it inside `withExclusiveGPU`.
+    public func takeBackRoom() { if !isReleased { context.takeBackRoom() } }
 
     /// Runs other GPU work while no reply, API request or preparation uses the model, and keeps them waiting meanwhile.
     /// Blocks until a running reply ends, so never call it on the main thread.
@@ -3649,6 +3663,7 @@ public final class MistralEngine: @unchecked Sendable {
         defer {
             activeVisionEmbeds = nil
             activeVisionPosMap.removeAll(keepingCapacity: false)
+            lastUseLock.withLock { _lastUse = ProcessInfo.processInfo.systemUptime }
         }
         if cancel?() == true {
             // Cancelled while queued behind another request: leave the live state and prefix cache alone.

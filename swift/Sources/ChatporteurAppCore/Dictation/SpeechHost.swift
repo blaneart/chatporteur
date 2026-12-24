@@ -1,7 +1,7 @@
 import ChatporteurCore
 import Foundation
 
-/// Keeps Voxtral loaded between dictations and decides when it has to wait for the chat model.
+/// Loads Voxtral, decides when it has to wait for the chat model and keeps the chat model in memory meanwhile.
 final class SpeechHost: @unchecked Sendable {
     /// Voxtral's weights, caches and scratch memory.
     static let voxtralBytes = Int(3.4 * Double(1 << 30))
@@ -11,9 +11,30 @@ final class SpeechHost: @unchecked Sendable {
     private let lock = NSLock()
     private var loaded: (url: URL, engine: VoxtralEngine)?
     private weak var chat: MistralEngine?
+    private let keeper = MemoryKeeper()
 
     /// The chat model that uses the GPU now, or nil.
-    func setChatEngine(_ engine: MistralEngine?) { lock.withLock { chat = engine } }
+    func setChatEngine(_ engine: MistralEngine?) {
+        lock.withLock { chat = engine }
+        keeper.setEngine(engine)
+    }
+
+    func dictationStarted() { keeper.setDictating(true) }
+
+    /// Loading Voxtral again takes a second or two. Leaving it loaded beside a model that barely fits makes macOS move
+    /// that model out during the next pause.
+    func dictationEnded() {
+        keeper.setDictating(false)
+        let (engine, speech) = lock.withLock { (chat, loaded?.engine.weightBytes ?? 0) }
+        guard let device = engine?.context.device,
+              !Self.fitsTogether(allocated: device.currentAllocatedSize - speech, limit: Int(device.recommendedMaxWorkingSetSize))
+        else { return }
+        unload()
+        keeper.protectWholeModel()
+    }
+
+    /// How much of the chat model has to give way, so that the rest and Voxtral stay 1 GiB below the GPU's limit.
+    static func roomNeeded(allocated: Int, limit: Int) -> Int { max(0, allocated + voxtralBytes + (1 << 30) - limit) }
 
     func transcriber(model: URL) throws -> any SpeechTranscriber {
         let engine = try lock.withLock {
@@ -32,10 +53,16 @@ final class SpeechHost: @unchecked Sendable {
         let (engine, speech) = lock.withLock { (chat, loaded?.engine.weightBytes ?? 0) }
         guard let engine else { return body() }
         let device = engine.context.device
-        if Self.fitsTogether(allocated: device.currentAllocatedSize - speech, limit: Int(device.recommendedMaxWorkingSetSize)) {
+        let allocated = device.currentAllocatedSize - speech, limit = Int(device.recommendedMaxWorkingSetSize)
+        if Self.fitsTogether(allocated: allocated, limit: limit) {
             body()
         } else {
-            engine.withExclusiveGPU(body)
+            engine.withExclusiveGPU {
+                engine.makeRoom(bytes: Self.roomNeeded(allocated: allocated, limit: limit))
+                // Bring back what macOS moved out before Voxtral starts. Otherwise both models fight over the memory for up to a minute.
+                engine.keepInMemory()
+                body()
+            }
         }
     }
 

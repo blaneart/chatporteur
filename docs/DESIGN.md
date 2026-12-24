@@ -189,6 +189,14 @@ shape of the rows. Saved conversations record the format, and files with FP32
 rows are not reused. `--fp32-cache` on the command line keeps FP32 rows for
 comparisons.
 
+macOS protects the model's memory only while the GPU uses it. A few seconds
+later it may compress the model or write parts of it to the SSD to make room. On
+a 48 GB Mac, Nano's first reply after a dictation took 19 to 136 seconds because
+of that. The app now [touches the model](../swift/Sources/ChatporteurAppCore/Dictation/MemoryKeeper.swift)
+twice a second during a dictation and for three minutes after a reply or a
+dictation, and releases Voxtral after use when both barely fit. The same reply
+then took 0.9 seconds.
+
 The [context cache](../swift/Sources/ChatporteurCore/Cache/ContextRowBuffer.swift)
 starts at 8,192 tokens and grows in steps of 8,192 up to the context window, so
 a large window costs memory only in long conversations. A much shorter
