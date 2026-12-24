@@ -1,0 +1,31 @@
+README.md
+  s_bb10bb93bf7c5a::t_7b10dcc54eb324 246-247
+docs/SERVER.md
+  s_bb10bb93bf7c5a::t_892e8194f1439d 92-107,111-112,116,118,121-153,164,177,181-182,200-201,204-205,213-234
+swift/Sources/ChatporteurCLI/HTTPServer.swift
+  s_bb10bb93bf7c5a::t_07da088ee0b4f1 119
+swift/Sources/ChatporteurCore/Server/APIProtocol.swift
+  s_bb10bb93bf7c5a::t_f361f0a84eec5d 4-5,70-76,518,796
+swift/Sources/ChatporteurCore/Server/LocalHTTPServer.swift
+  s_bb10bb93bf7c5a::t_ec2623d9519c12 5-6,639-640,645-646,797-843
+swift/Sources/ChatporteurCore/Server/ResponsesAPI.swift
+  s_bb10bb93bf7c5a::t_77b7cb97e0c5df 1-380
+swift/Tests/ChatporteurAppTests/ResponsesAPITests.swift
+  s_bb10bb93bf7c5a::t_0a6fa0ecf1240b 1-336
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7cd7e49d6d5caf730cb52acdd7edb777233b7a46",
+  "prompts": {},
+  "sessions": {
+    "s_bb10bb93bf7c5a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "7101faeb-7196-4659-a88e-9d2296499656",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
