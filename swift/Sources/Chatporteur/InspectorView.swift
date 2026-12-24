@@ -423,6 +423,14 @@ struct APIServerSection: View {
                         .frame(width: 78)
                 }
                 .font(.system(size: 12))
+                Toggle(isOn: $state.showsMenuBarIcon) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Show in menu bar").font(.system(size: 12))
+                        Text("Closing the window moves the app out of the Dock")
+                            .font(.system(size: 10)).foregroundStyle(.tertiary)
+                    }
+                }
+                .toggleStyle(.switch).controlSize(.small)
             }
 
             statusView

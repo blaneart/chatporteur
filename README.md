@@ -243,8 +243,8 @@ On a fresh install, the API is off. To enable it, open **Inspector → Local API
 server → Serve OpenAI & Anthropic API**. Existing preferences survive upgrades.
 The app listens on `127.0.0.1` without an API key. The inspector shows the actual
 port and a **Copy Claude Code** command. API clients also get the adapter you
-equipped. See the [API examples](docs/SERVER.md) for chat completions, Messages,
-streaming and tool calls.
+equipped. See the [API examples](docs/SERVER.md) for chat completions, Responses,
+Messages, streaming and tool calls, and for [using Codex](docs/SERVER.md#use-codex).
 
 ### Build from source
 

@@ -419,6 +419,40 @@ final class LocalHTTPServerTests: XCTestCase {
         XCTAssertThrowsError(try engine.generateTokens(prompt: [1, 2, 3], options: GenerationOptions(maxTokens: 2)))
     }
 
+    func testActiveRequestsAreCountedWhileTheModelAnswers() async throws {
+        final class Seen: @unchecked Sendable {
+            private let lock = NSLock(); private var values: [Int] = []
+            func add(_ n: Int) { lock.withLock { values.append(n) } }
+            var all: [Int] { lock.withLock { values } }
+        }
+        let tok = try makeSyntheticTokenizer(in: tmp)
+        let server = try LocalHTTPServer(config: LocalServerConfig(host: "127.0.0.1", port: 0, autoPickPort: false))
+        defer { server.stop() }
+        let seen = Seen()
+        server.onActivityChanged = { [unowned server] in seen.add(server.activeRequests) }
+        server.attach(try makeTinyEngine(tokenizer: tok), name: "tiny")
+        server.start()
+        let base = "http://127.0.0.1:\(server.boundPort)"
+        func settled(_ n: Int) async throws {
+            for _ in 0..<200 where seen.all.count < n { try await Task.sleep(for: .milliseconds(5)) }
+        }
+        func body(_ content: Any) throws -> Data {
+            try Self.jsonData(["max_tokens": 2, "temperature": 0, "messages": [["role": "user", "content": content]]])
+        }
+        _ = try await Self.post(base + "/v1/chat/completions", body: body("hello"))
+        try await settled(2)
+        XCTAssertEqual(seen.all, [1, 0])
+        _ = try await Self.post(base + "/v1/messages", body: body("hello"))
+        try await settled(4)
+        XCTAssertEqual(seen.all, [1, 0, 1, 0])
+        _ = try await Self.post(base + "/v1/responses", body: Self.jsonData(["max_output_tokens": 2, "input": "hello"]))
+        try await settled(6)
+        XCTAssertEqual(seen.all, [1, 0, 1, 0, 1, 0])
+        let (rejected, _) = try await Self.post(base + "/v1/messages", body: body(String(repeating: "a", count: 400)))
+        XCTAssertEqual(rejected, 400)
+        XCTAssertEqual(seen.all, [1, 0, 1, 0, 1, 0], "a rejected request never reaches the model")
+    }
+
     @MainActor
     func testAppStateEmbeddedServerLifecycleNeverUnloadsModelOnToggle() async throws {
         let tok = try makeSyntheticTokenizer(in: tmp)
@@ -446,7 +480,9 @@ final class LocalHTTPServerTests: XCTestCase {
         XCTAssertGreaterThan(port1, 0)
         XCTAssertEqual(reqs0, 0)
         XCTAssertEqual(s.apiBaseURL, "http://127.0.0.1:\(port1)")
-        XCTAssertEqual(s.claudeCodeCommand, "ANTHROPIC_BASE_URL=http://127.0.0.1:\(port1) ANTHROPIC_API_KEY=local claude")
+        XCTAssertEqual(s.claudeCodeCommand, "CLAUDE_CODE_MAX_CONTEXT_TOKENS=256 ANTHROPIC_BASE_URL=http://127.0.0.1:\(port1) "
+            + "ANTHROPIC_API_KEY=local claude --model tiny-local-model")
+        XCTAssertEqual(AppState.shellQuoted("my model's"), #"'my model'\''s'"#)
 
         // Hit live /health + /v1/messages on the app's embedded server.
         let (ch, dh) = try await Self.get("http://127.0.0.1:\(port1)/health")
@@ -461,6 +497,9 @@ final class LocalHTTPServerTests: XCTestCase {
         XCTAssertEqual(cm, 200)
         for _ in 0..<100 where s.apiServerStatus.requests < 1 { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertEqual(s.apiServerStatus.requests, 1)
+        for _ in 0..<100 where s.activeAPIRequests > 0 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(s.apiServerSummary, "Ready on port \(port1)")
+        XCTAssertEqual(s.openAIBaseURL, "http://127.0.0.1:\(port1)/v1")
 
         // Settings changed in the app apply to the running server.
         func ask() async throws -> (prompt: Int, drafted: Int) {

@@ -29,10 +29,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// While the API server is enabled the app stays in the Dock, where a click opens the window again.
+    /// While the API server is enabled the app keeps running. It moves from the Dock to the menu bar, or stays in the
+    /// Dock if the menu bar icon is hidden.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         state.composerDidDisappear()
-        return state.quitsWithLastWindow
+        guard !state.quitsWithLastWindow else { return true }
+        if state.showsMenuBarIcon {
+            state.runsInMenuBar = true
+            NSApp.setActivationPolicy(.accessory)
+        }
+        return false
+    }
+
+    /// Opening the app again from Finder, Spotlight or the Dock.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        returnToDock()
+        return true
+    }
+
+    func returnToDock() {
+        state.runsInMenuBar = false
+        if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -46,6 +63,28 @@ struct ChatporteurApp: App {
     private var state: AppState { delegate.state }
     @AppStorage(AppearanceMode.storageKey) private var appearanceModeRaw = AppearanceMode.system.rawValue
 
+    @Environment(\.openWindow) private var openWindow
+
+    private var menuBarIconVisible: Binding<Bool> {
+        Binding { state.isMenuBarIconVisible } set: { visible in
+            // The user dragged the icon out of the menu bar. Without it, only the Dock leads back to the app.
+            guard !visible, state.isMenuBarIconVisible else { return }
+            state.showsMenuBarIcon = false
+            delegate.returnToDock()
+        }
+    }
+
+    private func showWindow() {
+        delegate.returnToDock()
+        if let window = NSApp.windows.first(where: { $0.canBecomeMain && ($0.isVisible || $0.isMiniaturized) }) {
+            window.deminiaturize(nil)
+            window.makeKeyAndOrderFront(nil)
+        } else {
+            openWindow(id: "main")
+        }
+        NSApp.activate()
+    }
+
     private var appearanceMode: AppearanceMode {
         AppearanceMode(rawValue: appearanceModeRaw) ?? .system
     }
@@ -56,6 +95,7 @@ struct ChatporteurApp: App {
                 .environment(state)
                 .frame(minWidth: 1008, minHeight: 620)
                 .onAppear {
+                    delegate.returnToDock()
                     appearanceMode.apply()
                 }
                 .onChange(of: appearanceModeRaw) { _, _ in
@@ -104,6 +144,12 @@ struct ChatporteurApp: App {
                 Button("Unload Model") { state.unload() }
                     .disabled(!state.loadState.isReady)
             }
+        }
+
+        MenuBarExtra(isInserted: menuBarIconVisible) {
+            MenuBarMenu(state: state, openWindow: showWindow)
+        } label: {
+            MenuBarLabel(state: state)
         }
     }
 }
