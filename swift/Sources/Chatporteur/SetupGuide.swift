@@ -70,11 +70,25 @@ struct SetupGuide: View {
 
     @ViewBuilder private var loadStep: some View {
         if case .downloaded(let model) = stage {
-            if model == .nano && !state.nanoFitsResident {
+            if model == state.selectedModel, !state.needsModelFolder, state.useNVMeStreaming {
+                if let why = state.nvmeLoadBlocker {
+                    if state.isPacking {
+                        Text(why)
+                    } else {
+                        Text("One more step: click **Pack Experts** in the inspector. You can load the model when that is done.")
+                    }
+                    if !state.isInspectorVisible {
+                        Button("Show Inspector") { state.isInspectorVisible = true }.controlSize(.large)
+                    }
+                } else {
+                    Text("This takes up to a minute. Memory settings are in the inspector.")
+                    loadButton("Load \(model.label)", model)
+                }
+            } else if model == .nano && !state.nanoFitsResident {
                 Text("This Mac needs one more step. Click **Set Up Nano**, then **Pack Experts** in the inspector, and load the model when that is done.")
                 loadButton("Set Up Nano", model)
             } else {
-                Text("This takes up to a minute. Close other large apps first if memory is tight.")
+                Text("This takes up to a minute. If memory is tight, close other large apps first, or turn on SSD streaming in the inspector.")
                 loadButton("Load \(model.label)", model)
             }
         } else {

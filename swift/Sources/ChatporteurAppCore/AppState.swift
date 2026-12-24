@@ -373,6 +373,8 @@ public final class AppState {
     public var modelPath: String = BackendConfiguration.defaultModelPath {
         didSet { runtimeChanged(oldValue != modelPath, offload: true); packedInputsChanged(oldValue != modelPath) }
     }
+    /// The app chose the downloaded model's folder itself and nothing has loaded it yet, so the setup guide stays.
+    public private(set) var awaitsFirstLoad = false { didSet { persist() } }
     /// Packed-experts cache folder; empty = `defaultPackedDirectory(forModel:)` (Application Support).
     public var packedExpertsPath: String = "" {
         didSet { runtimeChanged(oldValue != packedExpertsPath, offload: true); packedInputsChanged(oldValue != packedExpertsPath) }
@@ -631,6 +633,7 @@ public final class AppState {
         self.defaults = defaults
         self.makeBackend = backendFactory
         restoreSettings()
+        self.downloads.onInstalled = { [weak self] _ in self?.adoptDownloadedModel() }
         self.dictation.onText = { [weak self] in self?.appendDictated($0) }
         self.dictation.onEnd = { [weak self] in self?.dictationEnded($0) }
         syncLiveAPIOptions()
@@ -1544,6 +1547,7 @@ public final class AppState {
         selectedModel = model
         restoreModelSettings()
         restoring = false
+        adoptDownloadedModel()
         if !supportsVision { pendingAttachments = [] }
         persist()
         refreshPackedCacheStatus()
@@ -1604,26 +1608,33 @@ public final class AppState {
     public func loadDownloadedModel(_ model: ChatModel) {
         guard canSwitchModels, let url = downloads.installedURL(model) else { return }
         selectModel(model)
-        modelPath = url.path
-        packedExpertsPath = ""
+        // Settings the user changed since the folder was set are kept, unless this Mac can't load the model that way.
+        if modelPath != url.path || (needsStreaming(model) && !useNVMeStreaming) { useDownloadedFolder(url) }
         downloads.isPresented = false
         isInspectorVisible = true
-        switch model {
-        case .nano:
-            if nanoFitsResident {
-                useNVMeStreaming = false
-                load()
-            } else {
-                useNVMeStreaming = true
-                nvmePackScope = .all
-                ramBudgetGB = max(10, min(24, gpuSafeBudgetGiB))
-                if nvmeStreamingReady { load() }
-            }
-        case .flash:
-            useNVMeStreaming = true
-            ramBudgetGB = max(10, min(32, gpuSafeBudgetGiB))
-            load()
-        }
+        // Without packed experts, Nano on a small Mac waits for Pack Experts in the inspector.
+        if model == .flash || nanoFitsResident || nvmeStreamingReady { load() }
+    }
+
+    private func needsStreaming(_ model: ChatModel) -> Bool { model == .flash || !nanoFitsResident }
+
+    /// Use the downloaded copy of the selected model when no folder is set, so that its memory settings can be changed
+    /// before the first load. Loads nothing.
+    func adoptDownloadedModel() {
+        guard needsModelFolder, !nativeDemoMode, backend == nil, canSwitchModels,
+              let url = downloads.installedURL(selectedModel) else { return }
+        useDownloadedFolder(url)
+        awaitsFirstLoad = true
+    }
+
+    /// Point the selected model at its downloaded folder, with the memory settings that suit this Mac.
+    private func useDownloadedFolder(_ url: URL) {
+        modelPath = url.path
+        packedExpertsPath = ""
+        useNVMeStreaming = needsStreaming(selectedModel)
+        guard useNVMeStreaming else { return }
+        if selectedModel == .nano { nvmePackScope = .all }
+        ramBudgetGB = max(10, min(selectedModel == .nano ? 24 : 32, gpuSafeBudgetGiB))
     }
 
     public var needsModelFolder: Bool {
@@ -1679,6 +1690,7 @@ public final class AppState {
             loadState = .failed(why)
             return
         }
+        awaitsFirstLoad = false
         let cfg = backendConfiguration
         if isGenerating { stop() }
         preparation.cancel()
@@ -1794,6 +1806,7 @@ public final class AppState {
     public func loadLastUsedModel() {
         guard !didAutoLoad else { return }
         didAutoLoad = true
+        adoptDownloadedModel()
         guard !nativeDemoMode, loadState == .idle, defaults.string(forKey: Key.selection) != nil else { return }
         let died = defaults.bool(forKey: Key.autoLoading)
         defaults.removeObject(forKey: Key.autoLoading)
@@ -2327,7 +2340,7 @@ public final class AppState {
     // MARK: Persistence of settings
 
     private enum Key {
-        static let model = "modelPath", packed = "packedExpertsPath"
+        static let model = "modelPath", packed = "packedExpertsPath", awaitsFirstLoad = "setup.awaitsFirstLoad"
         static let useNVMe = "nvme.useStreaming", packScope = "nvme.packScope"
         static let ram = "ramBudgetGB", maxContext = "maxContext", selection = "selectedModel"
         static let apiEnabled = "api.enabled", apiPort = "api.port", menuBarIcon = "api.menuBarIcon"
@@ -2360,6 +2373,7 @@ public final class AppState {
         let d = defaults
         let fallback = selectedModel == .nano ? BackendConfiguration.defaultModelPath : ""
         modelPath = d.string(forKey: modelKey(Key.model)) ?? fallback
+        awaitsFirstLoad = d.bool(forKey: modelKey(Key.awaitsFirstLoad))
         packedExpertsPath = d.string(forKey: modelKey(Key.packed)) ?? ""
         useNVMeStreaming = d.bool(forKey: modelKey(Key.useNVMe))
         nvmePackScope = d.string(forKey: modelKey(Key.packScope)).flatMap(NVMePackScope.init) ?? .quick4
@@ -2412,6 +2426,7 @@ public final class AppState {
         d.set(selectedModel.rawValue, forKey: Key.selection)
         d.set(dictationEnabled, forKey: Key.dictation)
         d.set(modelPath, forKey: modelKey(Key.model))
+        d.set(awaitsFirstLoad, forKey: modelKey(Key.awaitsFirstLoad))
         d.set(packedExpertsPath, forKey: modelKey(Key.packed))
         d.set(useNVMeStreaming, forKey: modelKey(Key.useNVMe))
         d.set(nvmePackScope.rawValue, forKey: modelKey(Key.packScope))

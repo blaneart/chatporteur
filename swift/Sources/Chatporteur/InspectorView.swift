@@ -322,8 +322,11 @@ struct RuntimeSection: View {
         case .loading(let m):
             Text(m).font(.system(size: 11)).foregroundStyle(.secondary)
         case .idle:
-            Text(state.needsModelFolder ? "Choose a local \(state.selectedModel.label) checkpoint to load it." : "Loads when you send a message")
-                .font(.system(size: 11)).foregroundStyle(.secondary)
+            // `loadControls` says what is missing when streaming isn't set up.
+            if state.needsModelFolder || state.nvmeLoadBlocker == nil {
+                Text(state.needsModelFolder ? "Choose a local \(state.selectedModel.label) checkpoint to load it." : "Loads when you send a message")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+            }
         }
     }
 }
@@ -656,14 +659,15 @@ struct NVMeStreamingControls: View {
                 }
             }
         default:
-            HStack(spacing: 6) {
-                Picker("Scope", selection: $state.nvmePackScope) {
-                    ForEach(NVMePackScope.allCases) { Text($0.label(totalLayers: total)).tag($0) }
-                }
-                .labelsHidden().pickerStyle(.segmented).controlSize(.small)
-                Button((state.packedCacheStatus?.isPacked ?? false) ? "Repack" : "Pack Experts") { state.startPackingExperts() }
-                    .controlSize(.small).buttonStyle(.borderedProminent).tint(Theme.ember)
+            // Two rows: side by side, the inspector is too narrow for the button's title.
+            Picker("Scope", selection: $state.nvmePackScope) {
+                ForEach(NVMePackScope.allCases) { Text($0.label(totalLayers: total)).tag($0) }
             }
+            .labelsHidden().pickerStyle(.segmented).controlSize(.small)
+            Button { state.startPackingExperts() } label: {
+                Text((state.packedCacheStatus?.isPacked ?? false) ? "Repack" : "Pack Experts").frame(maxWidth: .infinity)
+            }
+            .controlSize(.small).buttonStyle(.borderedProminent).tint(Theme.ember)
             if let st = state.packedCacheStatus, st.estimatedFullBytes > 0, st.totalMoELayerCount > 0 {
                 let n = state.nvmePackScope.layers(from: Array(0..<st.totalMoELayerCount)).count
                 Text("Writes ~\(Format.gb(Int64(Double(st.estimatedFullBytes) * Double(n) / Double(st.totalMoELayerCount)))) to disk · RAM stays bounded")

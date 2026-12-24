@@ -9,6 +9,8 @@ public final class ModelDownloads {
     public private(set) var errors: [ChatModel: String] = [:]
     public private(set) var pausing = false
     public let root: URL
+    /// Called when a download has finished and its files are in place.
+    @ObservationIgnored var onInstalled: ((ChatModel) -> Void)?
     private var task: Task<Void, Never>?
 
     init(root: URL = AppStoragePaths.root.appendingPathComponent("Models")) {
@@ -51,6 +53,7 @@ public final class ModelDownloads {
                         self.progress = update
                     }
                 }
+                onInstalled?(model)
             } catch {
                 if !Task.isCancelled {
                     errors[model] = (error as? LocalizedError)?.errorDescription
