@@ -9321,10 +9321,22 @@ struct VisionSDPAParams {
     float scale;
 };
 
-// Bidirectional multi-head FlashAttention-2 via Metal 3 AMX simdgroup_matrix (exact FP32 accumulation, O(1) extra memory).
-// Q, K, V, Out: [seq_len, n_heads * head_dim] FP32. Supports head_dim <= 128, multiple of 8.
-// Threadgroup: 128 threads (4 simdgroups = 32 query rows per TG) tiling BK=32 K/V rows in 21.5 KB threadgroup memory.
-// Grid: threadgroups (n_heads, (seq_len + 31) / 32, 1), threads (128, 1, 1).
+// Bidirectional multi-head attention with an online softmax: every query row against all keys, 32 keys at a time, O(1) extra
+// memory. Q, K, V, Out: [seq_len, n_heads * D] FP32, D a multiple of 32.
+// D is a template parameter and the tile loops are unrolled on purpose. Each SIMD group keeps 8 query rows and their output
+// in registers. With loop bounds known only at run time those arrays go to stack memory, which made this 5x slower.
+// The order of additions is fixed: keys in blocks of 32, columns in tiles of 8. Changing it changes the last bits of embeddings.
+// Grid: threadgroups (n_heads, rows of 64 queries, 1), threads (256, 1, 1).
+#define MF_UNROLL _Pragma("clang loop unroll(full)")
+
+inline void vision_stage_32x32(device const float* src, threadgroup float* dst, uint row, uint rows, uint stride, uint tid) {
+    const uint r = tid >> 3, c = (tid & 7u) * 4u;
+    *(threadgroup float4*)(dst + r * 36u + c) =
+        row + r < rows ? *(device const float4*)(src + ulong(row + r) * stride + c) : float4(0.0f);
+}
+
+template <uint D>
+[[max_total_threads_per_threadgroup(256)]]
 kernel void vision_sdpa_bidirectional(device const float* Q [[buffer(0)]],
                                       device const float* K [[buffer(1)]],
                                       device const float* V [[buffer(2)]],
@@ -9332,82 +9344,54 @@ kernel void vision_sdpa_bidirectional(device const float* Q [[buffer(0)]],
                                       constant VisionSDPAParams& p [[buffer(4)]],
                                       uint tid [[thread_index_in_threadgroup]],
                                       uint2 tgp [[threadgroup_position_in_grid]]) {
-    constexpr uint BQ = 32u;
-    constexpr uint BK = 32u;
-    constexpr uint KV_STRIDE = 132u;
-    constexpr uint S_STRIDE = 36u;
+    constexpr uint STRIDE = 36u, SLICES = D / 32u, TILES = D / 8u;
     const uint h = tgp.x;
     if (h >= p.n_heads) return;
-    const uint D = p.head_dim;
-    const uint n_dtiles = D >> 3;  // <= 16 tiles of 8
-    const uint stride = p.n_heads * D;
-    const uint sg = tid >> 5;
-    const uint lane = tid & 31u;
-    const uint q_tg = tgp.y * BQ;
-    const uint q_sg = q_tg + sg * 8u;
+    const uint stride = p.n_heads * D, sg = tid >> 5, lane = tid & 31u;
+    const uint q0 = (tgp.y * 8u + sg) * 8u;
+    // This thread's two elements of an 8x8 tile: row fm, columns fn and fn + 1.
+    const uint fm = ((lane >> 2) & 4u) + ((lane >> 1) & 3u);
+    const uint fn = ((lane >> 1) & 4u) + ((lane & 1u) << 1);
+    const uint q_row = q0 + fm;
+    Q += h * D; K += h * D; V += h * D; Out += h * D;
 
-    const short qid = short(lane >> 2);
-    const uint fm = uint((qid & 4) + ((short(lane) >> 1) & 3));
-    const uint fn = uint(((qid & 2) << 1) + ((short(lane) & 1) << 1));
+    threadgroup float kv_sh[32 * STRIDE];       // a 32x32 slice of K or V, shared by the 64 query rows
+    threadgroup float s_sh[64 * STRIDE];        // 8 rows of scores per SIMD group
+    threadgroup float* sg_s = s_sh + sg * 8u * STRIDE;
 
-    threadgroup float kv_sh[BK * KV_STRIDE];
-    threadgroup float s_sh[BQ * S_STRIDE];
-
-    // Stage Q [q_tg ..< q_tg + 32, h, 0..<D] into registers via kv_sh
-    const uint q_total = BQ * D;
-    for (uint idx = tid; idx < q_total; idx += 128u) {
-        const uint r = idx / D;
-        const uint c = idx - r * D;
-        const uint gr = q_tg + r;
-        kv_sh[r * KV_STRIDE + c] = (gr < p.seq_len) ? Q[ulong(gr) * stride + ulong(h) * D + c] : 0.0f;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    simdgroup_matrix<float, 8, 8> q_reg[16];
-    simdgroup_matrix<float, 8, 8> o_reg[16];
-    for (uint d = 0; d < n_dtiles; ++d) {
-        simdgroup_load(q_reg[d], kv_sh + (sg * 8u) * KV_STRIDE + d * 8u, KV_STRIDE);
+    simdgroup_matrix<float, 8, 8> q_reg[TILES], o_reg[TILES];
+    MF_UNROLL for (uint d = 0; d < TILES; ++d) {
+        float2 v = 0.0f;
+        if (q_row < p.seq_len) v = *(device const float2*)(Q + ulong(q_row) * stride + d * 8u + fn);
+        q_reg[d].thread_elements()[0] = v.x;
+        q_reg[d].thread_elements()[1] = v.y;
         o_reg[d] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    float m_row[8];
-    float l_row[8];
+    float m_row[8], l_row[8];
     for (uint r = 0; r < 8u; ++r) { m_row[r] = -INFINITY; l_row[r] = 0.0f; }
 
-    threadgroup float* sg_s = s_sh + (sg * 8u) * S_STRIDE;
-    const uint kv_total = BK * D;
-
-    for (uint k0 = 0; k0 < p.seq_len; k0 += BK) {
-        // 1. Load K tile into kv_sh
-        for (uint idx = tid; idx < kv_total; idx += 128u) {
-            const uint r = idx / D;
-            const uint c = idx - r * D;
-            const uint gk = k0 + r;
-            kv_sh[r * KV_STRIDE + c] = (gk < p.seq_len) ? K[ulong(gk) * stride + ulong(h) * D + c] : 0.0f;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        // 2. AMX S = Q_sg @ K_tile^T (8 x 32)
+    for (uint k0 = 0; k0 < p.seq_len; k0 += 32u) {
+        // 1. S = Q @ K^T (8 x 32)
         simdgroup_matrix<float, 8, 8> s_tiles[4];
-        for (uint j = 0; j < 4u; ++j) s_tiles[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        for (uint d = 0; d < n_dtiles; ++d) {
-            for (uint j = 0; j < 4u; ++j) {
+        MF_UNROLL for (uint j = 0; j < 4u; ++j) s_tiles[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        MF_UNROLL for (uint s = 0; s < SLICES; ++s) {
+            vision_stage_32x32(K + s * 32u, kv_sh, k0, p.seq_len, stride, tid);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            MF_UNROLL for (uint d = 0; d < 4u; ++d) MF_UNROLL for (uint j = 0; j < 4u; ++j) {
                 simdgroup_matrix<float, 8, 8> k_mat;
-                simdgroup_load(k_mat, kv_sh + (j * 8u) * KV_STRIDE + d * 8u, KV_STRIDE, ulong2(0, 0), true);
-                simdgroup_multiply_accumulate(s_tiles[j], q_reg[d], k_mat, s_tiles[j]);
+                simdgroup_load(k_mat, kv_sh + j * 8u * STRIDE + d * 8u, STRIDE, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(s_tiles[j], q_reg[s * 4u + d], k_mat, s_tiles[j]);
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        for (uint j = 0; j < 4u; ++j) {
-            simdgroup_store(s_tiles[j], sg_s + j * 8u, S_STRIDE);
-        }
+        MF_UNROLL for (uint j = 0; j < 4u; ++j) simdgroup_store(s_tiles[j], sg_s + j * 8u, STRIDE);
         simdgroup_barrier(mem_flags::mem_threadgroup);
 
-        // 3. 32-lane parallel online softmax over the 8 query rows
+        // 2. Online softmax over the 8 query rows, one key per lane
         float alpha_row[8];
         const bool valid_k = (k0 + lane) < p.seq_len;
         for (uint r = 0; r < 8u; ++r) {
-            const float score = valid_k ? (sg_s[r * S_STRIDE + lane] * p.scale) : -INFINITY;
+            const float score = valid_k ? (sg_s[r * STRIDE + lane] * p.scale) : -INFINITY;
             const float rmax = simd_max(score);
             const float m_new = max(m_row[r], rmax);
             const float alpha = (m_row[r] == -INFINITY) ? 0.0f : exp(m_row[r] - m_new);
@@ -9416,49 +9400,47 @@ kernel void vision_sdpa_bidirectional(device const float* Q [[buffer(0)]],
             l_row[r] = fma(l_row[r], alpha, rsum);
             m_row[r] = m_new;
             alpha_row[r] = alpha;
-            sg_s[r * S_STRIDE + lane] = pv;
+            sg_s[r * STRIDE + lane] = pv;
         }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
         if (k0 > 0u) {
             const float a_fm = alpha_row[fm];
-            for (uint d = 0; d < n_dtiles; ++d) {
+            MF_UNROLL for (uint d = 0; d < TILES; ++d) {
                 o_reg[d].thread_elements()[0] *= a_fm;
                 o_reg[d].thread_elements()[1] *= a_fm;
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // 4. Load V tile into kv_sh & AMX O_sg += P_sg @ V_tile
-        for (uint idx = tid; idx < kv_total; idx += 128u) {
-            const uint r = idx / D;
-            const uint c = idx - r * D;
-            const uint gk = k0 + r;
-            kv_sh[r * KV_STRIDE + c] = (gk < p.seq_len) ? V[ulong(gk) * stride + ulong(h) * D + c] : 0.0f;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        for (uint j = 0; j < 4u; ++j) {
-            simdgroup_matrix<float, 8, 8> p_mat;
-            simdgroup_load(p_mat, sg_s + j * 8u, S_STRIDE);
-            for (uint d = 0; d < n_dtiles; ++d) {
+        // 3. O += P @ V
+        simdgroup_matrix<float, 8, 8> p_mat[4];
+        MF_UNROLL for (uint j = 0; j < 4u; ++j) simdgroup_load(p_mat[j], sg_s + j * 8u, STRIDE);
+        MF_UNROLL for (uint s = 0; s < SLICES; ++s) {
+            vision_stage_32x32(V + s * 32u, kv_sh, k0, p.seq_len, stride, tid);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            MF_UNROLL for (uint j = 0; j < 4u; ++j) MF_UNROLL for (uint d = 0; d < 4u; ++d) {
                 simdgroup_matrix<float, 8, 8> v_mat;
-                simdgroup_load(v_mat, kv_sh + (j * 8u) * KV_STRIDE + d * 8u, KV_STRIDE);
-                simdgroup_multiply_accumulate(o_reg[d], p_mat, v_mat, o_reg[d]);
+                simdgroup_load(v_mat, kv_sh + j * 8u * STRIDE + d * 8u, STRIDE);
+                simdgroup_multiply_accumulate(o_reg[s * 4u + d], p_mat[j], v_mat, o_reg[s * 4u + d]);
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // 5. Final normalization & store
-    const uint out_r = q_sg + fm;
-    if (out_r < p.seq_len) {
+    // 4. Final normalization & store
+    if (q_row < p.seq_len) {
         const float inv_l = (l_row[fm] > 0.0f) ? (1.0f / l_row[fm]) : 0.0f;
-        device float* orow = Out + ulong(out_r) * stride + ulong(h) * D;
-        for (uint d = 0; d < n_dtiles; ++d) {
+        device float* orow = Out + ulong(q_row) * stride;
+        MF_UNROLL for (uint d = 0; d < TILES; ++d) {
             orow[d * 8u + fn]      = o_reg[d].thread_elements()[0] * inv_l;
             orow[d * 8u + fn + 1u] = o_reg[d].thread_elements()[1] * inv_l;
         }
     }
 }
+
+template [[host_name("vision_sdpa_d32")]] kernel decltype(vision_sdpa_bidirectional<32>) vision_sdpa_bidirectional<32>;
+template [[host_name("vision_sdpa_d64")]] kernel decltype(vision_sdpa_bidirectional<64>) vision_sdpa_bidirectional<64>;
+template [[host_name("vision_sdpa_d96")]] kernel decltype(vision_sdpa_bidirectional<96>) vision_sdpa_bidirectional<96>;
+template [[host_name("vision_sdpa_d128")]] kernel decltype(vision_sdpa_bidirectional<128>) vision_sdpa_bidirectional<128>;
 
 // out[i] = silu(gate[i]) * up[i]  (in-place allowed when out == gate or out == up)
 kernel void silu_mul_f32(device const float* gate [[buffer(0)]],

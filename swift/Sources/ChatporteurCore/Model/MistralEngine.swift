@@ -1445,7 +1445,7 @@ public final class MistralEngine: @unchecked Sendable {
         if contextCapacity > 2 * target { try resizeContext(to: target) }
     }
 
-    /// Encoding an image needs up to 1.1 GiB of GPU memory, which a long conversation may be using. If there isn't enough
+    /// Encoding an image needs up to 1 GiB of GPU memory, which a long conversation may be using. If there isn't enough
     /// left, move the state to ordinary memory and shrink the caches. Returns what to restore afterwards. GPU must be idle.
     private func parkContext(toFree bytes: Int, tokens: [Int], mediaSpans: [MediaSpan], mtpAligned: Bool) throws -> SessionSnapshot? {
         let free = gpuMemoryLimit - context.device.currentAllocatedSize, smallest = Self.contextRows(for: 1, options: options)
