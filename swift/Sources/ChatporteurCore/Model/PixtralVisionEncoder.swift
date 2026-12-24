@@ -49,7 +49,7 @@ public final class PixtralVisionEncoder: @unchecked Sendable {
     private var cacheBytes = 0
     private var cacheClock: UInt64 = 0
     private let maxCacheBytes: Int
-    /// An image whose encoding was stopped: the activations before `layer`. A large image takes a minute, so it goes on from
+    /// An image whose encoding was stopped: the activations before `layer`. A large image takes 17 s, so it goes on from
     /// here if it is needed after all. Only one encoding runs at a time.
     private var unfinished: (key: String, layer: Int, x: Data)?
     /// Tests only: layers run so far.
@@ -111,13 +111,13 @@ public final class PixtralVisionEncoder: @unchecked Sendable {
 
     func isCached(_ image: ImageInput) -> Bool { cacheLock.withLock { cache[image.sha256Hex] != nil } }
 
-    /// GPU memory that encoding an image of `tokens` merged tokens takes at most: 1.08 GiB at 1540x1540, where 0.91 GiB was
+    /// GPU memory that encoding an image of `tokens` merged tokens takes at most: 0.99 GiB at 1540x1540, where 0.80 GiB was
     /// measured. It is freed again afterwards.
     func workingBytes(tokens: Int) -> Int {
         let D = visionConfig.hiddenSize, I = visionConfig.intermediateSize, textD = modelConfig.hiddenSize
         let merge = modelConfig.spatialMergeSize * modelConfig.spatialMergeSize, patches = tokens * merge
         let patchDim = (visionConfig.patchSize * visionConfig.patchSize * visionConfig.numChannels + 31) / 32 * 32
-        let activations = patches * (6 * D + patchDim + visionConfig.headDim) * 4 + 2 * min(patches, 1024) * I * 4
+        let activations = patches * (5 * D + patchDim + visionConfig.headDim) * 4 + 2 * min(patches, 1024) * I * 4
         let layers = 2 * (4 * D * D + 3 * D * I) * 2
         let projector = tokens * (merge * D + D + 2 * textD) * 4 + (merge * D * D + textD * D + textD * textD) * 2
         return activations + layers + projector
@@ -191,7 +191,6 @@ public final class PixtralVisionEncoder: @unchecked Sendable {
         let qBuf = try context.makeBuffer(length: N * D * 4, label: "vision.q")
         let kBuf = try context.makeBuffer(length: N * D * 4, label: "vision.k")
         let vBuf = try context.makeBuffer(length: N * D * 4, label: "vision.v")
-        let attnBuf = try context.makeBuffer(length: N * D * 4, label: "vision.attn")
         let ffnChunk = min(N, 1024)
         let gateBuf = try context.makeBuffer(length: ffnChunk * I * 4, label: "vision.ffn_gate")
         let upBuf = try context.makeBuffer(length: ffnChunk * I * 4, label: "vision.ffn_up")
@@ -232,6 +231,7 @@ public final class PixtralVisionEncoder: @unchecked Sendable {
                 throw MetalError.commandBuffer("vision layer \(layerIdx): cannot create command buffer")
             }
             let ke = KernelEncoder(context: context, encoder: enc)
+            // `normBuf` is free again once Q, K and V exist, so the attention output goes there.
             // Attention block: x += o_proj(sdpa(rope(q_proj(norm(x))), rope(k_proj(norm(x))), v_proj(norm(x))))
             try ke.rmsNorm(x: BufferRef(xBuf), weight: BufferRef(cur.attnNorm), out: BufferRef(normBuf),
                            rows: N, dim: D, eps: eps)
@@ -244,8 +244,8 @@ public final class PixtralVisionEncoder: @unchecked Sendable {
             try ke.visionRoPE2D(q: BufferRef(qBuf), k: BufferRef(kBuf), cosTab: BufferRef(cosBuf),
                                 sinTab: BufferRef(sinBuf), seqLen: N, nHeads: H, headDim: Dh)
             try ke.visionSDPABidirectional(q: BufferRef(qBuf), k: BufferRef(kBuf), v: BufferRef(vBuf),
-                                           out: BufferRef(attnBuf), seqLen: N, nHeads: H, headDim: Dh, scale: scale)
-            try ke.denseQMMBF16(x: BufferRef(attnBuf), weight: BufferRef(cur.oProj), out: BufferRef(xBuf),
+                                           out: BufferRef(normBuf), seqLen: N, nHeads: H, headDim: Dh, scale: scale)
+            try ke.denseQMMBF16(x: BufferRef(normBuf), weight: BufferRef(cur.oProj), out: BufferRef(xBuf),
                                 rows: N, inDim: D, outDim: D, accumulate: true)
 
             // FFN block (chunked over rows): x += down_proj(silu(gate_proj(norm(x))) * up_proj(norm(x)))

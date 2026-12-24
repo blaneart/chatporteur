@@ -239,9 +239,8 @@ final class VisionTests: XCTestCase {
             XCTAssertLessThan(maxDiff, 1e-5, "visionRoPE2D maxDiff=\(maxDiff)")
         }
 
-        // 2. Bidirectional FlashAttention (non-multiple-of-8 seqLen = 19, headDim = 128)
-        do {
-            let N = 19, H = 4, D = 128
+        // 2. Bidirectional attention: every head size, lengths that aren't multiples of 8, several key blocks and threadgroups
+        for (N, H, D) in [(19, 4, 128), (133, 2, 128), (70, 2, 96), (65, 2, 64), (77, 2, 32)] {
             let scale = 1.0 / sqrtf(Float(D))
             let q = randFloats(N * H * D, amp: 0.4)
             let k = randFloats(N * H * D, amp: 0.4)
@@ -276,7 +275,7 @@ final class VisionTests: XCTestCase {
                     }
                 }
             }
-            XCTAssertLessThan(maxDiff, 1e-5, "visionSDPABidirectional maxDiff=\(maxDiff)")
+            XCTAssertLessThan(maxDiff, 1e-5, "visionSDPABidirectional N=\(N) D=\(D) maxDiff=\(maxDiff)")
         }
 
         // 3. SiLU * Up & GELU (tanh + erf)

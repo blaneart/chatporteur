@@ -1735,13 +1735,13 @@ public struct KernelEncoder {
 
     public func visionSDPABidirectional(q: BufferRef, k: BufferRef, v: BufferRef, out: BufferRef,
                                         seqLen: Int, nHeads: Int, headDim: Int, scale: Float) throws {
-        guard headDim > 0 && headDim <= 128 && headDim % 8 == 0 else {
-            throw MetalError.unsupported("vision SDPA requires headDim multiple of 8 <= 128, got \(headDim)")
+        guard headDim > 0 && headDim <= 128 && headDim % 32 == 0 else {
+            throw MetalError.unsupported("vision SDPA requires headDim multiple of 32 <= 128, got \(headDim)")
         }
-        try use("vision_sdpa_bidirectional")
+        try use("vision_sdpa_d\(headDim)")
         set(q, 0); set(k, 1); set(v, 2); set(out, 3)
         setParams(VisionSDPAParams(seqLen: Self.u(seqLen), nHeads: Self.u(nHeads), headDim: Self.u(headDim), scale: scale), 4)
-        groups(nHeads, (seqLen + 31) / 32, threads: 128)
+        groups(nHeads, (seqLen + 63) / 64, threads: 256)
     }
 
     public func siluMul(gate: BufferRef, up: BufferRef, out: BufferRef, count: Int) throws {
