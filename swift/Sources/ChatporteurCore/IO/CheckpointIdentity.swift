@@ -314,14 +314,16 @@ enum FileStamp {
 
 /// Read `count` bytes at absolute file `offset` into `dst` (uncached `pread`, so the copy does not also leave the source
 /// pages in the unified-memory file cache).
-func readUncached(_ path: String, offset: Int, count: Int, into dst: UnsafeMutableRawPointer) throws {
+func readUncached(_ path: String, offset: Int, count: Int, into dst: UnsafeMutableRawPointer,
+                  isCancelled: () -> Bool = { false }) throws {
     let fd = open(path, O_RDONLY)
     guard fd >= 0 else { throw SafetensorsError.io("open \(path): \(String(cString: strerror(errno)))") }
     defer { close(fd) }
     _ = fcntl(fd, F_NOCACHE, 1)
     var done = 0
     while done < count {
-        let n = pread(fd, dst + done, min(count - done, 1 << 28), off_t(offset + done))
+        if isCancelled() { throw CancellationError() }
+        let n = pread(fd, dst + done, min(count - done, 1 << 26), off_t(offset + done))
         if n < 0 && errno == EINTR { continue }
         guard n > 0 else {
             throw SafetensorsError.io("pread \(path) @\(offset + done): \(n < 0 ? String(cString: strerror(errno)) : "EOF")")

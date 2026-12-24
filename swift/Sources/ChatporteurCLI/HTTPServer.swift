@@ -47,7 +47,7 @@ func serve(_ dir: String, _ args: [String]) throws {
     }
     // A resident model only pays for the context it uses. Streaming reserves the full context out of its RAM budget.
     eo.maxContext = flagValue(args, "--max-context").flatMap(Int.init)
-        ?? (eo.packedExpertsDirectory == nil ? 65_536 : 32_768)
+        ?? (eo.packedExpertsDirectory == nil ? 131_072 : 32_768)
     if let rb = flagValue(args, "--ram-budget").flatMap(Double.init) {
         eo.ramBudgetGB = rb
     } else if eo.packedExpertsDirectory != nil {
@@ -102,6 +102,7 @@ func serve(_ dir: String, _ args: [String]) throws {
         extras.append(s)
     }
     if flashTurbo { extras.append("Flash Turbo on") }
+    if engine.contextLimit < eo.maxContext { extras.append("GPU memory has room for about \(engine.contextLimit) context tokens") }
     let diskNote: String
     if eo.diskSessionCacheEnabled {
         diskCacheGB = Double(engine.hotSessionStats.diskMaxBytes) / 1_073_741_824   // the folder may have had a limit already

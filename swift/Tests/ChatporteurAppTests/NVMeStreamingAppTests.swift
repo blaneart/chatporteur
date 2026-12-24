@@ -43,6 +43,47 @@ final class NVMeStreamingAppTests: XCTestCase {
         XCTAssertTrue(s.loadState.isReady, "\(s.loadState)")
     }
 
+    func testCancelReachesARealLoad() async throws {
+        _ = try writeModel()
+        let client = NativeMetalInferenceClient(), config = BackendConfiguration(modelPath: tmp + "/model")
+        let load = Task { () async throws -> Void in
+            withUnsafeCurrentTask { $0?.cancel() }
+            _ = try await client.load(config)
+        }
+        do { try await load.value; XCTFail("the load finished") } catch { XCTAssertTrue(error is CancellationError, "\(error)") }
+        let engine = await client.loadedEngine()
+        XCTAssertNil(engine)
+        _ = try await client.load(config)   // the same files still load afterwards
+        await client.unload()
+    }
+
+    func testCancelButtonStopsTheLoadAndAllowsAnother() async throws {
+        final class SlowBackend: InferenceBackend, @unchecked Sendable {
+            func load(_ config: BackendConfiguration) async throws -> BackendInfo {
+                try await Task.sleep(for: .seconds(60))
+                return BackendInfo(modelName: "slow", hasMTP: false, detail: "", isDemo: false)
+            }
+            func unload() async {}
+            func stream(_ request: InferenceRequest) async -> AsyncThrowingStream<InferenceEvent, Error> { .init { $0.finish() } }
+        }
+        let suite = "NVMeStreamingAppTests.\(UUID().uuidString)"
+        let s = AppState(store: ConversationStore(directory: URL(fileURLWithPath: tmp + "/conv")),
+                         defaults: UserDefaults(suiteName: suite)!, sampleMemory: false) { SlowBackend() }
+        s.nativeDemoMode = true
+        s.cancelLoad()
+        XCTAssertEqual(s.loadState, .idle, "nothing to cancel")
+        for _ in 0..<2 {
+            s.load()
+            XCTAssertFalse(s.isCancellingLoad)
+            try await Task.sleep(for: .milliseconds(20))
+            s.cancelLoad()
+            XCTAssertEqual(s.loadState, .loading("Cancelling…"), "the button answers at once")
+            for _ in 0..<400 where s.loadState != .idle { try await Task.sleep(for: .milliseconds(5)) }
+            XCTAssertEqual(s.loadState, .idle)
+            XCTAssertNil(s.errorBanner)
+        }
+    }
+
     func testToggleStreamingOffloadsActiveModel() async throws {
         let s = makeState()
         s.nativeDemoMode = true

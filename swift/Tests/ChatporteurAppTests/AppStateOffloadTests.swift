@@ -247,7 +247,7 @@ final class AppStateOffloadTests: XCTestCase {
         let suite = "AppStateOffloadTests.ctx.\(UUID().uuidString)"
         defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
         let s = makeState(suite: suite)
-        XCTAssertEqual(s.maxContext, 65_536, "resident Nano only pays for the context it uses")
+        XCTAssertEqual(s.maxContext, 131_072, "resident Nano only pays for the context it uses")
         XCTAssertEqual(makeState(memoryGiB: 32).maxContext, 32_768, "streamed Nano reserves its context up front")
         s.maxContext = 32_768
         XCTAssertEqual(s.backendConfiguration.maxContext, 32_768)
@@ -274,6 +274,25 @@ final class AppStateOffloadTests: XCTestCase {
         XCTAssertEqual(reopened.maxContext, 65_536)
         reopened.selectModel(.nano)
         XCTAssertEqual(reopened.maxContext, 16_384)
+    }
+
+    func testContextWindowGoesUpToTheModelsLimitAndSaysWhenMemoryIsShort() throws {
+        let suite = "AppStateOffloadTests.ctxmax.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        XCTAssertEqual(AppState.contextWindowOptions.last, MistralModelConfig().maxPositionEmbeddings)
+        let s = makeState(suite: suite)
+        XCTAssertTrue(AppState.contextWindowOptions.contains(s.maxContext), "the default is one of the choices")
+        s.maxContext = 1_048_576
+        XCTAssertEqual(s.backendConfiguration.maxContext, 1_048_576)
+        XCTAssertEqual(makeState(suite: suite).maxContext, 1_048_576)
+
+        XCTAssertEqual([8_192, 131_072, 1_048_576, 4_000].map(AppState.contextLabel), ["8k", "128k", "1M", "4000"])
+        XCTAssertNil(AppState.contextMemoryWarning(chosen: 65_536, fits: 131_072))
+        XCTAssertNil(AppState.contextMemoryWarning(chosen: 131_072, fits: 131_072))
+        XCTAssertTrue(try XCTUnwrap(AppState.contextMemoryWarning(chosen: 1_048_576, fits: 131_072)).contains("128k"))
+        let memory = AppState.limitNote(.contextFull, maxTokens: 1, contextLimit: 1_048_576, fits: 130_992)
+        XCTAssertTrue(try XCTUnwrap(memory).contains("GPU memory"))
+        XCTAssertFalse(try XCTUnwrap(memory).contains("larger context"), "a larger window would not help")
     }
 
     func testSamplingControlsPersistNeverUnloadAndReachRequest() async throws {

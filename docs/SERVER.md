@@ -4,7 +4,7 @@
 
 ## From the app
 
-Load [Nano](../README.md#chat-with-nano) or [Flash](../README.md#chat-with-flash).
+Set up [Nano](../README.md#chat-with-nano) or [Flash](../README.md#chat-with-flash).
 Expand **Inspector → Local API server** and turn on **Serve OpenAI & Anthropic API**.
 The app leaves the API off on a fresh install and remembers your preference on upgrades.
 Chat and the API share the loaded weights. The app prefers port `8766` and picks a
@@ -17,6 +17,12 @@ OpenAI base URL, turns the server on or off, and loads or unloads the model. Clo
 window moves the app from the Dock to the menu bar, and the server keeps running. Choose
 **Open Chatporteur** there to get the window back. To keep the app in the Dock instead,
 turn off **Show in menu bar** under **Local API server**.
+
+Opening the app doesn't load the model. The server listens right away, and the first
+request loads the model, which takes about 20 seconds for Nano on an idle Mac. To load it
+when the app opens, turn on **Load when the app opens** in the inspector. After **Unload
+Model** or a cancelled load, the server stays off until you load the model or turn the
+server on again, so a client that retries can't bring the model back by itself.
 
 The model answers one request at a time. Requests that arrive together wait their turn.
 
@@ -33,7 +39,7 @@ For Claude Code, click **Copy Claude Code** in the inspector to copy the launch
 command, with the port, context window and model that are in use:
 
 ```bash
-CLAUDE_CODE_MAX_CONTEXT_TOKENS=65536 ANTHROPIC_BASE_URL=http://127.0.0.1:8766 ANTHROPIC_API_KEY=local claude --model nemochonk-nano-oq2e
+CLAUDE_CODE_MAX_CONTEXT_TOKENS=131072 ANTHROPIC_BASE_URL=http://127.0.0.1:8766 ANTHROPIC_API_KEY=local claude --model nemochonk-nano-oq2e
 ```
 
 Without the limit, Claude Code assumes a window of 1M tokens and doesn't shorten a long
@@ -142,7 +148,7 @@ this to `~/.codex/config.toml`, with the port shown by the app or CLI:
 ```toml
 model = "nemochonk-nano-oq2e"
 model_provider = "chatporteur"
-model_context_window = 65536
+model_context_window = 131072
 model_reasoning_effort = "high"
 web_search = "disabled"
 
@@ -208,8 +214,16 @@ These apply to the local API server.
 - **Claude Code's billing header.** Claude Code starts its system prompt with an
   `x-anthropic-billing-header` block that differs in every conversation. The
   server drops it, so conversations can share a cached system prompt and tools.
-- **Context window.** `serve` defaults to 65,536 tokens for resident Nano and
-  32,768 when experts stream from the SSD. Change it with `--max-context`.
+- **Context window.** `serve` defaults to 131,072 tokens for resident Nano and
+  32,768 when experts stream from the SSD. Change it with `--max-context`, up to
+  the 1,048,576 tokens the models support. Memory usually runs out first: a full
+  window takes about 8 KB per token on Nano, so 128k needs 1 GiB and 1M needs
+  7.7 GiB on top of the weights. The copy that lets a chat continue without
+  rereading can take as much again in RAM. If GPU memory has less room than the window, the
+  server prints how much fits at startup and applies that as the limit. On a
+  48 GB Mac with resident Nano that should be about 270,000 tokens (calculated, not
+  measured). Reading takes time too: at about 340 tokens per second, a new
+  270,000-token prompt takes around 13 minutes.
 - **Long prompts.** A prompt that doesn't fit the context window returns HTTP
   400 with `prompt is too long`. While a prompt is being read, a streaming
   response sends a ping about every 10 seconds.

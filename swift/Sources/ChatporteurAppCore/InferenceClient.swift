@@ -531,15 +531,19 @@ public actor NativeMetalInferenceClient: InferenceBackend {
         }
         let opts = o
         let path = c.modelPath
-        let e = try await Task.detached(priority: .userInitiated) {
-            try MistralEngine.load(modelDirectory: path, options: opts)
-        }.value
+        // A detached task doesn't hear that its creator was cancelled.
+        let cancelled = PackCancelFlag()
+        let e = try await withTaskCancellationHandler {
+            try await Task.detached(priority: .userInitiated) {
+                try MistralEngine.load(modelDirectory: path, options: opts, isCancelled: { cancelled.isSet })
+            }.value
+        } onCancel: { cancelled.set() }
         let name = URL(fileURLWithPath: path).lastPathComponent
         engine = e
         loadedModelName = name
         isDemo = false
         let streamed = e.streamedLayerCount
-        let ctxText = opts.maxContext % 1024 == 0 ? "\(opts.maxContext / 1024)k" : "\(opts.maxContext)"
+        let ctxText = AppState.contextLabel(opts.maxContext)
         return BackendInfo(modelName: name, hasMTP: e.hasMTP,
                            detail: "In-process Swift+Metal · \(e.config.layerSpecs.count) layers · \(ctxText) ctx" +
                                (e.supportsVision ? " · vision" : "") +
@@ -792,7 +796,7 @@ public actor NativeMetalInferenceClient: InferenceBackend {
                     let asked = r.messages.last?.role == .assistant ? Array(r.messages.dropLast()) : r.messages
                     guard let prompt = try? Self.knownPrefix(ofTurnAfter: r.messages, tokenizer: tok, config: engine.config, options: &o),
                           let retry = try? Self.encode(asked, tokenizer: tok, config: engine.config, options: &ignored),
-                          prompt.tokens.count < engine.options.maxContext else { return }
+                          prompt.tokens.count < engine.contextLimit else { return }
                     let target = Self.preparedLength(prompt, chunk: MistralEngine.blockRows)
                     // The snapshot for Retry already covers a very short answer.
                     guard target > Self.preparedLength(retry, chunk: 8), !cancelled.isSet else { return }

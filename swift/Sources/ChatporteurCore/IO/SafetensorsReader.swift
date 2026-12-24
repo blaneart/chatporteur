@@ -132,8 +132,8 @@ public final class MappedShard: @unchecked Sendable {
 
     /// Read `count` bytes at absolute file `offset` into `dst` (uncached `pread`, so the copy does not also
     /// leave the source pages in the unified-memory file cache).
-    public func read(into dst: UnsafeMutableRawPointer, offset: Int, count: Int) throws {
-        try readUncached(path, offset: offset, count: count, into: dst)
+    public func read(into dst: UnsafeMutableRawPointer, offset: Int, count: Int, isCancelled: () -> Bool = { false }) throws {
+        try readUncached(path, offset: offset, count: count, into: dst, isCancelled: isCancelled)
     }
 }
 
@@ -413,9 +413,11 @@ public final class SafetensorsReader: TensorSource, @unchecked Sendable {
     /// Eagerly read every GPU-bound tensor that needs an aligned copy, `threads` preads in flight (one-time load
     /// cost; NVMe needs several outstanding reads to reach full bandwidth). F32 and 1-D BF16 tensors are skipped:
     /// the engine decodes those on the CPU. Returns the number of bytes copied.
+    /// Throws `CancellationError` soon after `isCancelled`, which runs on several threads, turns true.
     @discardableResult
     public func prefetchAlignedCopies(context: MetalContext, threads: Int = 8,
-                                      include: (String) -> Bool = { _ in true }) throws -> Int {
+                                      include: (String) -> Bool = { _ in true },
+                                      isCancelled: @Sendable () -> Bool = { false }) throws -> Int {
         let excluded = excludedTensors
         let todo = tensors.values
             .filter { t in
@@ -433,7 +435,7 @@ public final class SafetensorsReader: TensorSource, @unchecked Sendable {
             while let (t, dst) = job.next() {
                 do {
                     guard let shard = shardMap[t.shard] else { throw SafetensorsError.io("shard \(t.shard) not mapped") }
-                    try shard.read(into: dst, offset: t.fileOffset, count: t.byteCount)
+                    try shard.read(into: dst, offset: t.fileOffset, count: t.byteCount, isCancelled: isCancelled)
                 } catch {
                     job.fail(error)
                     return

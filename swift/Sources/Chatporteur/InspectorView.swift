@@ -267,6 +267,14 @@ struct RuntimeSection: View {
                     .foregroundStyle(.orange)
             }
             loadControls
+            Toggle(isOn: $state.loadsModelAtLaunch) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Load when the app opens").font(.system(size: 12))
+                    Text("Otherwise the first message or API request loads it")
+                        .font(.system(size: 10)).foregroundStyle(.tertiary)
+                }
+            }
+            .toggleStyle(.switch).controlSize(.small)
             statusText
         }
     }
@@ -276,7 +284,7 @@ struct RuntimeSection: View {
             switch state.loadState {
             case .loading:
                 ProgressView().controlSize(.small)
-                Button("Cancel") { state.cancelLoad() }
+                Button("Cancel") { state.cancelLoad() }.disabled(state.isCancellingLoad)
             case .ready:
                 Button("Reload") { state.load() }
                 Button("Unload", role: .destructive) { state.unload() }
@@ -314,7 +322,7 @@ struct RuntimeSection: View {
         case .loading(let m):
             Text(m).font(.system(size: 11)).foregroundStyle(.secondary)
         case .idle:
-            Text(state.needsModelFolder ? "Choose a local \(state.selectedModel.label) checkpoint to load it." : "Swift + Metal · Ready to load")
+            Text(state.needsModelFolder ? "Choose a local \(state.selectedModel.label) checkpoint to load it." : "Loads when you send a message")
                 .font(.system(size: 11)).foregroundStyle(.secondary)
         }
     }
@@ -494,7 +502,7 @@ struct APIServerSection: View {
                     .font(.system(size: 10.5)).foregroundStyle(.tertiary)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
-                Text("Starts automatically when a model is loaded (shares its weights & prefix cache).")
+                Text("Starts when you load the model again.")
                     .font(.system(size: 10.5)).foregroundStyle(.tertiary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -512,7 +520,7 @@ struct APIServerSection: View {
     }
 }
 
-/// Load-time KV-cache context window selector (`8k`..`128k`).
+/// Load-time KV-cache context window selector (`8k`..`1M`).
 struct ContextWindowControl: View {
     @Environment(AppState.self) private var state
 
@@ -523,23 +531,29 @@ struct ContextWindowControl: View {
             if !list.contains(state.maxContext) { list.append(state.maxContext); list.sort() }
             return list
         }()
+        let standard = state.defaultContext(for: state.selectedModel)
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text("Context window").font(.system(size: 12))
                 InfoButton(.contextWindow)
                 Spacer()
-                Text("up to ~\(Format.mem(state.estimatedKVCacheBytes)) KV")
-                    .font(.system(size: 10.5)).monospacedDigit().foregroundStyle(.secondary)
-            }
-            Picker("Context window", selection: $state.maxContext) {
-                ForEach(options, id: \.self) { n in
-                    Text(Format.contextTokens(n)).tag(n)
+                Picker("Context window", selection: $state.maxContext) {
+                    ForEach(options, id: \.self) { n in
+                        Text(Format.contextTokens(n) + (n == standard ? " (default)" : "")).tag(n)
+                    }
                 }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .fixedSize()
+                .controlSize(.small)
+                .disabled(state.loadState.isLoading)
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .controlSize(.small)
-            .disabled(state.loadState.isLoading)
+            Text("A full window uses up to ~\(Format.mem(state.estimatedKVCacheBytes)) of memory")
+                .font(.system(size: 10)).monospacedDigit().foregroundStyle(.tertiary)
+            if let warning = state.contextMemoryWarning {
+                Text(warning)
+                    .font(.system(size: 10)).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 }
@@ -787,7 +801,8 @@ struct SamplingSection: View {
                 Slider(value: $state.repetitionPenalty, in: 1.0...1.5, step: 0.02)
             }
 
-            let maxTokUpper = max(64, state.maxContext)
+            // The stepper reaches the whole context. The slider stops at 128k so it stays usable with larger windows.
+            let maxTokUpper = max(64, state.maxContext), sliderUpper = min(maxTokUpper, 131_072)
             VStack(alignment: .leading, spacing: 2) {
                 HStack {
                     Text("Max tokens").font(.system(size: 12))
@@ -797,9 +812,9 @@ struct SamplingSection: View {
                     }
                     .controlSize(.small)
                 }
-                Slider(value: Binding(get: { min(max(Double(state.maxTokens), 64), Double(maxTokUpper)) },
+                Slider(value: Binding(get: { min(max(Double(state.maxTokens), 64), Double(sliderUpper)) },
                                       set: { state.maxTokens = Int($0) }),
-                       in: 64...Double(maxTokUpper), step: 64)
+                       in: 64...Double(sliderUpper), step: 64)
             }
 
             Toggle(isOn: $state.loopBreaker) {

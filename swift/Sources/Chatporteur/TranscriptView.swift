@@ -171,6 +171,7 @@ struct EmptyStateView: View {
         case .ready: EmptyView()
         case .loading(let message): Text(message)
         case .failed: Text("Check the model settings in the inspector")
+        case .idle where state.acceptsMessages: Text("\(state.selectedModel.label) loads when you send a message")
         case .idle: Text("Load the model in the inspector to start chatting")
         }
     }
@@ -267,7 +268,7 @@ struct QueuedMessageRow: View {
     }
 
     private var reason: String {
-        if !state.loadState.isReady { return "Waits for a model" }
+        if !state.loadState.isReady { return state.loadState.isLoading ? "Sends when the model is ready" : "Waits for a model" }
         if state.isQueueHeld { return "Not sent yet" }
         if !state.isAnsweringSelectedChat, let id = state.generatingConversationID,
            let other = state.conversations.first(where: { $0.id == id }) { return "Queued behind “\(other.title)”" }

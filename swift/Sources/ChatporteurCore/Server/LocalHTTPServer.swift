@@ -308,6 +308,16 @@ public final class LocalHTTPServer: @unchecked Sendable {
         get { stateLock.withLock { _onActivityChanged } }
         set { stateLock.withLock { _onActivityChanged = newValue } }
     }
+    /// Runs on a server thread when a request needs a model and none is attached. The request then waits until the host
+    /// calls `attach` or `engineUnavailable()`. Without this hook it fails at once.
+    public var onEngineNeeded: (@Sendable () -> Void)? {
+        get { stateLock.withLock { _onEngineNeeded } }
+        set { stateLock.withLock { _onEngineNeeded = newValue } }
+    }
+    /// Fail the requests that wait for a model.
+    public func engineUnavailable() { stateLock.withLock { _engineMisses += 1 } }
+    /// What `/v1/models` lists until a model is attached.
+    public func announce(name: String) { stateLock.withLock { if _engine == nil { _modelName = name } } }
     /// Requests being answered by the model or waiting for their turn.
     public var activeRequests: Int { stateLock.withLock { _activeRequests } }
     /// Optional completion hook `(telemetry, totalCompletedRequests)` for live UI telemetry.
@@ -326,6 +336,8 @@ public final class LocalHTTPServer: @unchecked Sendable {
     private var _loopStarted = false
     private var _socketsClosed = false
     private var _requestCount = 0
+    private var _onEngineNeeded: (@Sendable () -> Void)?
+    private var _engineMisses = 0
     private var _activeRequests = 0
     private var _onActivityChanged: (@Sendable () -> Void)?
     private var _active: [ObjectIdentifier: HTTPConnection] = [:]
@@ -609,6 +621,21 @@ public final class LocalHTTPServer: @unchecked Sendable {
 
     // MARK: Routing
 
+    /// The model for a request. Without one, asks the host for it and waits, up to minutes on a busy Mac.
+    private func engine(for c: HTTPConnection) -> (engine: MistralEngine, name: String)? {
+        if let e = currentEngine() { return e }
+        let (needed, misses) = stateLock.withLock { (_onEngineNeeded, _engineMisses) }
+        guard let needed else { return nil }
+        needed()
+        while !c.clientGone() {
+            let (e, gaveUp) = stateLock.withLock { (_engine.map { ($0, _modelName) }, _stopped || _engineMisses != misses) }
+            if let e { return e }
+            if gaveUp { return nil }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        return nil
+    }
+
     private func currentEngine() -> (engine: MistralEngine, name: String)? {
         stateLock.withLock { _engine.map { ($0, _modelName) } }
     }
@@ -661,13 +688,13 @@ public final class LocalHTTPServer: @unchecked Sendable {
 
     public func health() -> [String: Any] {
         guard let (e, name) = currentEngine() else {
-            return ["status": "loading", "backend": "swift-metal", "port": boundPort]
+            return ["status": onEngineNeeded == nil ? "loading" : "idle", "backend": "swift-metal", "port": boundPort]
         }
         let h = e.hotSessionStats
         var out: [String: Any] = [
             "status": "ok", "model": name, "backend": "swift-metal", "port": boundPort,
             "layers": e.config.layerSpecs.count, "has_mtp": e.hasMTP, "supports_vision": e.supportsVision,
-            "max_context": e.options.maxContext,
+            "max_context": e.contextLimit,
             "uptime_s": Int(Date().timeIntervalSince(started)), "requests": requestCount,
             "gpu_allocated_gib": Double(e.context.device.currentAllocatedSize) / Double(1 << 30),
             "prefix_cache": [
@@ -720,7 +747,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
     /// A 400 message if the prompt doesn't fit the context window. Checked before a stream starts, since a stream has
     /// already answered 200. Clients look for "prompt is too long" to shorten the conversation.
     private func promptTooLong(_ prompt: [Int], _ e: MistralEngine) -> String? {
-        let limit = e.options.maxContext - 1   // leave room for one reply token
+        let limit = e.contextLimit - 1   // leave room for one reply token
         return prompt.count > limit ? "prompt is too long: \(prompt.count) tokens > \(limit) maximum" : nil
     }
 
@@ -749,7 +776,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
         let req: ParsedChatRequest
         do { req = try OpenAIAPI.parseRequest(r.body, defaultEffort: config.defaultEffort, defaultMaxTokens: config.defaultMaxTokens) }
         catch { c.respond(400, json: OpenAIAPI.error("\(error)")); return }
-        guard let (e, model) = currentEngine() else {
+        guard let (e, model) = engine(for: c) else {
             c.respond(503, json: OpenAIAPI.error("model not loaded")); return
         }
         let prepared: (prompt: MultimodalPrompt, options: GenerationOptions)?
@@ -818,7 +845,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
         let req: ResponsesRequest
         do { req = try ResponsesAPI.parseRequest(r.body, defaultEffort: config.defaultEffort) }
         catch { c.respond(400, json: OpenAIAPI.error("\(error)")); return }
-        guard let (e, model) = currentEngine() else {
+        guard let (e, model) = engine(for: c) else {
             c.respond(503, json: OpenAIAPI.error("model not loaded")); return
         }
         let prepared: (prompt: MultimodalPrompt, options: GenerationOptions)?
@@ -869,7 +896,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
         let req: ParsedChatRequest
         do { req = try AnthropicAPI.parseRequest(r.body, defaultEffort: config.defaultEffort, defaultMaxTokens: config.defaultMaxTokens) }
         catch { c.respond(400, json: AnthropicAPI.error("invalid_request_error", "\(error)")); return }
-        guard let (e, defaultModel) = currentEngine() else {
+        guard let (e, defaultModel) = engine(for: c) else {
             c.respond(503, json: AnthropicAPI.error("api_error", "model not loaded")); return
         }
         let prepared: (prompt: MultimodalPrompt, options: GenerationOptions)?
@@ -926,7 +953,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
     private func countTokens(_ r: HTTPRequest, _ c: HTTPConnection) {
         do {
             let req = try AnthropicAPI.parseRequest(r.body, defaultEffort: requestConfig.defaultEffort)
-            guard let (e, _) = currentEngine(), let tok = e.tokenizer else {
+            guard let (e, _) = engine(for: c), let tok = e.tokenizer else {
                 c.respond(503, json: AnthropicAPI.error("api_error", "model not loaded")); return
             }
             if req.hasImages && !e.supportsVision { throw VisionImageError.visionUnsupported }

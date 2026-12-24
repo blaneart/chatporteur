@@ -1148,6 +1148,9 @@ func generate(_ dir: String, _ args: [String]) throws {
                  Date().timeIntervalSince(t0), engine.hasMTP ? "yes" : "no", engine.supportsVision ? "yes" : "no",
                  streamNote, copied,
                  Double(engine.context.device.currentAllocatedSize) / 1e9))
+    if engine.contextLimit < eo.maxContext {
+        print("GPU memory has room for about \(engine.contextLimit) of the \(eo.maxContext) context tokens")
+    }
     guard let tok = engine.tokenizer else { fail("checkpoint has no tokenizer.json") }
     let imagePaths = flagValues(args, "--image")
     let images = try imagePaths.map { try ImageInput(filePath: $0) }
@@ -1649,7 +1652,8 @@ usage: chatporteur-swift <command>
         [--flash-turbo] [--no-mtp] [--no-prefix-cache] [--disk-session-cache | --no-disk-session-cache]
         [--disk-cache-gb GiB] [--max-context N] [--effort low|high|max]
         [--greedy] [--default-max-tokens N] [--session-slots 3]
-      --max-context: 65536 by default, or 32768 when experts stream from SSD.
+      --max-context: 131072 by default, or 32768 when experts stream from SSD. The models support up to 1048576,
+      as far as GPU memory allows.
       --fp32-cache (also for generate and quality): keep the context cache in FP32 instead of Mistral's FP8 format.
       --disk-session-cache: persist prefix KV state in ~/Library/Caches/Chatporteur/Sessions (off by default).
       --disk-cache-gb: cap of that folder in GiB, also for the Mac app, which shares it (enables the cache unless

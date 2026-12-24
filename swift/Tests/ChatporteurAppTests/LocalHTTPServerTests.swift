@@ -454,6 +454,58 @@ final class LocalHTTPServerTests: XCTestCase {
     }
 
     @MainActor
+    func testTheFirstRequestLoadsTheModel() async throws {
+        let tok = try makeSyntheticTokenizer(in: tmp)
+        for name in ["config.json", "model.safetensors"] { try Data("{}".utf8).write(to: URL(fileURLWithPath: tmp + "/" + name)) }
+        let suite = "LocalHTTPServerTests.\(UUID().uuidString)", defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("nano", forKey: "selectedModel")
+        var created: [SyntheticEngineBackend] = []
+        let s = AppState(store: ConversationStore(directory: URL(fileURLWithPath: tmp + "/conv")), defaults: defaults, sampleMemory: false) {
+            let b = SyntheticEngineBackend(tokenizer: tok)
+            created.append(b)
+            return b
+        }
+        s.modelPath = tmp
+        s.apiServerPort = 0
+        s.apiServerEnabled = true
+        XCTAssertFalse(s.apiServerStatus.isRunning, "not before the app has started")
+        s.loadLastUsedModel()
+        let base = try XCTUnwrap(s.apiBaseURL)
+        XCTAssertEqual(s.loadState, .idle)
+        XCTAssertTrue(s.apiServerSummary.contains("loads Nano when used"), s.apiServerSummary)
+        XCTAssertTrue(try XCTUnwrap(s.claudeCodeCommand).hasSuffix("--model \((tmp as NSString).lastPathComponent)"))
+        let (_, health) = try await Self.get(base + "/health")
+        XCTAssertEqual(Self.jsonObject(health)["status"] as? String, "idle")
+        XCTAssertEqual(created.count, 0, "asking for the status loads nothing")
+
+        let body = try Self.jsonData(["max_tokens": 2, "temperature": 0, "messages": [["role": "user", "content": "hello"]]])
+        async let a = Self.post(base + "/v1/messages", body: body)
+        async let b = Self.post(base + "/v1/chat/completions", body: body)
+        let codes = try await [a.0, b.0]
+        XCTAssertEqual(codes, [200, 200])
+        XCTAssertEqual(created.map(\.loads), [1], "both waited for the same load")
+        XCTAssertEqual(s.apiBaseURL, base, "the address stays the same")
+
+        // After Unload, a client that retries must not bring the model back.
+        await s.unload().value
+        XCTAssertNil(s.apiBaseURL)
+        XCTAssertEqual(s.apiServerSummary, "Waiting for a model")
+        s.apiServerEnabled = false
+        s.apiServerEnabled = true
+        XCTAssertTrue(s.apiServerStatus.isRunning, "turning the server on again asks for it")
+
+        // Cancelling the load answers the request that waits for it.
+        let again = try XCTUnwrap(s.apiBaseURL)
+        async let waiting = Self.post(again + "/v1/messages", body: body)
+        for _ in 0..<400 where !s.loadState.isLoading && !s.loadState.isReady { try await Task.sleep(for: .milliseconds(2)) }
+        s.cancelLoad()
+        let code = try? await waiting.0
+        if s.loadState.isReady { XCTAssertEqual(code, 200) } else { XCTAssertNotEqual(code, 200, "a cancelled load answers the request") }
+        s.shutdown()
+    }
+
+    @MainActor
     func testAppStateEmbeddedServerLifecycleNeverUnloadsModelOnToggle() async throws {
         let tok = try makeSyntheticTokenizer(in: tmp)
         let suite = "LocalHTTPServerTests.\(UUID().uuidString)"

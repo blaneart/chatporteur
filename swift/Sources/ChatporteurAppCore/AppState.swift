@@ -384,7 +384,13 @@ public final class AppState {
     public var nvmePackScope: NVMePackScope = .quick4 {
         didSet { persist(); packedInputsChanged(oldValue != nvmePackScope) }
     }
-    public static let contextWindowOptions: [Int] = [8_192, 16_384, 32_768, 65_536, 131_072]
+    /// Up to what Nano and Flash were made for. Memory usually runs out first: see `contextMemoryWarning`.
+    public static let contextWindowOptions: [Int] = [8_192, 16_384, 32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576]
+    /// Compact token count, e.g. `32k`, `1M`, `4000`.
+    public nonisolated static func contextLabel(_ tokens: Int) -> String {
+        if tokens >= 1_048_576, tokens % 1_048_576 == 0 { return "\(tokens / 1_048_576)M" }
+        return tokens >= 1024 && tokens % 1024 == 0 ? "\(tokens / 1024)k" : "\(tokens)"
+    }
 
     public var ramBudgetGB: Double = 16 {
         didSet { runtimeChanged(oldValue != ramBudgetGB, offload: false); packedInputsChanged(oldValue != ramBudgetGB) }
@@ -401,11 +407,21 @@ public final class AppState {
 
     // MARK: Embedded Local API Server settings (persisted; toggling/re-binding never unloads the model)
     public var apiServerEnabled = false {
-        didSet { persist(); if !restoring && oldValue != apiServerEnabled { syncAPIServer() } }
+        didSet {
+            persist()
+            guard !restoring && oldValue != apiServerEnabled else { return }
+            if apiServerEnabled { servesOnDemand = didAutoLoad }
+            syncAPIServer()
+        }
     }
     public var apiServerPort: Int = 8766 {
         didSet { persist(); if !restoring && oldValue != apiServerPort { syncAPIServer() } }
     }
+    /// Load the last used model when the app opens. Otherwise the first message or API request loads it.
+    public var loadsModelAtLaunch = false { didSet { persist() } }
+    /// Listen without a loaded model, which the first request then loads. Off once the user unloads the model or cancels
+    /// a load, because a client that retries would bring it right back.
+    private var servesOnDemand = false
     /// Show the tabby in the menu bar while the API server is on.
     public var showsMenuBarIcon = true { didSet { persist() } }
     /// The window is closed and the app has left the Dock, so the menu bar icon is the only way back in.
@@ -484,7 +500,9 @@ public final class AppState {
     }
 
     // MARK: Live status
-    public private(set) var loadState: LoadState = .idle
+    public private(set) var loadState: LoadState = .idle {
+        didSet { if !loadState.isReady && !loadState.isLoading { apiServer?.engineUnavailable() } }
+    }
     public private(set) var apiServerStatus: APIServerStatus = .stopped
     public private(set) var isGenerating = false
     public private(set) var streamingMessageID: UUID?
@@ -546,6 +564,7 @@ public final class AppState {
     private var apiServerRequestedPort: Int?
     /// API requests being answered or waiting for their turn.
     public private(set) var activeAPIRequests = 0
+    public private(set) var isCancellingLoad = false
     /// Keeps App Nap from slowing the server down while no window is open.
     private var apiServerActivity: NSObjectProtocol?
     private let liveAPIOptions = LiveAPIOptionsBox()
@@ -771,7 +790,7 @@ public final class AppState {
     public var activeContextLimit: Int {
         if isDemoLoaded { return 2048 }
         if loadState.isReady || loadState.isLoading, let loaded = loadedConfiguration {
-            return loaded.maxContext
+            return min(loaded.maxContext, attachedEngine?.engine.contextLimit ?? .max)
         }
         return nativeDemoMode ? 2048 : maxContext
     }
@@ -966,8 +985,9 @@ public final class AppState {
     /// Claude Code doesn't know local models and assumes a 1M-token context, so the command names the model and the
     /// real window. Then it shortens long conversations before they stop fitting.
     public var claudeCodeCommand: String? {
-        guard let url = apiBaseURL, let (engine, name) = attachedEngine else { return nil }
-        return "CLAUDE_CODE_MAX_CONTEXT_TOKENS=\(engine.options.maxContext) ANTHROPIC_BASE_URL=\(url) ANTHROPIC_API_KEY=local "
+        guard let url = apiBaseURL else { return nil }
+        let name = attachedEngine?.modelName ?? modelFolderName
+        return "CLAUDE_CODE_MAX_CONTEXT_TOKENS=\(attachedEngine?.engine.contextLimit ?? maxContext) ANTHROPIC_BASE_URL=\(url) ANTHROPIC_API_KEY=local "
             + "claude --model \(Self.shellQuoted(name))"
     }
 
@@ -1006,8 +1026,18 @@ public final class AppState {
         return "The selected model does not have vision weights. Switch to Nano 95B or install Flash vision weights."
     }
 
+    /// Nothing is loaded, but the settings are complete, so a message or an API request can load the model.
+    private var canLoadForUse: Bool {
+        !loadState.isReady && !nativeDemoMode && !needsModelFolder && nvmeLoadBlocker == nil && canSwitchModels
+    }
+
+    /// The model is loaded, loading, or loads for the next message.
+    public var acceptsMessages: Bool {
+        loadState.isReady || (loadState.isLoading && !isCancellingLoad) || canLoadForUse
+    }
+
     public var canSend: Bool {
-        pendingDictationSend == nil && loadState.isReady
+        pendingDictationSend == nil && acceptsMessages
             && (!composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingAttachments.isEmpty)
     }
 
@@ -1141,8 +1171,8 @@ public final class AppState {
         let text = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
         let attachments = pendingAttachments
         guard !text.isEmpty || !attachments.isEmpty else { return }
-        guard loadState.isReady else { errorBanner = "Load a model first (Inspector → Runtime & Model)."; return }
-        if !attachments.isEmpty && loadState.info?.supportsVision != true {
+        guard acceptsMessages else { errorBanner = "Load a model first (Inspector → Runtime & Model)."; return }
+        if !attachments.isEmpty && loadState.isReady && loadState.info?.supportsVision != true {
             errorBanner = "The loaded model does not support image inputs. Switch to Nano for vision."
             return
         }
@@ -1224,7 +1254,7 @@ public final class AppState {
         if case .finished = result, let (draft, tail) = pending {
             let suffix = draft.text.last?.isWhitespace == true ? String(tail.drop { $0.isWhitespace }) : tail
             let text = (draft.text + suffix).trimmingCharacters(in: .whitespacesAndNewlines)
-            if loadState.isReady, index(of: draft.conversationID) != nil {
+            if acceptsMessages, index(of: draft.conversationID) != nil {
                 if composerText == draft.text { composerText = "" }
                 pendingAttachments.removeAll { item in draft.attachments.contains { $0.id == item.id } }
                 send(text, attachments: draft.attachments, in: draft.conversationID)
@@ -1237,18 +1267,23 @@ public final class AppState {
 
     public func useStarter(_ s: StarterPrompt) {
         activeTab = .chat
-        if loadState.isReady { send(s.prompt) } else { composerText = s.prompt }
+        if acceptsMessages { send(s.prompt) } else { composerText = s.prompt }
     }
 
-    /// Send a message in the open chat, or queue it while the model is busy.
+    /// Send a message in the open chat, or queue it while the model is busy or not loaded yet.
     public func send(_ text: String, attachments: [PendingImageAttachment] = []) {
-        guard backend != nil, loadState.isReady else { return }
+        guard acceptsMessages else { return }
         let id = selectedConversation?.id ?? newConversation()
         send(text, attachments: attachments, in: id)
     }
 
     private func send(_ text: String, attachments: [PendingImageAttachment], in id: UUID) {
         let message = QueuedMessage(conversationID: id, text: text, attachments: attachments)
+        guard loadState.isReady else {
+            queuedMessages.append(message)
+            if !loadState.isLoading { load() }   // sends the queue once the model is ready
+            return
+        }
         // Messages of one chat stay in the order they were written, also after an error held the queue.
         if isGenerating || isApplyingAdapter || !queuedMessages(in: id).isEmpty {
             queuedMessages.append(message)
@@ -1426,7 +1461,8 @@ public final class AppState {
                             : PromptProgress(processed: done, total: total, cached: self.promptProgress?.cached ?? done)
                     case .finished(let m, let reason):
                         finalMetrics = m; pendingMetrics = m
-                        note = Self.limitNote(reason, maxTokens: request.maxTokens, contextLimit: contextLimit)
+                        let fits = self?.attachedEngine?.engine.contextLimit ?? contextLimit
+                        note = Self.limitNote(reason, maxTokens: request.maxTokens, contextLimit: contextLimit, fits: fits)
                     }
                     flush()
                 }
@@ -1451,10 +1487,12 @@ public final class AppState {
     }
 
     /// What to tell the user when a reply was cut off by a limit and not by the model or by them.
-    static func limitNote(_ reason: FinishReason, maxTokens: Int, contextLimit: Int) -> String? {
+    static func limitNote(_ reason: FinishReason, maxTokens: Int, contextLimit: Int, fits: Int = .max) -> String? {
         switch reason {
         case .maxTokens:
             return "Cut off at the limit of \(maxTokens.formatted()) tokens per reply. You can raise Max tokens in the inspector."
+        case .contextFull where fits < contextLimit:
+            return "Cut off because GPU memory has no room for a chat longer than about \(fits.formatted()) tokens. Start a new chat."
         case .contextFull:
             return "Cut off because the context window of \(contextLimit.formatted()) tokens is full. "
                 + "Start a new chat, or choose a larger context and reload the model."
@@ -1515,9 +1553,25 @@ public final class AppState {
     public var nanoFitsResident: Bool { systemMemoryGiB >= 44 }
 
     /// Context window for a model whose setting was never saved. Resident Nano only pays for the context it uses, so it
-    /// can start at 64k. Streamed models reserve the full context out of their RAM budget, so they stay at 32k.
-    func defaultContext(for model: ChatModel) -> Int {
-        model == .nano && nanoFitsResident ? 65_536 : 32_768
+    /// can start at 128k. Streamed models reserve the full context out of their RAM budget, so they stay at 32k.
+    public func defaultContext(for model: ChatModel) -> Int {
+        model == .nano && nanoFitsResident ? 131_072 : 32_768
+    }
+
+    /// Set when this Mac's memory runs out before the chosen context window is full.
+    public var contextMemoryWarning: String? {
+        guard !nativeDemoMode else { return nil }
+        if useNVMeStreaming {
+            guard maxContext > defaultContext(for: selectedModel), packedCacheStatus?.budgetFeasible == false else { return nil }
+            return "Doesn't fit the \(Int(ramBudgetGB)) GB RAM budget. Raise the budget or choose a smaller window."
+        }
+        guard let engine = attachedEngine?.engine, engine.streamedLayerCount == 0 else { return nil }
+        return Self.contextMemoryWarning(chosen: maxContext, fits: engine.contextRowsThatFit)
+    }
+
+    nonisolated static func contextMemoryWarning(chosen: Int, fits: Int) -> String? {
+        guard fits < chosen else { return nil }
+        return "GPU memory has room for about \(contextLabel(fits)) with this model. Longer chats stop there."
     }
 
     /// Hardware memory guidance shown before downloading or loading a model (`nil` when no caveat applies).
@@ -1629,12 +1683,14 @@ public final class AppState {
         if isGenerating { stop() }
         preparation.cancel()
         // Stop the shared API server & detach the old engine first so Reload never holds two ~35 GiB copies at once.
-        stopAPIServer()
+        // Without an engine, the server may hold the request this load is for.
+        if attachedEngine != nil { stopAPIServer() }
         attachedEngine = nil
         let old = backend
         backend = nil
         let previousUnload = pendingUnload
         loadedConfiguration = cfg
+        isCancellingLoad = false
         loadState = .loading("Loading Metal engine…")
         errorBanner = nil
         loadTask = Task { [weak self] in
@@ -1719,13 +1775,21 @@ public final class AppState {
         loadTask = nil
     }
 
-    public func cancelLoad() { loadTask?.cancel() }
+    /// The load stops within a moment, except in its last seconds, which can't be interrupted.
+    public func cancelLoad() {
+        guard loadState.isLoading, let loadTask else { return }
+        isCancellingLoad = true
+        servesOnDemand = false
+        stopAPIServer()
+        loadState = .loading("Cancelling…")
+        loadTask.cancel()
+    }
 
-    /// Load the model used last, once per launch. Does nothing when there is none to load: nothing was saved yet, the
-    /// checkpoint or its packed experts are gone, or the app died during the last automatic load. Another try right after
-    /// a crash could crash every launch, so that one is left to the user.
+    /// Get the model used last ready to load on first use, or load it now with `loadsModelAtLaunch`. Once per launch. Does
+    /// nothing when there is none: nothing was saved yet, or the checkpoint or its packed experts are gone. If the app died
+    /// during the last automatic load, it isn't loaded now either, because that could crash every launch.
     ///
-    /// If Flash was used last and its checkpoint is gone, Nano is loaded instead when it is installed. Flash keeps its
+    /// If Flash was used last and its checkpoint is gone, Nano is used instead when it is installed. Flash keeps its
     /// settings and stays in the model picker.
     public func loadLastUsedModel() {
         guard !didAutoLoad else { return }
@@ -1733,7 +1797,6 @@ public final class AppState {
         guard !nativeDemoMode, loadState == .idle, defaults.string(forKey: Key.selection) != nil else { return }
         let died = defaults.bool(forKey: Key.autoLoading)
         defaults.removeObject(forKey: Key.autoLoading)
-        guard !died else { return }
         if selectedModel == .flash, !Self.hasCheckpoint(at: modelPath) {
             // Nano's original keys have no prefix, see `modelKey`.
             let nano = defaults.string(forKey: Key.model) ?? BackendConfiguration.defaultModelPath
@@ -1741,6 +1804,9 @@ public final class AppState {
             selectModel(.nano)
         }
         guard Self.hasCheckpoint(at: modelPath), nvmeLoadBlocker == nil else { return }
+        servesOnDemand = true
+        syncAPIServer()
+        guard loadsModelAtLaunch, !died else { return }
         defaults.set(true, forKey: Key.autoLoading)
         load()
         let task = loadTask
@@ -1757,7 +1823,11 @@ public final class AppState {
         preparation.cancel()
         loadTask?.cancel()
         loadTask = nil
-        stopAPIServer()
+        let wasActive = backend != nil
+        if wasActive {
+            servesOnDemand = false
+            stopAPIServer()
+        }
         attachedEngine = nil
         let b = backend
         backend = nil
@@ -1766,6 +1836,7 @@ public final class AppState {
         activeLoRASummary = nil
         isApplyingAdapter = false
         streamingMetrics = nil
+        if !wasActive { syncAPIServer() }   // the server may now stand for another model
         let prev = pendingUnload
         let t = Task { await prev?.value; await b?.unload() }
         pendingUnload = t
@@ -1783,6 +1854,9 @@ public final class AppState {
         switch apiServerStatus {
         case .failed: return "Server couldn't start"
         case .running(let port, _):
+            if loadState.isLoading { return "Loading \(selectedModel.label)…" }
+            if case .failed = loadState { return "\(selectedModel.label) couldn't load" }
+            if !loadState.isReady { return "Ready on port \(port), loads \(selectedModel.label) when used" }
             switch activeAPIRequests {
             case 0: return "Ready on port \(port)"
             case 1: return "Answering a request"
@@ -1804,13 +1878,17 @@ public final class AppState {
     }
 
     private func syncAPIServer() {
-        guard loadState.isReady, apiServerEnabled, let (engine, name) = attachedEngine, engine.tokenizer != nil else {
+        let loaded = loadState.isReady ? attachedEngine : nil
+        guard apiServerEnabled, loaded.map({ $0.engine.tokenizer != nil }) ?? canServeOnDemand else {
             stopAPIServer()
             return
         }
+        func connect(_ server: LocalHTTPServer) {
+            if let (engine, name) = loaded { server.attach(engine, name: name) } else { server.announce(name: modelFolderName) }
+        }
         let requestedPort = apiServerPort == 0 ? 0 : ((1024...65535).contains(apiServerPort) ? apiServerPort : 8766)
         if let existing = apiServer, existing.isRunning, apiServerRequestedPort == requestedPort {
-            existing.attach(engine, name: name)
+            connect(existing)
             apiServerStatus = .running(port: existing.boundPort, requests: existing.requestCount)
             return
         }
@@ -1840,7 +1918,16 @@ public final class AppState {
                     if self.activeAPIRequests != active { self.activeAPIRequests = active }
                 }
             }
-            server.attach(engine, name: name)
+            server.onEngineNeeded = { [weak self, weak server] in
+                Task { @MainActor [weak self, weak server] in
+                    guard let server else { return }
+                    guard let self, self.apiServer === server else { server.engineUnavailable(); return }
+                    // Not after a failed load, or a client that retries would repeat it forever.
+                    if self.loadState == .idle, self.servesOnDemand, self.canLoadForUse { self.load() }
+                    if !self.loadState.isReady && !self.loadState.isLoading { server.engineUnavailable() }
+                }
+            }
+            connect(server)
             server.start()
             apiServerActivity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep,
                                                                       reason: "Serving the local API")
@@ -1853,6 +1940,13 @@ public final class AppState {
             apiServerStatus = .failed(error.localizedDescription)
         }
     }
+
+    private var canServeOnDemand: Bool {
+        servesOnDemand && !loadState.isReady && !nativeDemoMode && nvmeLoadBlocker == nil && Self.hasCheckpoint(at: modelPath)
+    }
+
+    /// How API clients know the model.
+    private var modelFolderName: String { URL(fileURLWithPath: modelPath).lastPathComponent }
 
     private func stopAPIServer() {
         apiServer?.stop()
@@ -2237,6 +2331,7 @@ public final class AppState {
         static let useNVMe = "nvme.useStreaming", packScope = "nvme.packScope"
         static let ram = "ramBudgetGB", maxContext = "maxContext", selection = "selectedModel"
         static let apiEnabled = "api.enabled", apiPort = "api.port", menuBarIcon = "api.menuBarIcon"
+        static let loadAtLaunch = "load.atLaunch"
         static let effort = "reasoningEffort", temp = "temperature", topP = "topP"
         static let repPenalty = "repetitionPenalty", loopBreaker = "loopBreaker"
         static let maxTok = "maxTokens", spec = "speculative"
@@ -2287,6 +2382,7 @@ public final class AppState {
         restoreModelSettings()
         if d.object(forKey: Key.apiEnabled) != nil { apiServerEnabled = d.bool(forKey: Key.apiEnabled) }
         if d.object(forKey: Key.apiPort) != nil { apiServerPort = d.integer(forKey: Key.apiPort) }
+        loadsModelAtLaunch = d.bool(forKey: Key.loadAtLaunch)
         if d.object(forKey: Key.menuBarIcon) != nil { showsMenuBarIcon = d.bool(forKey: Key.menuBarIcon) }
         if let v = d.string(forKey: Key.effort).flatMap(ReasoningEffortLevel.init(stored:)) { reasoningEffort = v }
         if d.object(forKey: Key.temp) != nil { temperature = d.double(forKey: Key.temp) }
@@ -2330,6 +2426,7 @@ public final class AppState {
         d.set(apiServerEnabled, forKey: Key.apiEnabled)
         d.set(apiServerPort, forKey: Key.apiPort)
         d.set(showsMenuBarIcon, forKey: Key.menuBarIcon)
+        d.set(loadsModelAtLaunch, forKey: Key.loadAtLaunch)
         d.set(reasoningEffort.rawValue, forKey: Key.effort)
         d.set(temperature, forKey: Key.temp)
         d.set(topP, forKey: Key.topP)
