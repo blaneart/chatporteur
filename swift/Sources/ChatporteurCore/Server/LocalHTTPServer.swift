@@ -2,8 +2,8 @@ import Darwin
 import Foundation
 
 // Dependency-free HTTP/1.1 server (POSIX sockets + poll self-pipe + GCD + Foundation JSON) exposing
-// OpenAI Chat Completions and the Anthropic Messages API (including Mistral 5 tool_use + HotSession prefix cache)
-// on top of an in-process `MistralEngine`. Shared by both `chatporteur-swift serve` and `Chatporteur.app`.
+// OpenAI Chat Completions, OpenAI Responses and the Anthropic Messages API (including Mistral 5 tool_use + HotSession
+// prefix cache) on top of an in-process `MistralEngine`. Shared by both `chatporteur-swift serve` and `Chatporteur.app`.
 
 public struct LocalServerConfig: Sendable, Equatable {
     public var host: String
@@ -645,12 +645,14 @@ public final class LocalHTTPServer: @unchecked Sendable {
             ]]])
         case ("POST", "/v1/chat/completions"):
             chatCompletions(r, c)
+        case ("POST", "/v1/responses"):
+            responses(r, c)
         case ("POST", "/v1/messages"):
             messages(r, c)
         case ("POST", "/v1/messages/count_tokens"):
             countTokens(r, c)
-        case (_, "/health"), (_, "/v1/models"), (_, "/v1/chat/completions"), (_, "/v1/messages"),
-             (_, "/v1/messages/count_tokens"):
+        case (_, "/health"), (_, "/v1/models"), (_, "/v1/chat/completions"), (_, "/v1/responses"),
+             (_, "/v1/messages"), (_, "/v1/messages/count_tokens"):
             c.respond(405, json: OpenAIAPI.error("method not allowed"))
         default:
             c.respond(404, json: OpenAIAPI.error("no route for \(r.method) \(r.path)", type: "not_found_error"))
@@ -807,6 +809,53 @@ public final class LocalHTTPServer: @unchecked Sendable {
             }
         } catch {
             if req.stream { c.write(OpenAIAPI.sse(OpenAIAPI.error("\(error)", type: "server_error"))); c.write(OpenAIAPI.done) }
+            else { c.respond(500, json: OpenAIAPI.error("\(error)", type: "server_error")) }
+        }
+    }
+
+    private func responses(_ r: HTTPRequest, _ c: HTTPConnection) {
+        let config = requestConfig
+        let req: ResponsesRequest
+        do { req = try ResponsesAPI.parseRequest(r.body, defaultEffort: config.defaultEffort) }
+        catch { c.respond(400, json: OpenAIAPI.error("\(error)")); return }
+        guard let (e, model) = currentEngine() else {
+            c.respond(503, json: OpenAIAPI.error("model not loaded")); return
+        }
+        let prepared: (prompt: MultimodalPrompt, options: GenerationOptions)?
+        do { prepared = try prepare(req.chat, engine: e, config: config) }
+        catch { c.respond(400, json: OpenAIAPI.error("\(error)")); return }
+        guard let (prompt, o) = prepared else {
+            c.respond(503, json: OpenAIAPI.error("model not loaded")); return
+        }
+        if let message = promptTooLong(prompt.tokens, e) {
+            c.respond(400, json: OpenAIAPI.error(message, code: "context_length_exceeded")); return
+        }
+        let stream = req.chat.stream
+        var enc = ResponsesAPI.Encoder(id: Self.newID("resp_"), model: model, created: Int(Date().timeIntervalSince1970), request: req)
+        var calls: [ToolCall] = []
+        var tokens = 0, reasoningTokens = 0
+        func send(_ events: String) { if stream && !events.isEmpty { c.write(events) } }
+        if stream { c.startEventStream() }
+        send(enc.start())
+        if stream { c.startPings(ResponsesAPI.ping, every: config.pingInterval) }
+        do {
+            var finish = FinishReason.eos
+            let (_, t) = try e.generateTokens(prompt: prompt, options: o, isCancelled: { c.clientGone() }) { event in
+                switch event {
+                case .token: tokens += 1
+                case .reasoning(let s): reasoningTokens = tokens; send(enc.reasoning(s))
+                case .content(let s): send(enc.text(s))
+                case .toolCall(let tc): send(enc.toolCall(tc)); calls.append(tc)
+                case .finished(let f, _): finish = f
+                default: break
+                }
+            }
+            if finish == .cancelled && t.generatedTokens == 0 { return }   // the client left before the reply began
+            recordCompletion(t, toolCalls: calls)
+            send(enc.finish(finish, telemetry: t, reasoningTokens: reasoningTokens))
+            if !stream { c.respond(200, json: enc.response) }
+        } catch {
+            if stream { send(enc.fail("\(error)")) }
             else { c.respond(500, json: OpenAIAPI.error("\(error)", type: "server_error")) }
         }
     }

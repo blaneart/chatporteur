@@ -1654,7 +1654,7 @@ usage: chatporteur-swift <command>
       --disk-session-cache: persist prefix KV state in ~/Library/Caches/Chatporteur/Sessions (off by default).
       --disk-cache-gb: cap of that folder in GiB, also for the Mac app, which shares it (enables the cache unless
       --no-disk-session-cache is set). Without it, the folder keeps the cap it has, or gets 8 GiB.
-      OpenAI POST /v1/chat/completions, Anthropic POST /v1/messages (+ /count_tokens), GET /health, GET /v1/models.
+      OpenAI POST /v1/chat/completions and /v1/responses, Anthropic POST /v1/messages (+ /count_tokens), GET /health, GET /v1/models.
 """
 guard let cmd = args.first else { print(usage); exit(0) }
 do {
