@@ -27,24 +27,6 @@ Flash is there if you want to see how far a laptop can go.
 
 ![Flash explaining how it fits on a 48 GB Mac, alongside the live expert cache and Metal memory counters](docs/assets/app.png)
 
-## How fast is it?
-
-Here's what we got on a 48 GB M4 Pro, with the model already loaded:
-
-| | Nano | Flash |
-| --- | ---: | ---: |
-| First text of a short answer | 0.19 s | 3.20 s |
-| Short answer finished | 0.27 s | 3.76 s |
-| Writing speed, warm | 55.7 tokens/s | 9.5 tokens/s |
-| Short prompts passed | 36/50 | 30/50 |
-
-The short answers skip reasoning. Turn it on and Flash can think for minutes: the
-reply in the screenshot took about five.
-
-The 50 prompts are our own small, strict test, so don't read them as a general
-quality score. The [benchmarks page](docs/BENCHMARKS.md) has the method, the
-failures and the commands to run it yourself.
-
 ## Try it
 
 You'll need an Apple Silicon Mac with macOS 15 or newer. We've only tested the
@@ -82,6 +64,8 @@ confirmed this on a 16–36 GB Mac yet.
 Click **Download & Prepare**, then **Load Model**. The app sets up SSD streaming
 for you, so a fast internal SSD helps a lot. Skip Flash on a 16 GB Mac: its shared
 weights alone take about 11.6 GiB.
+
+With reasoning on, Flash can think for minutes before it answers.
 
 Flash needs an [extra download](#use-the-terminal) before it can read images.
 
