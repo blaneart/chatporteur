@@ -201,9 +201,13 @@ The [context cache](../swift/Sources/ChatporteurCore/Cache/ContextRowBuffer.swif
 starts at 8,192 tokens and grows in steps of 8,192 up to the context window, so
 a large window costs memory only in long conversations. A much shorter
 conversation shrinks it again. Growing copies the stored values unchanged and
-happens between GPU passes. Resident Nano therefore defaults to a 65,536-token
-window. Streamed models still reserve the whole window out of their RAM budget
-and default to 32,768. Saved conversation snapshots share a fixed memory limit,
+happens between GPU passes. Resident Nano therefore defaults to a 131,072-token
+window. Users can raise it to the 1,048,576 tokens the models support. Before each
+reply the engine works out how many tokens still fit in the GPU memory macOS
+recommends, keeping up to 1 GiB free for buffers that replies allocate. It ends
+the reply there, because replies slow down close to that limit and command
+buffers fail before reaching it. Streamed models still reserve the whole window out of their RAM
+budget and default to 32,768. Saved conversation snapshots share a fixed memory limit,
 so a larger window doesn't multiply their size.
 
 For Nano, packing all 28 layers writes about 26.25 GiB alongside the original

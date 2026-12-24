@@ -140,10 +140,8 @@ enum Format {
         if gib >= 1 { return String(format: "%.2f GiB", gib) }
         return "\(Int((Double(bytes) / Double(1 << 20)).rounded())) MiB"
     }
-    /// Compact token count label, e.g. `32k`, `128k`, `4096`.
-    static func contextTokens(_ tokens: Int) -> String {
-        tokens >= 1024 && tokens % 1024 == 0 ? "\(tokens / 1024)k" : "\(tokens)"
-    }
+    /// Compact token count label, e.g. `32k`, `1M`, `4000`.
+    static func contextTokens(_ tokens: Int) -> String { AppState.contextLabel(tokens) }
     /// Grouped integer token count, e.g. `4,520`, `32,768`.
     static func tokens(_ count: Int) -> String {
         count.formatted(.number.grouping(.automatic))

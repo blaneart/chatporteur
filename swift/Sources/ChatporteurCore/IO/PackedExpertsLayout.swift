@@ -13,7 +13,7 @@ public enum PackedExperts {
     public struct InfeasibleRAMBudget: Error, LocalizedError, CustomStringConvertible {
         public let budgetGiB: Double
         public var errorDescription: String? { description }
-        public var description: String { "RAM budget of \(Int(budgetGiB)) GiB cannot fit the minimum expert cache and runtime headroom." }
+        public var description: String { "RAM budget of \(Int(budgetGiB)) GiB cannot fit the minimum expert cache, the context window and runtime headroom. Raise the budget or choose a smaller context window." }
         public init(budgetGiB: Double) { self.budgetGiB = budgetGiB }
     }
     public static let pageSize = 4096

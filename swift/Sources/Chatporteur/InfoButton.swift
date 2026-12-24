@@ -66,6 +66,7 @@ enum InfoTopic: CaseIterable {
         case .contextWindow: [
             "How much text the model can take into account at once, counted in tokens. A token is about three quarters of an English word.",
             "Longer chats use more memory and take longer to read. If you aren't sure, keep the default.",
+            "Memory is only used as a chat grows. If your Mac runs out before the window is full, the chat stops there.",
         ]
         case .streaming: [
             "Reads parts of the model from the SSD while it answers, so it needs less memory.",

@@ -191,6 +191,8 @@ public struct MistralModelConfig: Codable, Sendable, Equatable {
     public var indexHeadDim = 128
     public var indexerNormEps: Float = 1e-6
     public var unembLogitsInFP32 = true
+    /// Longest context the model was made for, in tokens.
+    public var maxPositionEmbeddings = 1_048_576
     public var mtp: MTPConfig? = nil
     public var eosTokenId = 2
     public var bosTokenId = 1
@@ -229,6 +231,7 @@ public struct MistralModelConfig: Codable, Sendable, Equatable {
         case routerBiasSpace = "router_bias_space", scoringFunc = "scoring_func", normTopkProb = "norm_topk_prob"
         case indexTopk = "index_topk", indexNHeads = "index_n_heads", indexHeadDim = "index_head_dim"
         case indexerNormEps = "indexer_norm_eps", unembLogitsInFP32 = "unemb_logits_in_fp32", mtp = "mtp_config"
+        case maxPositionEmbeddings = "max_position_embeddings"
         case numNextnPredictLayers = "num_nextn_predict_layers", mtpDepth = "mtp_depth"
         case mtpNormStrategy = "mtp_norm_strategy", mtpIsMoE = "mtp_is_moe", mtpShortcutMoE = "mtp_shortcut_moe"
         case eosTokenId = "eos_token_id", bosTokenId = "bos_token_id"
@@ -239,6 +242,7 @@ public struct MistralModelConfig: Codable, Sendable, Equatable {
         func v<T: Decodable>(_ k: K, _ d: T) throws -> T { try c.decodeIfPresent(T.self, forKey: k) ?? d }
         modelType = try v(.modelType, modelType)
         vocabSize = try v(.vocabSize, vocabSize)
+        maxPositionEmbeddings = try v(.maxPositionEmbeddings, maxPositionEmbeddings)
         hiddenSize = try v(.hiddenSize, hiddenSize)
         numHiddenLayers = try v(.numHiddenLayers, numHiddenLayers)
         numAttentionHeads = try v(.numAttentionHeads, numAttentionHeads)
@@ -339,6 +343,7 @@ public struct MistralModelConfig: Codable, Sendable, Equatable {
         try c.encode(indexHeadDim, forKey: .indexHeadDim); try c.encode(indexerNormEps, forKey: .indexerNormEps)
         try c.encode(unembLogitsInFP32, forKey: .unembLogitsInFP32)
         try c.encodeIfPresent(mtp, forKey: .mtp)
+        try c.encode(maxPositionEmbeddings, forKey: .maxPositionEmbeddings)
         try c.encode(eosTokenId, forKey: .eosTokenId); try c.encode(bosTokenId, forKey: .bosTokenId)
     }
 

@@ -167,6 +167,10 @@ final class IOTests: XCTestCase {
         let path = tmp + "/pf.safetensors"
         try SafetensorsWriter.write(entries, to: path, dataStartModulo: 3)
         let r = try SafetensorsReader(path: path)
+        XCTAssertThrowsError(try r.prefetchAlignedCopies(context: TS.ctx, isCancelled: { true })) {
+            XCTAssertTrue($0 is CancellationError)
+        }
+        XCTAssertEqual(r.copiedTensorCount, 0, "a cancelled load keeps nothing")
         let n = try r.prefetchAlignedCopies(context: TS.ctx, threads: 4) { !$0.hasPrefix("skip.") }
         XCTAssertEqual(n, 2 * big.count * 4, "only the two U32 matrices are prefetched")
         XCTAssertEqual(r.copiedTensorCount, 2)

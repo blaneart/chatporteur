@@ -2,7 +2,8 @@ import Foundation
 import Metal
 
 public struct EngineOptions: Sendable {
-    /// Longest conversation in tokens. The KV / indexer caches start at `contextGrowthStep` rows and grow towards this.
+    /// Longest conversation in tokens. The KV / indexer caches start at `contextGrowthStep` rows and grow towards this,
+    /// as far as GPU memory allows (`MistralEngine.contextLimit`).
     public var maxContext: Int = 32_768
     /// Context caches are sized in multiples of this many tokens (`>= maxContext` allocates everything at load).
     public var contextGrowthStep: Int = 8_192
@@ -376,6 +377,17 @@ public final class MistralEngine: @unchecked Sendable {
     private var pinnedBuffers: [MTLBuffer] = []
     /// Rows currently allocated in every KV / indexer cache (`<= options.maxContext`); see `reserveContext`.
     public private(set) var contextCapacity: Int
+    /// Most rows the context caches can grow to in GPU memory, whatever `maxContext` is. Measured at load and at the start
+    /// of every request.
+    public private(set) var contextRowsThatFit = Int.max
+    /// Longest conversation this engine can hold: `maxContext`, or less if GPU memory runs out first.
+    public var contextLimit: Int {
+        contextRowsThatFit >= options.maxContext ? options.maxContext : max(1, contextRowsThatFit - contextMargin)
+    }
+    /// What replies have allocated so far besides the context caches: buffers the engine creates on first use.
+    private var replyBufferBytes = 0
+    /// GPU memory this process may use. Past it, macOS fails command buffers. Settable for tests.
+    var gpuMemoryLimit: Int { didSet { measureContextRowsThatFit() } }
     private weak var lastSession: GPUSession?
 
     let specs: [LayerSpec]
@@ -572,28 +584,36 @@ public final class MistralEngine: @unchecked Sendable {
     // MARK: Loading
 
     /// Load a real checkpoint directory (config.json + safetensors + tokenizer.json).
+    /// Loading throws `CancellationError` soon after `isCancelled`, which runs on several threads, turns true.
     public static func load(modelDirectory: String, options: EngineOptions = EngineOptions(),
-                            context: MetalContext? = nil) throws -> MistralEngine {
+                            context: MetalContext? = nil,
+                            isCancelled: @Sendable () -> Bool = { false }) throws -> MistralEngine {
         let ctx = try context ?? MetalContext.shared()
         let cfg = try MistralModelConfig.load(path: modelDirectory)
         let reader = try SafetensorsReader(path: modelDirectory)
         let tok = try? TekkenTokenizer(modelDirectory: modelDirectory)
-        return try load(reader: reader, config: cfg, tokenizer: tok, options: options, context: ctx)
+        return try load(reader: reader, config: cfg, tokenizer: tok, options: options, context: ctx, isCancelled: isCancelled)
     }
 
     /// Load from an opened checkpoint reader. With `packedExpertsDirectory`, the `switch_mlp` tensors of every layer in
     /// the packed manifest are excluded up front: never copied, never mapped into a Metal buffer, never pinned — the
     /// LFRU slabs replace them, so resident memory drops by (almost) their full size.
     public static func load(reader: SafetensorsReader, config cfg: MistralModelConfig, tokenizer tok: TekkenTokenizer? = nil,
-                            options: EngineOptions = EngineOptions(), context ctx: MetalContext) throws -> MistralEngine {
+                            options: EngineOptions = EngineOptions(), context ctx: MetalContext,
+                            isCancelled: @Sendable () -> Bool = { false }) throws -> MistralEngine {
         return try MistralEngine(config: cfg, weights: SafetensorsWeightStore(reader: reader, context: ctx),
-                                 tokenizer: tok, options: options, context: ctx)
+                                 tokenizer: tok, options: options, context: ctx, isCancelled: isCancelled)
     }
 
     public init(config: MistralModelConfig, weights: WeightStore, tokenizer: TekkenTokenizer? = nil,
-                options: EngineOptions = EngineOptions(), context: MetalContext) throws {
+                options: EngineOptions = EngineOptions(), context: MetalContext,
+                isCancelled: @Sendable () -> Bool = { false }) throws {
+        guard options.maxContext <= config.maxPositionEmbeddings else {
+            throw MetalError.unsupported("a context of \(options.maxContext) tokens is more than this model supports (\(config.maxPositionEmbeddings))")
+        }
         self.config = config
         self.context = context
+        self.gpuMemoryLimit = Int(clamping: context.device.recommendedMaxWorkingSetSize)
         self.tokenizer = tokenizer
         self.options = options
         self.weights = weights
@@ -709,7 +729,8 @@ public final class MistralEngine: @unchecked Sendable {
         let weightsID = try CheckpointIdentity.fingerprint(weights: w, packDirectory: streamer?.directory, packOnly: packOnly)
         if let store = w as? SafetensorsWeightStore {
             if let st = streamer { store.reader.exclude(PackedExperts.streamedTensorNames(st.manifest)) }
-            try store.reader.prefetchAlignedCopies(context: ctx) { name in options.loadMTP || !name.hasPrefix("mtp.") }
+            try store.reader.prefetchAlignedCopies(context: ctx, include: { options.loadMTP || !$0.hasPrefix("mtp.") },
+                                                     isCancelled: isCancelled)
         }
         if useSharedCold, let st = streamer {
             let maxRec = st.manifest.layers.values.map(\.recordBytes).max() ?? PackedExperts.pageSize
@@ -806,6 +827,7 @@ public final class MistralEngine: @unchecked Sendable {
         var built: [DecoderLayer] = []
         let K = config.linearConvKernelDim
         for spec in specs {
+            if isCancelled() { throw CancellationError() }
             let p = "model.layers.\(spec.index)"
             var gdp: GDPLayer?
             var mq: MQALayer?
@@ -946,6 +968,7 @@ public final class MistralEngine: @unchecked Sendable {
             lmHeadColEnergy = nil
         }
 
+        if isCancelled() { throw CancellationError() }   // pinning reads the mapped weights and can't be interrupted
         if options.pinResidency {
             var pins = weights.allBuffers
             if let scs = sharedCold { pins.append(scs.buffer) }
@@ -957,6 +980,7 @@ public final class MistralEngine: @unchecked Sendable {
             ctx.prewarmCommonPipelines()
         }
         wireDiskEvictionHook()
+        measureContextRowsThatFit()
     }
 
     /// Unpin this engine's weights from the shared residency set. Idempotent; also called from `deinit`.
@@ -1383,6 +1407,29 @@ public final class MistralEngine: @unchecked Sendable {
 
     /// Rows one session can write past the committed position: a verify block plus the drafts and MTP feeds around it.
     private var contextMargin: Int { 2 * maxRows + 16 }
+
+    private var contextRowBytes: Int { config.kvCacheBytes(maxContext: 1, includeMTP: mtp != nil, maxRows: 0, fp8: usesFP8Cache) }
+
+    /// Everything allocated on the GPU except the context caches.
+    private var allocatedWithoutContext: Int { context.device.currentAllocatedSize - contextCapacity * contextRowBytes }
+
+    /// GPU memory the context caches must leave free. Measured on resident Nano (2026-12-23, limit 37.44 GiB): replies
+    /// allocate 0.47 GiB of buffers on first use, are 40% slower 0.35 GiB below the limit and fail 0.17 GiB below it.
+    var contextReserveBytes: Int { (512 << 20) + max(0, (512 << 20) - replyBufferBytes) }
+
+    /// Update `contextRowsThatFit` from what is allocated now. GPU must be idle.
+    private func measureContextRowsThatFit() {
+        let rowBytes = contextRowBytes, other = allocatedWithoutContext
+        // Without a known limit, or with weights already past it, macOS is paging and there is no line to stop at.
+        guard gpuMemoryLimit > 0, other <= gpuMemoryLimit, rowBytes > 0 else { contextRowsThatFit = .max; return }
+        // Growing replaces one cache at a time, so the old copy of the widest one has to fit too.
+        // The MTP layer's caches are always FP32.
+        let copyBytes = usesFP8Cache && mtp == nil ? max(FP8Cache.kvRowBytes, FP8Cache.indexerRowBytes)
+            : max(config.headDim, config.vHeadDim, config.indexHeadDim) * 4
+        let step = max(1, options.contextGrowthStep)
+        let rows = max(0, gpuMemoryLimit - other - contextReserveBytes) / (rowBytes + copyBytes) / step * step
+        contextRowsThatFit = max(contextCapacity, rows)
+    }
 
     /// Make room for `rows` tokens (clamped to `maxContext`). Only grows. GPU must be idle.
     private func reserveContext(rows: Int) throws {
@@ -3660,6 +3707,9 @@ public final class MistralEngine: @unchecked Sendable {
         guard !isReleased else { throw MetalError.unsupported("engine unloaded") }
         guard !prompt.isEmpty else { throw MetalError.unsupported("empty prompt") }
         if !scheduledImages.isEmpty && visionEncoder == nil { throw VisionImageError.visionUnsupported }
+        measureContextRowsThatFit()
+        let allocatedBefore = allocatedWithoutContext
+        defer { replyBufferBytes += allocatedWithoutContext - allocatedBefore }
         defer {
             activeVisionEmbeds = nil
             activeVisionPosMap.removeAll(keepingCapacity: false)
@@ -3808,8 +3858,12 @@ public final class MistralEngine: @unchecked Sendable {
         func draftNoise(_ offset: Int) -> DraftNoise? {
             certifiedSampling ? DraftNoise(temperature: o.temperature, seed: o.seed, index: generated.count + offset) : nil
         }
-        let maxCtx = options.maxContext
-        guard prompt.count < maxCtx else { throw MetalError.unsupported("prompt (\(prompt.count)) exceeds context \(maxCtx)") }
+        let maxCtx = contextLimit
+        guard prompt.count < maxCtx else {
+            throw MetalError.unsupported(maxCtx < options.maxContext
+                ? "This conversation has \(prompt.count) tokens, but GPU memory only has room for \(maxCtx). Start a new chat or shorten it."
+                : "prompt (\(prompt.count)) exceeds context \(maxCtx)")
+        }
 
         var decoder = tokenizer.map { TekkenTokenizer.StreamDecoder(tokenizer: $0) }
         var think = MistralOutputParser()

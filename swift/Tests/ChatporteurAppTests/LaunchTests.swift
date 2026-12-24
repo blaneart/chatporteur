@@ -14,6 +14,7 @@ final class LaunchTests: XCTestCase {
         suite = "LaunchTests.\(UUID().uuidString)"
         dir = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
         try writeCheckpoint(checkpoint)
+        defaults.set(true, forKey: "load.atLaunch")
     }
 
     private func writeCheckpoint(_ url: URL) throws {
@@ -59,6 +60,39 @@ final class LaunchTests: XCTestCase {
         second.loadLastUsedModel()
         XCTAssertEqual(second.loadState, .idle)
         XCTAssertEqual(created.count, 2)
+    }
+
+    func testTheFirstMessageLoadsTheModelByDefault() async throws {
+        defaults.removeObject(forKey: "load.atLaunch")
+        let first = launch()
+        XCTAssertFalse(first.loadsModelAtLaunch)
+        first.composerText = "hello"
+        XCTAssertFalse(launch().canSend, "nothing typed")
+        first.modelPath = checkpoint.path
+
+        let s = launch()
+        s.loadLastUsedModel()
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(s.loadState, .idle, "opening the app loads nothing")
+        XCTAssertEqual(created.count, 0)
+        s.composerText = "hello"
+        XCTAssertTrue(s.canSend)
+        s.sendComposer()
+        XCTAssertTrue(s.loadState.isLoading)
+        XCTAssertEqual(s.queuedMessages.map(\.text), ["hello"], "it waits for the model")
+        XCTAssertEqual(s.composerText, "")
+        try await waitUntilReady(s)
+        for _ in 0..<200 where created[0].requests.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(created.map(\.requests.count), [1])
+        XCTAssertTrue(s.queuedMessages.isEmpty)
+        XCTAssertEqual(s.selectedConversation?.messages.first?.content, "hello")
+
+        s.loadsModelAtLaunch = true
+        XCTAssertTrue(launch().loadsModelAtLaunch)
+        let none = launch()
+        none.modelPath = ""
+        none.composerText = "hello"
+        XCTAssertFalse(none.canSend, "there is no model to load")
     }
 
     func testLaunchStaysQuietWithoutAModelToLoad() throws {

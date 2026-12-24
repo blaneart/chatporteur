@@ -8,7 +8,7 @@ struct MenuBarLabel: View {
     let state: AppState
 
     var body: some View {
-        Image(nsImage: Self.icon(costume: state.activeTabbyCostume.sprite, busy: state.activeAPIRequests > 0,
+        Image(nsImage: Self.icon(costume: state.activeTabbyCostume.sprite, busy: state.activeAPIRequests > 0 || state.loadState.isLoading,
                                  running: state.apiServerStatus.isRunning))
             .accessibilityLabel("Chatporteur: \(state.apiServerSummary)")
     }

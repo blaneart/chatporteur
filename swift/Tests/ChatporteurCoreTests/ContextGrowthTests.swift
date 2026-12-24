@@ -102,6 +102,60 @@ final class ContextGrowthTests: XCTestCase {
         XCTAssertEqual(small.contextCapacity, 300)
     }
 
+    /// A window larger than GPU memory ends the reply where memory runs out, with the same tokens up to there.
+    func testStopsCleanlyWhereGPUMemoryRunsOut() throws {
+        let small = try makeEngine(step: 128), full = try makeEngine(step: 1024)
+        XCTAssertEqual(small.contextLimit, 1024)
+        let p = prompt(10, 30)
+        _ = try gen(small, p, 40, cache: false)   // allocates what the engine creates on first use
+        let rowBytes = EngineTests.cfg.kvCacheBytes(maxContext: 1, includeMTP: small.hasMTP, maxRows: 0, fp8: small.usesFP8Cache)
+        small.gpuMemoryLimit = TS.ctx.device.currentAllocatedSize + small.contextReserveBytes + 450 * rowBytes
+        let limit = small.contextLimit
+        XCTAssertGreaterThan(limit, 128)
+        XCTAssertLessThan(limit, 1024)
+
+        var o = GenerationOptions(maxTokens: 900, useMTP: true)
+        o.stopOnEOS = false
+        o.usePrefixCache = false
+        var reason: FinishReason?
+        _ = try small.generateCore(prompt: p, options: o, cancel: nil, emit: {
+            if case .finished(let r, _) = $0 { reason = r }
+        })
+        XCTAssertEqual(reason, .contextFull)
+        XCTAssertLessThanOrEqual(small.contextCapacity, small.contextRowsThatFit)
+        let a = try gen(small, p, 900, cache: false).0, b = try gen(full, p, 900, cache: false).0
+        let tokens = a.count
+        XCTAssertEqual(tokens, small.contextLimit - p.count)
+        XCTAssertEqual(a, Array(b.prefix(tokens)))
+        XCTAssertThrowsError(try gen(small, prompt(11, 900), 4)) { XCTAssertTrue("\($0)".contains("GPU memory"), "\($0)") }
+
+        // With no room left, the caches keep the size they have. They don't become unlimited.
+        small.gpuMemoryLimit = TS.ctx.device.currentAllocatedSize - 1
+        XCTAssertEqual(small.contextRowsThatFit, small.contextCapacity)
+        small.gpuMemoryLimit = .max
+        XCTAssertEqual(small.contextLimit, 1024)
+    }
+
+    /// Buffers created by the first replies come out of the reserve, so the limit doesn't move from one reply to the next.
+    func testTheMemoryLimitStaysTheSameAfterReplies() throws {
+        let e = try makeEngine(step: 128)
+        let rowBytes = EngineTests.cfg.kvCacheBytes(maxContext: 1, includeMTP: e.hasMTP, maxRows: 0, fp8: e.usesFP8Cache)
+        e.gpuMemoryLimit = TS.ctx.device.currentAllocatedSize + e.contextReserveBytes + 450 * rowBytes
+        let atLoad = e.contextLimit
+        XCTAssertLessThan(atLoad, 1024)
+        for i in 0..<3 {
+            _ = try gen(e, prompt(20 + i, 30), 20)
+            XCTAssertEqual(e.contextLimit, atLoad, "reply \(i)")
+        }
+    }
+
+    func testTheModelsOwnLimitIsReadAndEnforced() throws {
+        let json = #"{"text_config": {"max_position_embeddings": 4096}}"#
+        XCTAssertEqual(try MistralModelConfig.parse(data: Data(json.utf8)).maxPositionEmbeddings, 4096)
+        XCTAssertEqual(MistralModelConfig().maxPositionEmbeddings, 1_048_576)
+        XCTAssertThrowsError(try makeEngine(step: 128, maxContext: 1_048_577))
+    }
+
     /// Old allocations must go away as soon as a cache is resized, not when the reply ends: a long reply grows many times.
     func testOldBuffersAreFreedDuringTheReply() throws {
         final class Weak { weak var buffer: MTLBuffer?; init(_ b: MTLBuffer) { buffer = b } }
