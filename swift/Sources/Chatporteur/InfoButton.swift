@@ -85,7 +85,7 @@ enum InfoTopic: CaseIterable {
         ]
         case .dictation: [
             "Types what you say into the message box. It never sends a message for you, and the audio stays on this Mac.",
-            "When memory is tight, dictation and the chat model take turns. The first answer after dictating can then take up to half a minute.",
+            "When memory is tight, dictation and the chat model take turns. Words can then appear a few seconds late, but nothing you say is lost.",
         ]
         }
     }
