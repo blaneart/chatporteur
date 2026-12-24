@@ -6,6 +6,8 @@ public enum LoRAError: Error, LocalizedError, CustomStringConvertible {
     case noWeightsFound(String)
     case noMatchingTensors(directory: String, skipped: Int)
     case invalidTensor(String)
+    /// DoRA also rescales the base weights, so its A and B factors alone give wrong replies.
+    case dora
 
     public var description: String {
         switch self {
@@ -15,6 +17,8 @@ public enum LoRAError: Error, LocalizedError, CustomStringConvertible {
             return "No compatible LoRA projections matched this model in \(dir) (\(skipped) skipped)."
         case .invalidTensor(let msg):
             return "Invalid LoRA tensor: \(msg)"
+        case .dora:
+            return "This is a DoRA adapter. Chatporteur supports LoRA and rsLoRA, but not DoRA."
         }
     }
 
@@ -230,6 +234,11 @@ public final class LoadedLoRAAdapter: @unchecked Sendable {
             s.removeFirst(prefix.count)
         }
         return s
+    }
+
+    /// The extra vector that DoRA trains per module, as named by PEFT, Kohya-style tools and MLX.
+    static func isDoRAMagnitude(_ name: String) -> Bool {
+        name.contains(".lora_magnitude_vector") || name.hasSuffix(".dora_scale") || name.hasSuffix(".m")
     }
 
     static func splitLoRAKey(_ rawName: String) -> (base: String, isA: Bool)? {

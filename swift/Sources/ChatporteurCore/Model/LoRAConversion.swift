@@ -71,7 +71,8 @@ struct LoRAConversion {
         } catch {
             throw LoRAError.invalidTensor("Cannot read \(layout.configName).")
         }
-        guard settings.think_only != true, settings.use_dora != true,
+        guard settings.use_dora != true, settings.fine_tune_type?.lowercased() != "dora" else { throw LoRAError.dora }
+        guard settings.think_only != true,
               (settings.fine_tune_type ?? "lora").lowercased() == "lora",
               (settings.peft_type ?? "LORA").uppercased() == "LORA" else {
             throw LoRAError.invalidTensor("This adapter needs a different runtime.")
@@ -105,6 +106,8 @@ struct LoRAConversion {
         self.reader = reader
         self.format = format
         self.config = config
+        // The settings can be missing or leave DoRA out, and a lenient load would skip these weights.
+        guard !reader.tensorNames.contains(where: LoadedLoRAAdapter.isDoRAMagnitude) else { throw LoRAError.dora }
         let strict = requireComplete || format != .peft
         typealias Adapter = LoadedLoRAAdapter
         var pairs: [String: (a: TensorInfo?, b: TensorInfo?)] = [:]

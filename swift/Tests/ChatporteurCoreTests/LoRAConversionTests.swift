@@ -12,7 +12,7 @@ final class LoRAConversionTests: XCTestCase {
     }
 
     private func inspect(_ tensors: [Tensor], layout: LoRAFileLayout, config: String?,
-                         model: MistralModelConfig) throws -> LoRAConversion {
+                         model: MistralModelConfig, requireComplete: Bool = true) throws -> LoRAConversion {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -21,7 +21,7 @@ final class LoRAConversionTests: XCTestCase {
             try Data(config.utf8).write(to: folder.appendingPathComponent(layout.configName))
         }
         // The reader keeps its private mapping alive even after the test files are unlinked.
-        return try LoRAConversion(directory: folder.path, model: model)
+        return try LoRAConversion(directory: folder.path, model: model, requireComplete: requireComplete)
     }
 
     func testNeMoSplitsMixerAndRestoresHeadMajorRows() throws {
@@ -130,6 +130,30 @@ final class LoRAConversionTests: XCTestCase {
                         #"{"r":1,"alpha":2,"think_only":true}"#] as [String?] {
             XCTAssertThrowsError(try inspect([a, b], layout: .nemo, config: invalid, model: model))
         }
+    }
+
+    /// DoRA also rescales the base weights. Applied as plain LoRA it gives wrong replies without any warning.
+    func testDoRAIsRefusedByItsSettingsAndByItsWeights() throws {
+        let model = MistralModelConfig()
+        let name = "layers.64.shared_experts.w1"
+        let lora = [matrix(name + ".lora_A.weight", 1, 3072), matrix(name + ".lora_B.weight", 4096, 1)]
+        func check(_ tensors: [Tensor], _ config: String?, line: UInt = #line) {
+            for complete in [true, false] {   // the app, and the more lenient command line
+                XCTAssertThrowsError(try inspect(tensors, layout: .peft, config: config, model: model, requireComplete: complete),
+                                     "complete: \(complete)", line: line) { XCTAssertTrue("\($0)".contains("DoRA"), "\($0)", line: line) }
+            }
+        }
+        check(lora, #"{"r":1,"lora_alpha":1,"use_dora":true}"#)
+        check(lora, #"{"r":1,"lora_alpha":1,"fine_tune_type":"dora"}"#)
+        for magnitude in [".lora_magnitude_vector", ".lora_magnitude_vector.weight", ".lora_magnitude_vector.default.weight", ".dora_scale", ".m"] {
+            let tensors = lora + [Tensor(name: name + magnitude, dtype: .f32, shape: [4096], data: Data(count: 4096 * 4))]
+            check(tensors, nil)
+            check(tensors, #"{"r":1,"lora_alpha":1}"#)
+        }
+        // Plain LoRA still loads, and the command line still skips other parts it doesn't know.
+        XCTAssertEqual(try inspect(lora, layout: .peft, config: #"{"r":1,"use_dora":false}"#, model: model).entries.count, 1)
+        XCTAssertEqual(try inspect(lora + [matrix("lm_head.lora_A.weight", 1, 8)], layout: .peft, config: nil, model: model,
+                                   requireComplete: false).entries.count, 1)
     }
 
     func testPEFTMegatronSharedExpertsStillUseMixerSlots() throws {
