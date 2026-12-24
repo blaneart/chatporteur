@@ -51,10 +51,17 @@ At most, Nano used 34.80 GiB of GPU memory and Flash 31.05 GiB.
 Nano's one miss ran out of tokens before it answered. Flash got two facts wrong: it said
 hafnium is element 71 and misdated the Treaty of Tordesillas.
 
-**Why does the bigger model score lower?** We don't know. Strict formatting explains some
-of the short misses, but not the wrong facts. Flash's heavy compression could be part of
-it. We haven't compared it with the uncompressed model, and the tests are too small to
-settle it.
+**Why does the bigger model score lower?** On the short prompts, it's mostly formatting. By
+our count, 11 of Flash's 20 misses had the right answer in the wrong form, against 4 of
+Nano's 14. The test also forces the models to skip reasoning, which Mistral doesn't offer,
+and Flash sometimes thinks out loud in its answer instead.
+
+The wrong facts are in the compressed model we use, not in our engine. We ran the same
+weights through the [publisher's code](https://huggingface.co/MrKingLollipop/NemoChonk-Flash-422B-A24B-MLX-oQh2),
+set to 32-bit precision like ours. It picked the same token as our engine at 3,364 of 3,366
+places in the long answers, wrong facts included, and the same first token on 90 of 90 short
+prompts. Heavy compression is the likely cause, but we haven't tested the original Flash to
+confirm it.
 
 ### Greedy or sampled?
 
