@@ -1,6 +1,7 @@
 import Foundation
 
-/// Where a new user is on the way to a first chat. The welcome screen shows it while no model folder is set.
+/// Where a new user is on the way to a first chat. The welcome screen shows it until a model folder is chosen or
+/// the downloaded model is loaded.
 public enum SetupStage: Equatable, Sendable {
     case chooseModel
     case downloading(ChatModel)
@@ -11,9 +12,12 @@ public enum SetupStage: Equatable, Sendable {
 }
 
 extension AppState {
-    /// Nil once a model folder is set: from then on the welcome screen shows the model's own status.
+    /// Nil once the user chose a model folder or loaded the downloaded model: from then on the welcome screen shows the
+    /// model's own status.
     public var setupStage: SetupStage? {
-        guard needsModelFolder, !nativeDemoMode else { return nil }
+        guard !nativeDemoMode else { return nil }
+        if awaitsFirstLoad, downloads.installedURL(selectedModel)?.path == modelPath { return .downloaded(selectedModel) }
+        guard needsModelFolder else { return nil }
         if let model = downloads.active { return .downloading(model) }
         if let model = ChatModel.allCases.first(where: { downloads.installedURL($0) != nil }) { return .downloaded(model) }
         for model in ChatModel.allCases {

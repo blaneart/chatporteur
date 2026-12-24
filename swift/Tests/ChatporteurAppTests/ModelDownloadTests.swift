@@ -377,6 +377,105 @@ final class ModelDownloadTests: XCTestCase {
         XCTAssertFalse(installer.hasPartial)
     }
 
+    private func installStub(_ model: ChatModel) throws -> URL {
+        let folder = CheckpointInstaller(model: model, root: root).destination
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for name in ["config.json", "model.safetensors"] { try Data("{}".utf8).write(to: folder.appendingPathComponent(name)) }
+        try Data(#"{"weight_map":{"a":"model.safetensors"}}"#.utf8)
+            .write(to: folder.appendingPathComponent("model.safetensors.index.json"))
+        return folder
+    }
+
+    private func makeApp(_ suite: String, memoryGiB: Double = 48) -> AppState {
+        let app = AppState(store: ConversationStore(directory: root.appendingPathComponent("chats-\(suite)")),
+                           defaults: UserDefaults(suiteName: suite)!, sampleMemory: false,
+                           downloads: ModelDownloads(root: root), systemMemoryGiB: memoryGiB,
+                           gpuSafeBudgetGiB: memoryGiB * 0.7, packedRoot: root) { MockBackend() }
+        app.apiServerEnabled = false
+        return app
+    }
+
+    /// Streaming and the context window can be set before the first load, and Load keeps what was chosen.
+    func testAFinishedDownloadSetsTheFolderAndLoadKeepsTheSettings() async throws {
+        let suite = UUID().uuidString
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let app = makeApp(suite)
+        defer { app.shutdown() }
+        XCTAssertTrue(app.needsModelFolder)
+        let folder = try installStub(.nano)
+        app.downloads.onInstalled?(.nano)
+        XCTAssertEqual(app.modelPath, folder.path)
+        XCTAssertFalse(app.useNVMeStreaming)
+        XCTAssertEqual(app.setupStage, .downloaded(.nano), "the guide still offers Load")
+        XCTAssertEqual(app.loadState, .idle)
+
+        app.useNVMeStreaming = true
+        app.maxContext = 16_384
+        app.loadDownloadedModel(.nano)
+        XCTAssertTrue(app.useNVMeStreaming, "Load must not turn streaming off again")
+        XCTAssertFalse(app.loadState.isLoading, "no packed experts yet")
+        XCTAssertEqual(app.setupStage, .downloaded(.nano))
+
+        try writeStubPack(to: app.resolvedPackedExpertsPath)
+        app.loadDownloadedModel(.nano)
+        for _ in 0..<200 where app.loadState.isLoading { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(app.loadState.isReady)
+        XCTAssertEqual(app.loadedConfiguration?.maxContext, 16_384)
+        XCTAssertNotNil(app.loadedConfiguration?.packedExpertsPath)
+        XCTAssertNil(app.setupStage)
+        await app.unload().value
+        XCTAssertNil(app.setupStage, "the setup is over after the first load")
+    }
+
+    func testTheSetupContinuesAfterARelaunch() throws {
+        let suite = UUID().uuidString
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let folder = try installStub(.nano)
+        for _ in 0..<2 {
+            let app = makeApp(suite)
+            defer { app.shutdown() }
+            app.loadLastUsedModel()
+            XCTAssertEqual(app.modelPath, folder.path)
+            XCTAssertEqual(app.setupStage, .downloaded(.nano))
+            XCTAssertEqual(app.loadState, .idle)
+        }
+    }
+
+    /// A message loads the model too, so a Mac that is too small for Nano must stream from the start.
+    func testASmallMacStreamsADownloadedNanoFromTheStart() throws {
+        let suite = UUID().uuidString
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let app = makeApp(suite, memoryGiB: 24)
+        defer { app.shutdown() }
+        _ = try installStub(.nano)
+        app.downloads.onInstalled?(.nano)
+        XCTAssertTrue(app.useNVMeStreaming)
+        XCTAssertEqual(app.nvmePackScope, .all)
+        XCTAssertLessThanOrEqual(app.ramBudgetGB, app.gpuSafeBudgetGiB)
+        XCTAssertFalse(app.acceptsMessages, "nothing is packed yet")
+
+        app.useNVMeStreaming = false
+        app.loadDownloadedModel(.nano)
+        XCTAssertTrue(app.useNVMeStreaming)
+        XCTAssertEqual(app.loadState, .idle)
+    }
+
+    func testADownloadNeverReplacesAChosenFolderOrTheSelectedModel() throws {
+        let suite = UUID().uuidString
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let app = makeApp(suite)
+        defer { app.shutdown() }
+        _ = try installStub(.flash)
+        app.downloads.onInstalled?(.flash)
+        XCTAssertEqual(app.selectedModel, .nano)
+        XCTAssertTrue(app.needsModelFolder)
+        app.modelPath = "/somewhere"
+        _ = try installStub(.nano)
+        app.downloads.onInstalled?(.nano)
+        XCTAssertEqual(app.modelPath, "/somewhere")
+        XCTAssertNil(app.setupStage)
+    }
+
     /// The welcome screen follows the download from the first click to Load Model.
     func testSetupStageFollowsTheDownload() throws {
         let suite = UUID().uuidString
