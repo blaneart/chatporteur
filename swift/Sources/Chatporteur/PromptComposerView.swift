@@ -275,7 +275,7 @@ struct PromptComposerView: View {
             if !state.pendingAttachments.isEmpty { return "Ask about the attached image…" }
             return state.supportsVision ? "Ask Mistral anything or drop an image…" : "Ask Mistral anything…"
         case .loading: return "Model is loading…"
-        default: return "Load a model in the Inspector, then type a message…"
+        default: return state.setupStage == nil ? "Load a model in the Inspector, then type a message…" : "Follow the steps above to start chatting"
         }
     }
 

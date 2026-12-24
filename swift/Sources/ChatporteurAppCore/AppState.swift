@@ -1504,7 +1504,7 @@ public final class AppState {
         case .nano:
             guard !nanoFitsResident else { return nil }
             return (
-                message: "This Mac has \(totalGB) GB of unified memory. Resident Nano needs ~37 GiB (48 GB+ Mac), so Chatporteur will enable Stream experts from SSD (LFRU). Pack experts in the Inspector to run within your RAM budget.",
+                message: "This Mac has \(totalGB) GB of memory. Nano needs 48 GB to run fully in memory, so here it reads part of itself from the SSD, which is slower. Chatporteur turns on Stream experts from SSD (LFRU) for you. After the download, click Pack Experts in the inspector.",
                 isWarning: true
             )
         case .flash:

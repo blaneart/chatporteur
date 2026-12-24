@@ -133,7 +133,12 @@ Use an Apple Silicon Mac with macOS 15 or newer. A fast local SSD matters for Fl
    If the release list still shows 0.2.0, build from source for the changes here.
 2. For the DMG, compare the SHA-256 checksum with the release, then drag
    **Chatporteur** to **Applications** and eject the disk image.
-3. Open **Chat → Download Models…** and choose one checkpoint.
+3. Open Chatporteur. The welcome screen takes you through three steps: download a
+   model, load it and start chatting. If you aren't sure which model to take, take
+   Nano. It is a 36 GiB download, about an hour at 100 Mbit/s, and needs 40 GiB free.
+
+The small ⓘ buttons in the app explain settings in plain words. To download another
+model later, open **Chat → Download Models…**.
 
 The current build is ad-hoc signed and has not been notarized by Apple.
 If macOS blocks first launch, review [Apple’s guidance](https://support.apple.com/en-us/102445).

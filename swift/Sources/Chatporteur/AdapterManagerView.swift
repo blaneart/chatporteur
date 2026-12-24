@@ -94,10 +94,12 @@ struct AdapterManagerView: View {
     }
 
     private var header: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 7) {
             Text("LoRA Adapters")
                 .font(.system(size: 20, weight: .semibold))
                 .tracking(-0.4)
+                .fixedSize()
+            InfoButton(.adapters)
             Spacer(minLength: 0)
             Picker("Model", selection: $filter) {
                 ForEach(ChatModel.allCases, id: \.self) { model in
@@ -123,6 +125,10 @@ struct AdapterManagerView: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Add an adapter for \(targetModelForCustom.label)")
                 .font(.system(size: 13, weight: .semibold))
+
+            Text("Anyone can publish an adapter. Before you add one, check on its Hugging Face page who made it, what it was trained for and its license.")
+                .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
 
             HStack(spacing: 8) {
                 TextField("Hugging Face owner/repo", text: $customRepo)

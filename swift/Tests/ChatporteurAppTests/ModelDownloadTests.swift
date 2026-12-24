@@ -376,4 +376,46 @@ final class ModelDownloadTests: XCTestCase {
         XCTAssertTrue(installer.installed)
         XCTAssertFalse(installer.hasPartial)
     }
+
+    /// The welcome screen follows the download from the first click to Load Model.
+    func testSetupStageFollowsTheDownload() throws {
+        let suite = UUID().uuidString
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        func stage() -> SetupStage? {
+            let app = AppState(store: ConversationStore(directory: root.appendingPathComponent("chats-setup")),
+                               defaults: UserDefaults(suiteName: suite)!, sampleMemory: false,
+                               downloads: ModelDownloads(root: root), systemMemoryGiB: 48, gpuSafeBudgetGiB: 34,
+                               packedRoot: root) { MockBackend() }
+            defer { app.shutdown() }
+            return app.setupStage
+        }
+        XCTAssertEqual(stage(), .chooseModel)
+        let nano = CheckpointInstaller(model: .nano, root: root)
+        try FileManager.default.createDirectory(at: nano.stage, withIntermediateDirectories: true)
+        XCTAssertEqual(stage(), .paused(.nano))
+        try FileManager.default.createDirectory(at: nano.destination, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: nano.destination.appendingPathComponent("model.safetensors.index.json"))
+        XCTAssertEqual(stage(), .downloaded(.nano))
+        UserDefaults(suiteName: suite)!.set("/somewhere", forKey: "modelPath")
+        XCTAssertNil(stage(), "a chosen folder ends the setup")
+    }
+
+    func testDownloadFacts() {
+        XCTAssertEqual(ChatModel.nano.downloadGiB, 36)
+        XCTAssertEqual(ChatModel.nano.downloadTime, "about 1 hour at 100 Mbit/s")
+        XCTAssertEqual(ChatModel.flash.downloadTime, "about 2.5 hours at 100 Mbit/s")
+        XCTAssertNotNil(ModelDownloads(root: root.appendingPathComponent("not/there/yet")).freeGiB)
+    }
+
+    func testLegacySettingsAreCopiedOnceAndNeverOverwrite() {
+        let suite = UUID().uuidString, defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(8_192, forKey: "maxContext")
+        LegacySettings.copyIfNeeded(["maxContext": 65_536, "dictation.enabled": true], to: defaults)
+        XCTAssertEqual(defaults.integer(forKey: "maxContext"), 8_192)
+        XCTAssertTrue(defaults.bool(forKey: "dictation.enabled"))
+        defaults.removeObject(forKey: "dictation.enabled")
+        LegacySettings.copyIfNeeded(["dictation.enabled": true], to: defaults)
+        XCTAssertFalse(defaults.bool(forKey: "dictation.enabled"), "only the first launch copies")
+    }
 }

@@ -14,27 +14,42 @@ struct ModelDownloadsView: View {
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
-            Text("Choose a model to start. Downloads continue when you click Done. If you quit Chatporteur, reopen this window to resume.")
-                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            ForEach(ChatModel.allCases, id: \.self) { model in
-                ModelDownloadCard(model: model)
-            }
-            VoxtralDownloadCard()
-            HStack {
-                Image(systemName: "folder")
-                Text(downloads.root.path.replacingOccurrences(of: NSHomeDirectory(), with: "~"))
-                    .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
-                Spacer()
-                Button("Show in Finder") {
-                    do {
-                        try FileManager.default.createDirectory(at: downloads.root, withIntermediateDirectories: true)
-                        NSWorkspace.shared.open(downloads.root)
-                    } catch { NSApp.presentError(error) }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("**1.** Click **Download** next to a model. If you aren't sure, take Nano.")
+                        Text("**2.** When it says **Ready**, click **Load Model**.")
+                        Text("**3.** Type a message. Models run on this Mac, so chatting works offline.")
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    Text("You can close this window while a model downloads. If you quit Chatporteur or lose the connection, come back here and click Resume.")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    ForEach(ChatModel.allCases, id: \.self) { model in
+                        ModelDownloadCard(model: model)
+                    }
+                    Text("Optional").font(.headline)
+                    VoxtralDownloadCard()
+                    HStack {
+                        Image(systemName: "folder")
+                        Text(downloads.root.path.replacingOccurrences(of: NSHomeDirectory(), with: "~"))
+                            .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                        Spacer()
+                        Button("Show in Finder") {
+                            do {
+                                try FileManager.default.createDirectory(at: downloads.root, withIntermediateDirectories: true)
+                                NSWorkspace.shared.open(downloads.root)
+                            } catch { NSApp.presentError(error) }
+                        }
+                    }
+                    .font(.caption).foregroundStyle(.secondary)
+                    Text("Already have weights? Use Browse in the inspector to select a local folder.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
+                .padding(.horizontal, 24)
             }
-            .font(.caption).foregroundStyle(.secondary)
-            Text("Already have weights? Use Browse in the inspector to select a local folder.")
-                .font(.caption).foregroundStyle(.secondary)
+            .padding(.horizontal, -24)
+            // All of it if the screen has room, otherwise it scrolls.
+            .frame(idealHeight: min(740, (NSScreen.main?.visibleFrame.height ?? 900) - 200))
         }
         .padding(24)
         .frame(width: 560)
@@ -47,7 +62,17 @@ private struct ModelDownloadCard: View {
     @Environment(AppState.self) private var state
     let model: ChatModel
     @State private var confirmDiscard = false
+    /// Read when the window opens and when a download starts or stops.
+    @State private var free: Int?
     private var downloads: ModelDownloads { state.downloads }
+    private var needed: Int { model.requiredGiB(systemMemoryGiB: state.systemMemoryGiB) }
+
+    private var summary: String {
+        switch model {
+        case .nano: "The one to start with. Good for everyday questions, writing, code and images."
+        case .flash: "Much larger and much slower. It reads parts of itself from the SSD while it answers."
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -60,11 +85,17 @@ private struct ModelDownloadCard: View {
                     .padding(.horizontal, 8).padding(.vertical, 4)
                     .background(Theme.selection, in: Capsule())
             }
-            Text(model == .nano
-                 ? (state.nanoFitsResident ? "Runs in unified memory." : "Runs via SSD expert streaming on this Mac. Full expert packing needs about 26.25 GiB in addition to the checkpoint.")
-                 : "Automatically packs experts for streaming from SSD.")
-            Text("\(model.installedGiB) GiB checkpoint · Allow \(model.requiredGiB(systemMemoryGiB: state.systemMemoryGiB)) GiB free")
-                .font(.callout).foregroundStyle(.secondary)
+            Text(summary).fixedSize(horizontal: false, vertical: true)
+            if downloads.installedURL(model) == nil {
+                Text("\(model.downloadGiB) GiB to download, \(model.downloadTime)\nNeeds \(needed) GiB free\(free.map { ". This Mac has \($0) GiB" } ?? "").")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                if let free, free < needed, downloads.active != model, !downloads.resumable.contains(model) {
+                    Label("Free \(needed - free) more GiB before you download \(model.label).", systemImage: "externaldrive.badge.exclamationmark")
+                        .font(.callout).foregroundStyle(.orange)
+                }
+            } else {
+                Text("\(model.installedGiB) GiB on disk").font(.callout).foregroundStyle(.secondary)
+            }
             if let guidance = state.memoryGuidance(for: model) {
                 Label(guidance.message, systemImage: guidance.isWarning ? "exclamationmark.triangle" : "info.circle")
                     .font(.callout)
@@ -97,6 +128,8 @@ private struct ModelDownloadCard: View {
         .padding(16)
         .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.separator))
+        .onAppear { free = downloads.freeGiB }
+        .onChange(of: downloads.active) { free = downloads.freeGiB }
         .confirmationDialog("Discard the incomplete \(model.label) download?", isPresented: $confirmDiscard, titleVisibility: .visible) {
             Button("Discard Download", role: .destructive) { downloads.discardPartial(model) }
         }
@@ -137,6 +170,7 @@ private struct VoxtralDownloadCard: View {
             HStack {
                 Image(systemName: "mic").font(.system(size: 17)).frame(width: 24)
                 Text("Voxtral Mini · 4B").font(.headline)
+                InfoButton(.dictation)
                 Spacer()
                 Toggle("Dictation", isOn: $state.dictationEnabled).toggleStyle(.switch).controlSize(.small)
             }

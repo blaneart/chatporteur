@@ -5,7 +5,10 @@ import SwiftUI
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Lives here and not in a view, so it exists before the first window opens and after the last one closes.
-    let state = AppState()
+    let state: AppState = {
+        LegacySettings.copyIfNeeded()
+        return AppState()
+    }()
     private var signalSources: [DispatchSourceSignal] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
