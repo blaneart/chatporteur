@@ -22,7 +22,7 @@ public struct EncodedVisionImage: Sendable {
 ///   overlaps GPU execution of layer `L`, and all staging buffers are released immediately on return.
 /// - FFN activations are chunked in slices of 1024 patches, keeping activation memory bounded even at
 ///   maximum 1540×1540 resolution.
-/// - Encoded compact embeddings (~2–10 MB per image) are kept in a small 64 MiB LRU cache keyed by
+/// - Encoded compact embeddings (up to 37 MB per image) are kept in a small 64 MiB LRU cache keyed by
 ///   SHA-256 so multi-turn follow-ups and retries skip re-encoding entirely.
 public final class PixtralVisionEncoder: @unchecked Sendable {
     public enum WeightSource: @unchecked Sendable {
@@ -49,6 +49,11 @@ public final class PixtralVisionEncoder: @unchecked Sendable {
     private var cacheBytes = 0
     private var cacheClock: UInt64 = 0
     private let maxCacheBytes: Int
+    /// An image whose encoding was stopped: the activations before `layer`. A large image takes a minute, so it goes on from
+    /// here if it is needed after all. Only one encoding runs at a time.
+    private var unfinished: (key: String, layer: Int, x: Data)?
+    /// Tests only: layers run so far.
+    private(set) var layersRun = 0
     private let ioQueue = DispatchQueue(label: "chatporteur.vision.io", qos: .userInitiated, attributes: .concurrent)
 
     /// Initialize if `source` contains all required Pixtral vision + multimodal projector tensors.
@@ -100,25 +105,46 @@ public final class PixtralVisionEncoder: @unchecked Sendable {
         cacheLock.lock()
         cache.removeAll()
         cacheBytes = 0
+        unfinished = nil
         cacheLock.unlock()
+    }
+
+    func isCached(_ image: ImageInput) -> Bool { cacheLock.withLock { cache[image.sha256Hex] != nil } }
+
+    /// GPU memory that encoding an image of `tokens` merged tokens takes at most: 1.08 GiB at 1540x1540, where 0.91 GiB was
+    /// measured. It is freed again afterwards.
+    func workingBytes(tokens: Int) -> Int {
+        let D = visionConfig.hiddenSize, I = visionConfig.intermediateSize, textD = modelConfig.hiddenSize
+        let merge = modelConfig.spatialMergeSize * modelConfig.spatialMergeSize, patches = tokens * merge
+        let patchDim = (visionConfig.patchSize * visionConfig.patchSize * visionConfig.numChannels + 31) / 32 * 32
+        let activations = patches * (6 * D + patchDim + visionConfig.headDim) * 4 + 2 * min(patches, 1024) * I * 4
+        let layers = 2 * (4 * D * D + 3 * D * I) * 2
+        let projector = tokens * (merge * D + D + 2 * textD) * 4 + (merge * D * D + textD * D + textD * textD) * 2
+        return activations + layers + projector
     }
 
     /// Encode a raw image (uses SHA-256 LRU cache when available).
     public func encode(image: ImageInput) throws -> EncodedVisionImage {
+        try encode(image: image, isCancelled: { false })!
+    }
+
+    /// Returns nil once `isCancelled` does. It is asked before every layer.
+    func encode(image: ImageInput, isCancelled: () -> Bool) throws -> EncodedVisionImage? {
         if let hit = cachedEmbedding(for: image.sha256Hex) { return hit }
         let t0 = DispatchTime.now().uptimeNanoseconds
         let processed = try PixtralImageProcessor.process(image, config: modelConfig)
-        let res = try encode(processed: processed, startTimeNs: t0)
+        guard let res = try encode(processed: processed, startTimeNs: t0, key: image.sha256Hex, isCancelled: isCancelled) else { return nil }
         insertCache(key: image.sha256Hex, value: res)
         return res
     }
 
     /// Encode an already-preprocessed image (also used directly by numerical parity tests).
     public func encode(processed: ProcessedVisionImage) throws -> EncodedVisionImage {
-        try encode(processed: processed, startTimeNs: DispatchTime.now().uptimeNanoseconds)
+        try encode(processed: processed, startTimeNs: DispatchTime.now().uptimeNanoseconds, key: nil, isCancelled: { false })!
     }
 
-    private func encode(processed: ProcessedVisionImage, startTimeNs t0: UInt64) throws -> EncodedVisionImage {
+    private func encode(processed: ProcessedVisionImage, startTimeNs t0: UInt64, key: String?,
+                        isCancelled: () -> Bool) throws -> EncodedVisionImage? {
         let vc = visionConfig
         let D = vc.hiddenSize
         let I = vc.intermediateSize
@@ -142,7 +168,14 @@ public final class PixtralVisionEncoder: @unchecked Sendable {
         let patchesBuf = try context.makeBuffer(array: processed.patches, label: "vision.patches")
         let xBuf = try context.makeBuffer(length: N * D * 4, label: "vision.x")
         let normBuf = try context.makeBuffer(length: N * D * 4, label: "vision.norm")
-        do {
+        let resumed = cacheLock.withLock { () -> (key: String, layer: Int, x: Data)? in
+            defer { unfinished = nil }
+            return unfinished?.key == key && unfinished?.x.count == xBuf.length ? unfinished : nil
+        }
+        let firstLayer = resumed?.layer ?? 0
+        if let resumed {
+            resumed.x.withUnsafeBytes { _ = memcpy(xBuf.contents(), $0.baseAddress!, $0.count) }
+        } else {
             let patchConvBuf = try loadPaddedPatchConv(outDim: D, patchDim: processed.patchDim,
                                                        paddedDim: processed.paddedPatchDim)
             let lnPreBuf = try loadNormBuffer("\(visionPrefix)ln_pre.weight", dim: D)
@@ -170,9 +203,15 @@ public final class PixtralVisionEncoder: @unchecked Sendable {
         let slots: [LayerSlot] = try (0..<(numLayers > 1 ? 2 : 1)).map { idx in
             try LayerSlot(context: context, dim: D, inter: I, index: idx)
         }
-        try loadLayer(0, into: slots[0])
+        try loadLayer(firstLayer, into: slots[firstLayer % slots.count])
 
-        for layerIdx in 0..<numLayers {
+        for layerIdx in firstLayer..<numLayers {
+            if isCancelled() {
+                let x = Data(bytes: xBuf.contents(), count: xBuf.length)
+                if let key { cacheLock.withLock { unfinished = (key, layerIdx, x) } }
+                return nil
+            }
+            layersRun += 1
             let cur = slots[layerIdx % slots.count]
             let nextIdx = layerIdx + 1
             let prefetchBox = ErrorBox()

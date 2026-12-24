@@ -342,7 +342,7 @@ public final class DiskSessionStore: @unchecked Sendable {
         let useful = locked { inFlightKeys }.contains { key in
             guard key.checksum == checksum, key.tokenCount > minimum, key.tokenCount < prompt.count,
                   !requireMTP || key.mtpAligned else { return false }
-            let spans = mediaSpans.filter { $0.position + $0.count <= key.tokenCount }
+            let spans = mediaSpans.filter { $0.position < key.tokenCount }
             return Self.prefixDigest(tokens: prompt[..<key.tokenCount], mediaSpans: spans) == key.prefixDigest
         }
         if useful { writeQueue.sync {} }
