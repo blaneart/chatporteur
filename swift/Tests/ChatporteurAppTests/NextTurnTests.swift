@@ -59,6 +59,18 @@ final class NextTurnTests: XCTestCase {
                     XCTAssertGreaterThan(full.tokens.count, known.tokens.count)
                     XCTAssertTrue(MediaSpan.prefixMatches(known.mediaSpans, length: known.tokens.count, in: full.mediaSpans))
                 }
+                // The same with images that are already attached.
+                let images = [png(56, 56), png(28, 84)]
+                let draft = try NativeMetalInferenceClient.knownPrefix(ofTurnAfter: history, images: images, tokenizer: tok,
+                                                                       config: cfg, options: &o)
+                XCTAssertTrue(draft.tokens.starts(with: known.tokens))
+                for text in next + [""] {
+                    var o = GenerationOptions(reasoningEffort: .max)
+                    let sent = history + [PromptMessage(role: .user, content: text, images: images)]
+                    let full = try NativeMetalInferenceClient.encode(sent, tokenizer: tok, config: cfg, options: &o)
+                    XCTAssertTrue(full.tokens.starts(with: draft.tokens), "images + \(text)")
+                    XCTAssertEqual(full.mediaSpans, draft.mediaSpans)
+                }
             }
         }
     }
@@ -72,7 +84,7 @@ final class NextTurnTests: XCTestCase {
                                                              chunk: 32)
         }
         XCTAssertEqual([1, 32, 33, 64, 65, 100].map { length($0) }, [0, 0, 32, 32, 64, 96])
-        XCTAssertEqual(length(100, image: (70, 28)), 64, "never inside an image")
+        XCTAssertEqual(length(100, image: (70, 28)), 96, "also inside an image")
         XCTAssertEqual(length(100, image: (10, 20)), 96)
     }
 
@@ -208,6 +220,204 @@ final class NextTurnTests: XCTestCase {
         off.optimizations.usePrefixCache = false
         await c.client.prepareNextTurn(off)
         XCTAssertEqual(c.engine.liveTokens, live, "without the prefix cache nothing could be reused")
+    }
+
+    // MARK: Attached images
+
+    private static let visionConfig = {
+        var c = MistralModelConfig.synthetic(pattern: "M-M*E", hidden: 256, vocab: 512, experts: 64, topK: 4, withMTP: true)
+        c.vision = VisionConfig(hiddenSize: 64, intermediateSize: 128, numHiddenLayers: 2, numAttentionHeads: 2, headDim: 32,
+                                numChannels: 3, imageSize: 336, patchSize: 14)
+        c.visionPreprocess = VisionPreprocessConfig(longestEdge: 336)
+        c.spatialMergeSize = 2
+        (c.imageTokenId, c.imageBreakTokenId, c.imageEndTokenId) = (10, 12, 13)
+        return c
+    }()
+    private static let visionWeights = Result {
+        let store = try SyntheticCheckpoint.build(config: visionConfig, context: try MetalContext.shared(), seed: 7)
+        try SyntheticCheckpoint.addVision(to: store, config: visionConfig)
+        return store
+    }
+
+    private func visionChat(diskCache: String? = nil) throws -> Chat {
+        var o = EngineOptions()
+        o.maxContext = 2_048
+        o.pinResidency = false
+        o.diskSessionCacheEnabled = diskCache != nil
+        o.diskSessionCacheDirectory = diskCache
+        return Chat(try MistralEngine(config: Self.visionConfig, weights: try Self.visionWeights.get(),
+                                      tokenizer: try makeSyntheticTokenizer(in: tmp), options: o, context: try MetalContext.shared()))
+    }
+
+    private var photo: ImageInput { png(336, 336) }     // 156 tokens
+    private var banner: ImageInput { png(336, 168) }    // 78 tokens
+    private func asking(_ text: String, _ images: [ImageInput], after history: [PromptMessage]) -> [PromptMessage] {
+        history + [PromptMessage(role: .user, content: text, images: images)]
+    }
+
+    /// Whatever the chat holds and however short the question is, reading the images early changes nothing but the wait.
+    func testAttachedImagesAreReadEarlyAndGetTheSameReply() async throws {
+        let long = PromptMessage(role: .system, content: String(repeating: "Always be brief. ", count: 6))
+        for history in [[], [long], finished, [long] + finished] {
+            for text in ["", "Why?", "What does this picture show, and what is written in the corner of it?"] {
+                let plain = try visionChat(), prepared = try visionChat()
+                for c in [plain, prepared] where history.count > 1 { _ = try await c.run(Array(history.dropLast())) }
+                // One image after the other, as they are attached.
+                await prepared.client.prepareNextTurn(prepared.request(history), images: [photo])
+                await prepared.client.prepareNextTurn(prepared.request(history), images: [photo, banner])
+                let early = prepared.engine.liveTokens.count
+                XCTAssertGreaterThan(early, 200)
+                XCTAssertEqual(early % 32, 0)
+
+                let messages = asking(text, [photo, banner], after: history)
+                let slow = try await plain.run(messages), fast = try await prepared.run(messages)
+                let what = "\(history.count) messages, \"\(text)\""
+                XCTAssertEqual(fast.text, slow.text, what)
+                XCTAssertEqual(fast.source, "live", what)
+                XCTAssertEqual(fast.cached, early, what)
+                XCTAssertEqual(prepared.engine.liveTokens, plain.engine.liveTokens, what)
+                for layer in try zip(stateBlobs(plain.engine), stateBlobs(prepared.engine)).enumerated() {
+                    XCTAssertEqual(layer.element.0, layer.element.1, "state buffer \(layer.offset), \(what)")
+                }
+                // Retry reads as little as after a text message, also when the question is shorter than the image.
+                let again = try await prepared.run(messages)
+                XCTAssertEqual(again.text, slow.text, what)
+                XCTAssertGreaterThanOrEqual(again.cached, early, what)
+            }
+        }
+    }
+
+    /// Removing or replacing an image goes back to the conversation before it, without reading that again.
+    func testChangingTheDraftKeepsTheConversation() async throws {
+        let plain = try visionChat(), c = try visionChat()
+        for c in [plain, c] {
+            _ = try await c.run(question)
+            await c.client.prepareNextTurn(c.request(finished))
+        }
+        let history = c.engine.liveTokens.count
+        XCTAssertGreaterThan(history, 200)
+        await c.client.prepareNextTurn(c.request(finished), images: [photo])
+        XCTAssertGreaterThan(c.engine.liveTokens.count, history + 100)
+
+        await c.client.prepareNextTurn(c.request(finished), images: [banner])
+        XCTAssertGreaterThan(c.engine.liveTokens.count, history + 50)
+        XCTAssertLessThan(c.engine.liveTokens.count, history + 100)
+
+        await c.client.prepareNextTurn(c.request(finished))
+        XCTAssertEqual(c.engine.liveTokens.count, history)
+        let slow = try await plain.run(followUp), fast = try await c.run(followUp)
+        XCTAssertEqual(fast.text, slow.text)
+        XCTAssertEqual(fast.cached, history)
+        let (retried, retry) = (try await c.run(question), try await plain.run(question))
+        XCTAssertEqual(retried.text, retry.text)
+    }
+
+    private func knownPrefix(_ messages: [PromptMessage], images: [ImageInput], engine: MistralEngine) throws -> MultimodalPrompt {
+        var o = NativeMetalInferenceClient.generationOptions(for: InferenceRequest(messages: messages))
+        return try NativeMetalInferenceClient.knownPrefix(ofTurnAfter: messages, images: images, tokenizer: engine.tokenizer!,
+                                                          config: engine.config, options: &o)
+    }
+
+    /// An image that was never sent must not end up in the saved chats.
+    func testUnsentImagesAreNotSaved() async throws {
+        let c = try visionChat(diskCache: tmp + "/sessions")
+        let store = try XCTUnwrap(c.engine.diskSessionStore)
+        _ = try await c.run(question)
+        await c.client.prepareNextTurn(c.request(finished), images: [photo])
+        let other = [PromptMessage(role: .user, content: "Something entirely different, and long enough to be saved.")]
+        for _ in 0..<5 { _ = try await c.run(other, in: UUID()) }   // more chats than the engine keeps in memory
+        store.flush()
+        XCTAssertGreaterThan(store.stats.entries, 1)
+        let prompt = try knownPrefix(finished, images: [photo], engine: c.engine)
+        func saved(_ tokens: [Int]) -> SessionSnapshot? {
+            store.bestMatch(for: tokens + [4, 5], mediaSpans: prompt.mediaSpans, checksum: c.engine.sessionChecksum, requireMTP: false)
+        }
+        let kept = try XCTUnwrap(saved(prompt.tokens), "the conversation itself is saved")
+        XCTAssertTrue(kept.mediaSpans.isEmpty)
+        XCTAssertGreaterThan(kept.tokens.count, 200)
+        XCTAssertNil(c.engine.sessionPool.bestMatch(for: prompt.tokens + [4, 5], mediaSpans: prompt.mediaSpans, requireMTP: false)
+            .flatMap { $0.mediaSpans.isEmpty ? nil : $0 }, "nor kept in memory")
+
+        // Once it is sent, it is saved like the rest of the chat.
+        _ = try await c.run(asking("Why?", [photo], after: finished))
+        let sent = c.engine.liveTokens
+        for _ in 0..<5 { _ = try await c.run(other, in: UUID()) }
+        store.flush()
+        XCTAssertEqual(saved(sent)?.mediaSpans, prompt.mediaSpans)
+    }
+
+    /// The message can be sent at any moment, also while the image is being read.
+    func testSendingWhileTheImageIsReadLeavesAUsableState() async throws {
+        let messages = asking("Why?", [photo, banner], after: finished)
+        let expected = try await visionChat().run(messages).text
+        for delay in [0, 2, 5, 10, 20, 40] {
+            let c = try visionChat()
+            _ = try await c.run(question)
+            let request = c.request(finished), images = [photo, banner]
+            let task = Task { await c.client.prepareNextTurn(request, images: images) }
+            try await Task.sleep(for: .milliseconds(delay))
+            task.cancel()
+            let r = try await c.run(messages)
+            XCTAssertEqual(r.text, expected, "sent after \(delay) ms")
+            await task.value
+        }
+    }
+
+    func testTheAppPreparesAttachedImages() async throws {
+        let app = ScriptedApp(supportsVision: true); defer { app.close() }
+        let s = app.state
+        s.pendingAttachments = [PendingImageAttachment(input: photo, width: 336, height: 336, displayName: "photo")]
+        try await app.load()
+        let b = app.backend
+        try await app.until("the image is read once the model is loaded") { b.prepared.count == 1 }
+        XCTAssertEqual(b.preparedImages[0], [photo])
+        XCTAssertNil(b.prepared[0].conversationID, "the chat doesn't exist yet")
+        s.addPendingImage(data: banner.data)
+        try await app.until("the second image is read") { b.prepared.count == 2 }
+        XCTAssertEqual(b.preparedImages[1], [photo, banner])
+        XCTAssertFalse(s.isGenerating)
+
+        // The request contains the same images after the same messages.
+        s.composerText = "Q1"
+        s.sendComposer()
+        try await app.until("sending interrupts it") { b.cancelledPreparations == 2 }
+        _ = try await app.reply(1)
+        XCTAssertEqual(b.requests[0].messages.last, PromptMessage(role: .user, content: "Q1", images: [photo, banner]))
+        XCTAssertEqual(b.prepared[1].messages, Array(b.requests[0].messages.dropLast()))
+
+        // Attached during a reply: read after it.
+        s.addPendingImage(data: banner.data)
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(b.prepared.count, 2)
+        try await app.answer(1, "a1")
+        try await app.until("the next turn is prepared") { b.prepared.count == 3 }
+        XCTAssertEqual(b.preparedImages[2], [banner])
+        XCTAssertEqual(b.prepared[2].messages.last?.content, "a1")
+
+        // Removed again: the conversation without it.
+        s.removePendingAttachment(s.pendingAttachments[0].id)
+        try await app.until("the image is dropped") { b.prepared.count == 4 }
+        XCTAssertEqual(b.preparedImages[3], [])
+        XCTAssertEqual(b.prepared[3], b.prepared[2])
+
+        // The message box moves to another chat.
+        let first = try XCTUnwrap(s.selectedConversationID)
+        s.addPendingImage(data: photo.data)
+        try await app.until("the image is read") { b.prepared.count == 5 }
+        let second = s.newConversation()
+        try await app.until("it is read for the other chat") { b.prepared.count == 6 }
+        XCTAssertEqual(b.prepared[5].conversationID, second)
+        XCTAssertEqual(b.preparedImages[5], [photo])
+        s.clearPendingAttachments()
+        try await app.until("nothing is left to read") { b.cancelledPreparations == 6 }
+        s.select(first)
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(b.prepared.count, 6)
+
+        s.usePrefixCache = false
+        s.addPendingImage(data: photo.data)
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(b.prepared.count, 6, "without the prefix cache it would be read twice")
     }
 
     // MARK: When the app prepares

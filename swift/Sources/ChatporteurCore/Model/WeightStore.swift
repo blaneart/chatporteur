@@ -398,3 +398,35 @@ public enum SyntheticCheckpoint {
         return s
     }
 }
+
+extension SyntheticCheckpoint {
+    /// Add random weights for the vision tower and projector of `config.vision`.
+    static func addVision(to store: MemoryWeightStore, config: MistralModelConfig, seed: UInt64 = 777) throws {
+        guard let v = config.vision else { return }
+        var rng = SplitMix64(seed: seed)
+        func random(_ name: String, _ shape: [Int], scale: Float = 0.08) throws {
+            let values = (0..<shape.reduce(1, *)).map { _ in BF16.fromFloat(Float(rng.uniform() * 2 - 1) * scale) }
+            try store.add("\(name).weight", dtype: .bf16, shape: shape, array: values)
+        }
+        func norm(_ name: String) throws {
+            try store.add("\(name).weight", dtype: .bf16, shape: [v.hiddenSize],
+                          array: [UInt16](repeating: BF16.fromFloat(1), count: v.hiddenSize))
+        }
+        let D = v.hiddenSize, I = v.intermediateSize, textD = config.hiddenSize
+        try random("vision_tower.patch_conv", [D, v.patchSize, v.patchSize, v.numChannels], scale: 0.04)
+        try norm("vision_tower.ln_pre")
+        for l in 0..<v.numHiddenLayers {
+            let p = "vision_tower.transformer.layers.\(l)"
+            try norm("\(p).attention_norm")
+            for q in ["q_proj", "k_proj", "v_proj", "o_proj"] { try random("\(p).attention.\(q)", [D, D]) }
+            try norm("\(p).ffn_norm")
+            try random("\(p).feed_forward.gate_proj", [I, D])
+            try random("\(p).feed_forward.up_proj", [I, D])
+            try random("\(p).feed_forward.down_proj", [D, I])
+        }
+        try norm("multi_modal_projector.norm")
+        try random("multi_modal_projector.patch_merger.merging_layer", [D, D * config.spatialMergeSize * config.spatialMergeSize])
+        try random("multi_modal_projector.linear_1", [textD, D])
+        try random("multi_modal_projector.linear_2", [textD, textD])
+    }
+}

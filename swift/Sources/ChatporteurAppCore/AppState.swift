@@ -336,7 +336,9 @@ public enum WorkspaceTab: String, Sendable, Equatable {
 public final class AppState {
     // MARK: Conversations
     public private(set) var conversations: [ConversationRecord] = []
-    public var selectedConversationID: UUID?
+    public var selectedConversationID: UUID? {
+        didSet { if selectedConversationID != oldValue { prepareAttachedImages() } }
+    }
     public var searchText = ""
 
     public let downloads: ModelDownloads
@@ -735,6 +737,7 @@ public final class AppState {
                     self.isApplyingAdapter = false
                     self.applyUpdatedAdapter()
                     self.sendNextQueued()
+                    self.prepareAttachedImages()
                 }
             }
             do {
@@ -1093,6 +1096,7 @@ public final class AppState {
             let (w, h) = try input.pixelSize()
             pendingAttachments.append(PendingImageAttachment(input: input, width: w, height: h, displayName: displayName))
             errorBanner = nil
+            prepareDraft()
             return true
         } catch {
             errorBanner = "Unsupported image: \(error.localizedDescription)"
@@ -1129,10 +1133,13 @@ public final class AppState {
 
     public func removePendingAttachment(_ id: UUID) {
         pendingAttachments.removeAll { $0.id == id }
+        prepareDraft()
     }
 
     public func clearPendingAttachments() {
+        guard !pendingAttachments.isEmpty else { return }
         pendingAttachments.removeAll()
+        prepareDraft()
     }
 
     // MARK: Conversation actions
@@ -1286,7 +1293,11 @@ public final class AppState {
                 composerText += suffix
             }
         }
-        if !isGenerating, let last = lastPreparation { prepareNextTurn(in: last.chat, since: last.apiRequests) }
+        if !pendingAttachments.isEmpty {
+            prepareDraft()
+        } else if !isGenerating, let last = lastPreparation {
+            prepareNextTurn(in: last.chat, since: last.apiRequests)
+        }
     }
 
     /// Send an example prompt with its own reasoning. The setting stays as it is.
@@ -1434,13 +1445,32 @@ public final class AppState {
     /// its reasoning, so none of the work done while writing it can be reused.
     private func prepareNextTurn(in id: UUID, since apiRequests: Int) {
         lastPreparation = (id, apiRequests)
-        guard usePrefixCache, loadState.isReady, !isApplyingAdapter, !dictation.isActive,
-              let backend, let i = index(of: id) else { return }
-        let request = request(for: conversations[i]), delay = preparationDelay
-        preparation.start(in: id, since: apiRequests) {
+        // The message box belongs to the open chat.
+        if id != selectedConversationID, !pendingAttachments.isEmpty { return prepareDraft() }
+        guard let i = index(of: id) else { return }
+        prepare(conversations[i], since: apiRequests)
+    }
+
+    /// Let the model read the attached images while the user writes. They come first in the message, so its text can still
+    /// change. Without images, this returns to the state before them.
+    private func prepareDraft() {
+        guard !isGenerating else { return }   // the end of the reply prepares it
+        let chat = selectedConversation ?? ConversationRecord()
+        guard !pendingAttachments.isEmpty || !chat.messages.isEmpty else { return preparation.cancel() }
+        prepare(chat, since: preparation.apiRequests)
+    }
+
+    private func prepareAttachedImages() { if !pendingAttachments.isEmpty { prepareDraft() } }
+
+    private func prepare(_ chat: ConversationRecord, since apiRequests: Int) {
+        guard usePrefixCache, loadState.isReady, !isApplyingAdapter, !dictation.isActive, let backend else { return }
+        var request = request(for: chat)
+        if index(of: chat.id) == nil { request.conversationID = nil }   // it gets its ID when the message is sent
+        let images = supportsVision ? pendingAttachments.map(\.input) : [], delay = preparationDelay
+        preparation.start(in: chat.id, since: apiRequests) { [request] in
             try? await Task.sleep(for: delay)
             guard !Task.isCancelled else { return }
-            await backend.prepareNextTurn(request)
+            await backend.prepareNextTurn(request, images: images)
         }
     }
 
@@ -1796,6 +1826,7 @@ public final class AppState {
                 self.syncAPIServer()
                 self.applyUpdatedAdapter()   // if it was updated while the model read the old files
                 self.sendQueuedNow()
+                self.prepareAttachedImages()
             } catch {
                 guard self.backend === b else { await b.unload(); return }
                 if error is CancellationError || Task.isCancelled {

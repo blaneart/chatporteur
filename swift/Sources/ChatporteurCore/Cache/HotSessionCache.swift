@@ -11,13 +11,12 @@ public struct MediaSpan: Sendable, Codable, Equatable {
         self.position = position; self.count = count; self.digest = digest
     }
 
-    /// True iff `prefixSpans` (covering `[0, prefixLen)`) exactly matches the media prefix of `fullSpans`
-    /// and no span in `fullSpans` straddles `prefixLen`.
+    /// True iff `prefixSpans` are exactly the spans of `fullSpans` that start before `prefixLen`. The last one may end after
+    /// it: a state that ends inside an image lists the whole image, so only a prompt with the same image can go on from there.
     public static func prefixMatches(_ prefixSpans: [MediaSpan], length prefixLen: Int, in fullSpans: [MediaSpan]) -> Bool {
         var idx = 0
         for s in fullSpans {
             if s.position >= prefixLen { break }
-            if s.position + s.count > prefixLen { return false } // straddles cut boundary
             guard idx < prefixSpans.count, prefixSpans[idx] == s else { return false }
             idx += 1
         }

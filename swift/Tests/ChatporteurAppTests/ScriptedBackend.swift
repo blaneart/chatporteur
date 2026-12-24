@@ -10,9 +10,12 @@ final class ScriptedBackend: InferenceBackend, @unchecked Sendable {
     private var _requests: [InferenceRequest] = []
     private var _replies: [Reply] = []
     private var _prepared: [InferenceRequest] = []
+    private var _preparedImages: [[ImageInput]] = []
     private var _cancelledPreparations = 0
     /// Next turns the app asked to prepare. Each one runs until it is cancelled.
     var prepared: [InferenceRequest] { lock.withLock { _prepared } }
+    /// The attached images that go with each of them.
+    var preparedImages: [[ImageInput]] { lock.withLock { _preparedImages } }
     var cancelledPreparations: Int { lock.withLock { _cancelledPreparations } }
     private var _keptRetryStates = 0
     var keptRetryStates: Int { lock.withLock { _keptRetryStates } }
@@ -50,8 +53,8 @@ final class ScriptedBackend: InferenceBackend, @unchecked Sendable {
         return LoadedLoRASummary(rank: 24, alpha: 48, matchedCount: 32, skippedCount: 0,
                                  totalBytes: 16_000_000, fingerprint: "deadbeef")
     }
-    func prepareNextTurn(_ request: InferenceRequest) async {
-        lock.withLock { _prepared.append(request) }
+    func prepareNextTurn(_ request: InferenceRequest, images: [ImageInput]) async {
+        lock.withLock { _prepared.append(request); _preparedImages.append(images) }
         while !Task.isCancelled { try? await Task.sleep(for: .seconds(60)) }
         lock.withLock { _cancelledPreparations += 1 }
     }

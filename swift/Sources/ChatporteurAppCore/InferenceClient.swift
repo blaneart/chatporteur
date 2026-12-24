@@ -438,9 +438,9 @@ public protocol InferenceBackend: AnyObject, Sendable {
     func load(_ config: BackendConfiguration) async throws -> BackendInfo
     func unload() async
     func stream(_ request: InferenceRequest) async -> AsyncThrowingStream<InferenceEvent, Error>
-    /// Process the history in `request`, which ends with a finished answer, ahead of the user's next message, so that the
-    /// next request only has the new message to read. Returns when done or soon after the calling task is cancelled.
-    func prepareNextTurn(_ request: InferenceRequest) async
+    /// Process the history in `request` ahead of the user's next message, and the images attached to that message so far, so
+    /// that the next request only has the rest to read. Returns when done or soon after the calling task is cancelled.
+    func prepareNextTurn(_ request: InferenceRequest, images: [ImageInput]) async
     /// End the reasoning of the running reply, so that the answer starts.
     func answerNow()
     /// Call before a request that `stream` doesn't see (one from an API client): keeps what Retry in the prepared chat needs.
@@ -453,7 +453,7 @@ public protocol InferenceBackend: AnyObject, Sendable {
 
 public extension InferenceBackend {
     func loadedEngine() async -> (engine: MistralEngine, modelName: String)? { nil }
-    func prepareNextTurn(_ request: InferenceRequest) async {}
+    func prepareNextTurn(_ request: InferenceRequest, images: [ImageInput]) async {}
     func answerNow() {}
     func keepRetryState() {}
     func applyLoRA(path: String?, scale: Float) async throws -> LoadedLoRASummary? { nil }
@@ -764,8 +764,8 @@ public actor NativeMetalInferenceClient: InferenceBackend {
     }
 
     /// Tokens of a request. Also asks for a checkpoint after the system prompt, which other chats can start from.
-    private static func encode(_ messages: [PromptMessage], tokenizer tok: TekkenTokenizer, config: MistralModelConfig,
-                               options o: inout GenerationOptions) throws -> MultimodalPrompt {
+    static func encode(_ messages: [PromptMessage], tokenizer tok: TekkenTokenizer, config: MistralModelConfig,
+                       options o: inout GenerationOptions) throws -> MultimodalPrompt {
         let chat = chat(messages)
         let prompt = try tok.encodeMultimodalChat(chat, config: config, reasoningEffort: o.reasoningEffort)
         if let sysLen = tok.systemPrefixTokenCount(chat, reasoningEffort: o.reasoningEffort),
@@ -777,12 +777,13 @@ public actor NativeMetalInferenceClient: InferenceBackend {
 
     // MARK: Preparing the next turn
 
-    /// What is known of the next prompt once `messages` end with a finished answer: everything up to the text or image of
-    /// the next user message.
-    static func knownPrefix(ofTurnAfter messages: [PromptMessage], tokenizer: TekkenTokenizer, config: MistralModelConfig,
-                            options o: inout GenerationOptions) throws -> MultimodalPrompt {
-        let next = try encode(messages + [PromptMessage(role: .user, content: "")], tokenizer: tokenizer, config: config, options: &o)
-        return MultimodalPrompt(tokens: next.tokens.dropLast(), images: next.images)   // ends with [INST], without [/INST]
+    /// What is known of the prompt that follows `messages`: everything up to the text of the next user message, whose
+    /// `images` come before it.
+    static func knownPrefix(ofTurnAfter messages: [PromptMessage], images: [ImageInput] = [], tokenizer: TekkenTokenizer,
+                            config: MistralModelConfig, options o: inout GenerationOptions) throws -> MultimodalPrompt {
+        let next = try encode(messages + [PromptMessage(role: .user, content: "", images: images)], tokenizer: tokenizer,
+                              config: config, options: &o)
+        return MultimodalPrompt(tokens: next.tokens.dropLast(), images: next.images)   // without [/INST]
     }
 
     /// Where the engine's live state is left. The engine reads a prompt in chunks that can end at any multiple of `chunk`, and
@@ -790,12 +791,10 @@ public actor NativeMetalInferenceClient: InferenceBackend {
     /// chunk end leaves exactly the state the next request would have had there, so its reply can't differ, and doesn't
     /// replace that snapshot.
     static func preparedLength(_ prompt: MultimodalPrompt, chunk: Int) -> Int {
-        var end = (prompt.tokens.count - 1) / 8 * 8
-        for s in prompt.images.map(\.span) where s.position < end && s.position + s.count > end { end = s.position }
-        return end / chunk * chunk
+        (prompt.tokens.count - 1) / 8 * 8 / chunk * chunk
     }
 
-    public func prepareNextTurn(_ r: InferenceRequest) async {
+    public func prepareNextTurn(_ r: InferenceRequest, images: [ImageInput] = []) async {
         guard let engine, let tok = engine.tokenizer, !isDemo, r.optimizations.usePrefixCache else { return }
         let cancelled = PackCancelFlag()
         let retryState = retryState
@@ -809,14 +808,24 @@ public actor NativeMetalInferenceClient: InferenceBackend {
                     o.lowLatencyScheduling = false
                     o.maxTokens = 1
                     var ignored = o
+                    let images = engine.supportsVision ? images : []
+                    let hasHistory = r.messages.contains { $0.role == .user }
                     let asked = r.messages.last?.role == .assistant ? Array(r.messages.dropLast()) : r.messages
-                    guard let prompt = try? Self.knownPrefix(ofTurnAfter: r.messages, tokenizer: tok, config: engine.config, options: &o),
-                          let retry = try? Self.encode(asked, tokenizer: tok, config: engine.config, options: &ignored),
+                    guard let prompt = try? Self.knownPrefix(ofTurnAfter: r.messages, images: images, tokenizer: tok,
+                                                             config: engine.config, options: &o),
                           prompt.tokens.count < engine.contextLimit else { return }
                     let target = Self.preparedLength(prompt, chunk: MistralEngine.blockRows)
-                    // The snapshot for Retry already covers a very short answer.
-                    guard target > Self.preparedLength(retry, chunk: 8), !cancelled.isSet else { return }
-                    retryState.set(engine.sessionPool, prompt: retry, requireMTP: o.useMTP && engine.hasMTP, owner: r.conversationID)
+                    if hasHistory {
+                        guard let retry = try? Self.encode(asked, tokenizer: tok, config: engine.config, options: &ignored),
+                              // The snapshot for Retry already covers a very short answer.
+                              target > Self.preparedLength(retry, chunk: 8), !cancelled.isSet else { return }
+                        retryState.set(engine.sessionPool, prompt: retry, requireMTP: o.useMTP && engine.hasMTP, owner: r.conversationID)
+                    }
+                    if !images.isEmpty {
+                        guard let history = try? Self.knownPrefix(ofTurnAfter: r.messages, tokenizer: tok, config: engine.config,
+                                                                  options: &ignored) else { return }
+                        o.draft = .init(start: history.tokens.count, keepsHistory: hasHistory)
+                    }
                     var processed = 0
                     _ = try? engine.generateTokens(prompt: prompt, options: o,
                                                    isCancelled: { cancelled.isSet || processed >= target }) { event in

@@ -517,6 +517,8 @@ public final class MistralEngine: @unchecked Sendable {
     private(set) var liveMediaSpans: [MediaSpan] = []
     /// True if the reply that produced `liveTokens` emitted `[THINK]` reasoning tokens.
     private var liveContainsThink = false
+    /// True if `liveTokens` include part of a message that isn't sent yet. The state is dropped when it is displaced.
+    private var liveIsDraft = false
     /// Optional streaming Pixtral vision encoder + multimodal projector (nil for text-only checkpoints like Flash).
     public let visionEncoder: PixtralVisionEncoder?
     /// Transient GPU buffer holding encoded vision embeddings during multimodal prefill.
@@ -1443,6 +1445,20 @@ public final class MistralEngine: @unchecked Sendable {
         if contextCapacity > 2 * target { try resizeContext(to: target) }
     }
 
+    /// Encoding an image needs up to 1.1 GiB of GPU memory, which a long conversation may be using. If there isn't enough
+    /// left, move the state to ordinary memory and shrink the caches. Returns what to restore afterwards. GPU must be idle.
+    private func parkContext(toFree bytes: Int, tokens: [Int], mediaSpans: [MediaSpan], mtpAligned: Bool) throws -> SessionSnapshot? {
+        let free = gpuMemoryLimit - context.device.currentAllocatedSize, smallest = Self.contextRows(for: 1, options: options)
+        // Below 0.35 GiB everything slows down. With weights past the limit, macOS is paging and shrinking wouldn't help.
+        guard bytes > 0, gpuMemoryLimit > 0, free >= 0, free < bytes + (384 << 20), contextCapacity > smallest else { return nil }
+        let parked = position > 0 ? try captureSnapshot(kind: .session, tokens: tokens, mediaSpans: mediaSpans, mtpAligned: mtpAligned) : nil
+        let (owner, period) = (liveOwner, liveDiskPeriod)
+        reset()
+        (liveOwner, liveDiskPeriod) = (owner, period)
+        try resizeContext(to: smallest)
+        return parked
+    }
+
     private func resizeContext(to rows: Int) throws {
         guard lastSession?.ended ?? true else {
             throw MetalError.commandBuffer("context cache resized while GPU work is open")
@@ -1462,6 +1478,7 @@ public final class MistralEngine: @unchecked Sendable {
         liveMediaSpans = []
         liveMTPAligned = false
         liveContainsThink = false
+        liveIsDraft = false
         sessionPool.setLiveTokens(0)
     }
 
@@ -1742,7 +1759,11 @@ public final class MistralEngine: @unchecked Sendable {
         liveMediaSpans = s.mediaSpans
         liveMTPAligned = s.mtpAligned
         liveContainsThink = false
+        liveIsDraft = false
     }
+
+    /// Whether the live state is worth a snapshot when another request takes its place.
+    private var keepsDisplacedState: Bool { !liveTokens.isEmpty && !liveContainsThink && !liveIsDraft && !isForgotten(liveOwner) }
 
     /// Tokens a disk snapshot must save over the best one in RAM to be worth reading. On an M4 Pro, Nano restores 1,500 to
     /// 6,500 tokens from the SSD in 40 to 60 ms, and reads 32 prompt tokens in about 125 ms.
@@ -1762,7 +1783,7 @@ public final class MistralEngine: @unchecked Sendable {
             sessionPool.record(live: true, cached: liveTokens.count)
             return (liveTokens.count, "live", nil)
         }
-        if !liveTokens.isEmpty && !liveContainsThink && !isForgotten(liveOwner) {
+        if keepsDisplacedState {
             let displaced = try captureSnapshot(kind: .session, tokens: liveTokens,
                                                 mediaSpans: liveMediaSpans, mtpAligned: liveMTPAligned)
             keepInPool(displaced)
@@ -1836,7 +1857,7 @@ public final class MistralEngine: @unchecked Sendable {
         if let prior = livePrefixStateProfile, prior != expectedProfile {
             // Never mix snapshots from different profiles inside `sessionPool` or persist them under the wrong checksum.
             sessionPool.removeAll()
-        } else if !liveTokens.isEmpty && !liveContainsThink && !isForgotten(liveOwner) {
+        } else if keepsDisplacedState {
             let displaced = try captureSnapshot(kind: .session, tokens: liveTokens,
                                                 mediaSpans: liveMediaSpans, mtpAligned: liveMTPAligned)
             keepInPool(displaced)
@@ -4013,37 +4034,10 @@ public final class MistralEngine: @unchecked Sendable {
             reset()
         }
         tel.cachedPrefixTokens = resume
-        // Size the caches for this prompt once instead of growing step by step while reading it.
         try trimContext(for: prompt.count)
-        try reserveContext(rows: prompt.count + contextMargin)
         invalidateLive()   // the state now diverges from any recorded token sequence until generation completes
         liveDiskPeriod = requestDiskPeriod
         liveOwner = o.sessionOwner
-
-        // Encode only images whose tokens are not already fully covered by the cached KV/GDP prefix.
-        if !scheduledImages.isEmpty, let venc = visionEncoder {
-            let neededStart = useMTP ? min(resume, mtpPosition + 1) : resume
-            var flatEmbeds: [Float] = []
-            var posMap: [Int: Int] = [:]
-            var nextRow = 0
-            for si in scheduledImages where si.span.position + si.span.count > neededStart {
-                if cancel?() == true { throw CancellationError() }
-                let enc = try venc.encode(image: si.image)
-                guard enc.tokenCount == si.tokenPositions.count else {
-                    throw VisionImageError.invalidData("vision token count mismatch (\(enc.tokenCount) vs \(si.tokenPositions.count))")
-                }
-                tel.visionEncodeSeconds += enc.encodeSeconds
-                flatEmbeds.append(contentsOf: enc.embeddings)
-                for p in si.tokenPositions {
-                    posMap[p] = nextRow
-                    nextRow += 1
-                }
-            }
-            if !flatEmbeds.isEmpty {
-                activeVisionEmbeds = try context.makeBuffer(array: flatEmbeds, label: "vision.activeEmbeds")
-                activeVisionPosMap = posMap
-            }
-        }
 
         // The draft layer's entry for a row depends on the token after it. State kept at the end of a prompt chunk may be
         // resumed by a prompt with another token there, so it leaves the last row unfed.
@@ -4055,6 +4049,64 @@ public final class MistralEngine: @unchecked Sendable {
             fedRows = 1
             mtpPosition -= 1
         }
+
+        /// End a cancelled request. The state holds exactly `prompt[..<i]`. Keep it live so resending this prompt continues
+        /// from here.
+        func stopReading(at i: Int) -> (tokens: [Int], telemetry: TelemetrySnapshot) {
+            precondition(i == position, "cancelled prefill at \(i) != position \(position)")
+            tel.prefillSeconds = Double(now() - t0) / 1e9
+            tel.prefixCacheSeconds = Double(cacheNs) / 1e9
+            tel.gpuSeconds = gpuSecondsTotal
+            updateStreamingTelemetry()
+            tel.gpuAllocatedBytes = context.device.currentAllocatedSize
+            takeBackLastFeed()
+            liveTokens = Array(prompt[..<i])
+            liveMediaSpans = mediaSpans.filter { $0.position < i }
+            liveMTPAligned = useMTP
+            liveContainsThink = false
+            liveIsDraft = o.draft.map { i > $0.start } ?? false
+            sessionPool.setLiveTokens(i)
+            emit(.finished(reason: .cancelled, telemetry: tel))
+            return ([], tel)
+        }
+
+        // Encode only images whose tokens are not already fully covered by the cached KV/GDP prefix.
+        let neededStart = useMTP ? min(resume, mtpPosition + 1) : resume
+        let unread = scheduledImages.filter { $0.span.position + $0.span.count > neededStart }
+        if !unread.isEmpty, let venc = visionEncoder {
+            let bytes = unread.filter { !venc.isCached($0.image) }.map { venc.workingBytes(tokens: $0.tokenPositions.count) }.max()
+            let parked = try parkContext(toFree: bytes ?? 0, tokens: Array(prompt[..<resume]),
+                                         mediaSpans: mediaSpans.filter { $0.position < resume }, mtpAligned: useMTP)
+            var flatEmbeds: [Float] = []
+            var posMap: [Int: Int] = [:]
+            var nextRow = 0
+            var stopped = false
+            for si in unread {
+                guard cancel?() != true, let enc = try venc.encode(image: si.image, isCancelled: { cancel?() == true }) else {
+                    stopped = true
+                    break
+                }
+                guard enc.tokenCount == si.tokenPositions.count else {
+                    throw VisionImageError.invalidData("vision token count mismatch (\(enc.tokenCount) vs \(si.tokenPositions.count))")
+                }
+                tel.visionEncodeSeconds += enc.encodeSeconds
+                flatEmbeds.append(contentsOf: enc.embeddings)
+                for p in si.tokenPositions {
+                    posMap[p] = nextRow
+                    nextRow += 1
+                }
+            }
+            if let parked {
+                try restoreSnapshot(parked)
+                invalidateLive()
+            }
+            if stopped { return stopReading(at: resume) }
+            activeVisionEmbeds = try context.makeBuffer(array: flatEmbeds, label: "vision.activeEmbeds")
+            activeVisionPosMap = posMap
+        }
+        // Size the caches for this prompt once instead of growing step by step while reading it.
+        try reserveContext(rows: prompt.count + contextMargin)
+
         if useMTP && position > mtpPosition {
             // Feed the resumed state's pending (hidden_j, token_{j+1}) MTP pairs: the next tokens come from this prompt,
             // exactly as a cold prefill feeds them.
@@ -4073,11 +4125,9 @@ public final class MistralEngine: @unchecked Sendable {
         var first = 0
         var lastFeedRows = 0
         let prefillStep = fastMoEKernel ? chunkRows : min(8, chunkRows)
-        // Ensure the rewind boundary never slices through the middle of an image span.
-        var lastStart = (prompt.count - 1) / 8 * 8
-        for sp in mediaSpans where sp.position < lastStart && sp.position + sp.count > lastStart {
-            lastStart = sp.position
-        }
+        let lastStart = (prompt.count - 1) / 8 * 8
+        // Where to keep the conversation before a draft. A block ends there, so the stop doesn't change how the prompt is read.
+        let historyEnd = o.draft.flatMap { $0.keepsHistory && o.usePrefixCache ? ($0.start - 1) / Self.blockRows * Self.blockRows : nil } ?? 0
         // Build sorted unique sparse interior checkpoint targets (never straddling an image span).
         var checkpointTargets: [Int] = []
         if o.usePrefixCache {
@@ -4103,28 +4153,8 @@ public final class MistralEngine: @unchecked Sendable {
         defer { promptExpertFloor = 0 }
         emit(.promptProgress(processed: resume, total: prompt.count))
         while i < prompt.count {
-            let prefixMedia = mediaSpans.filter { $0.position + $0.count <= i }
-            if cancel?() == true {
-                // The state holds exactly `prompt[..<i]`. Keep it live so resending this prompt continues from here.
-                precondition(i == position, "cancelled prefill at \(i) != position \(position)")
-                tel.prefillSeconds = Double(now() - t0) / 1e9
-                tel.prefixCacheSeconds = Double(cacheNs) / 1e9
-                tel.gpuSeconds = gpuSecondsTotal
-                updateStreamingTelemetry()
-                tel.gpuAllocatedBytes = context.device.currentAllocatedSize
-                if mediaSpans.contains(where: { $0.position < i && i < $0.position + $0.count }) {
-                    reset()   // half an image can't be resumed
-                } else {
-                    takeBackLastFeed()
-                    liveTokens = Array(prompt[..<i])
-                    liveMediaSpans = prefixMedia
-                    liveMTPAligned = useMTP
-                    liveContainsThink = false
-                    sessionPool.setLiveTokens(i)
-                }
-                emit(.finished(reason: .cancelled, telemetry: tel))
-                return ([], tel)
-            }
+            let prefixMedia = mediaSpans.filter { $0.position < i }
+            if cancel?() == true { return stopReading(at: i) }
             let rewindMatches = sessionPool.rewindTokens.map {
                 prompt.starts(with: $0) && $0.count == i && (sessionPool.rewindMediaSpans ?? []) == prefixMedia
             } ?? false
@@ -4145,7 +4175,19 @@ public final class MistralEngine: @unchecked Sendable {
                         ?? resumedSnapshot
                 }
             }
+            if i == historyEnd, i > 0, resumedSnapshot?.tokens.count != i || resumedSnapshot?.kind != .session {
+                let tc = now()
+                let fed = mtpPosition
+                takeBackLastFeed()
+                let snap = try captureSnapshot(kind: .session, tokens: Array(prompt[..<i]),
+                                               mediaSpans: prefixMedia, mtpAligned: useMTP)
+                mtpPosition = fed
+                keepInPool(snap)
+                saveToDisk(snap, checksum: requestedChecksum)
+                cacheNs += now() - tc
+            }
             var limit = o.usePrefixCache && i < lastStart ? lastStart : prompt.count
+            if i < historyEnd { limit = min(limit, historyEnd) }
             while cpIdx < checkpointTargets.count && checkpointTargets[cpIdx] <= i { cpIdx += 1 }
             if o.usePrefixCache && cpIdx < checkpointTargets.count { limit = min(limit, checkpointTargets[cpIdx]) }
             let end = chunkEnd(from: i, limit: limit, chunk: prefillStep)
@@ -4179,13 +4221,14 @@ public final class MistralEngine: @unchecked Sendable {
                     let hPtr = scratch.hidden.contents()
                     memmove(hPtr, hPtr.advanced(by: (chunk.count - 1) * D * 4), D * 4)
                 }
-                let tc = now()
-                let cpMedia = mediaSpans.filter { $0.position + $0.count <= end }
-                let cp = try captureSnapshot(kind: .checkpoint, tokens: Array(prompt[..<end]),
-                                             mediaSpans: cpMedia, mtpAligned: useMTP)
-                keepInPool(cp)
-                saveToDisk(cp, checksum: requestedChecksum)
-                cacheNs += now() - tc
+                if o.draft.map({ end <= $0.start }) ?? true {
+                    let tc = now()
+                    let cp = try captureSnapshot(kind: .checkpoint, tokens: Array(prompt[..<end]),
+                                                 mediaSpans: mediaSpans.filter { $0.position < end }, mtpAligned: useMTP)
+                    keepInPool(cp)
+                    saveToDisk(cp, checksum: requestedChecksum)
+                    cacheNs += now() - tc
+                }
                 if useMTP {
                     writeTokens([Int32(prompt[end])], to: scratch.mtpTokens)
                     let ms = try session()
@@ -5235,6 +5278,7 @@ public final class MistralEngine: @unchecked Sendable {
             liveMediaSpans = mediaSpans
             liveMTPAligned = useMTP
             liveContainsThink = emittedThink
+            liveIsDraft = o.draft != nil
             sessionPool.setLiveTokens(liveTokens.count)
         }
         emit(.finished(reason: finish, telemetry: tel))

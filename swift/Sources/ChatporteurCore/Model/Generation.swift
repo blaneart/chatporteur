@@ -60,6 +60,15 @@ public struct GenerationOptions: Sendable {
     /// Chat this request belongs to. What is saved for it can later be deleted with `MistralEngine.forgetSessions(owner:)`.
     /// Nil for API clients.
     public var sessionOwner: String?
+    /// Set when the prompt ends with a message that isn't sent yet. Nothing that contains it is written to disk.
+    public var draft: Draft?
+    public struct Draft: Sendable, Equatable {
+        /// Tokens before the draft.
+        public var start: Int
+        /// Keep a snapshot of the conversation before the draft, to continue from if the draft changes.
+        public var keepsHistory: Bool
+        public init(start: Int, keepsHistory: Bool) { self.start = start; self.keepsHistory = keepsHistory }
+    }
     /// Shortcut-MoE async GPU+NVMe overlap: hoist router + start cold `pread`s before GDP/MQA attention & shared experts.
     /// 100% zero-loss (bit-exact with serial execution).
     public var asyncExpertOverlap: Bool = true
