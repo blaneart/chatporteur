@@ -1,0 +1,31 @@
+docs/DESIGN.md
+  s_90515a9982a36b::t_8458a07d438a35 122,127
+swift/Sources/ChatporteurCore/Metal/MetalContext.swift
+  s_90515a9982a36b::t_49718e9f54dd66 1738-1739,1741,1744
+swift/Sources/ChatporteurCore/Metal/MistralShaders.metal
+  s_90515a9982a36b::t_512e26a74498e3 9324-9339,9347,9350-9367,9370,9373-9374,9376-9380,9382-9383,9385,9387,9390,9394,9403,9405,9408,9414-9420,9422-9423,9425,9429-9430,9432-9433,9440-9444
+swift/Sources/ChatporteurCore/Model/MistralEngine.swift
+  s_90515a9982a36b::t_5a18eb4319e984 1448
+swift/Sources/ChatporteurCore/Model/PixtralVisionEncoder.swift
+  s_90515a9982a36b::t_80cb839aeaaf0b 52,114,120,234,247-248
+swift/Tests/ChatporteurCoreTests/KernelTests.swift
+  s_90515a9982a36b::t_97b9389e839cae 12
+swift/Tests/ChatporteurCoreTests/VisionTests.swift
+  s_90515a9982a36b::t_34454cc4c7c0b4 242-243,278
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "6d672dda34e634e5fb6fd868e2e9faaf64ca80f9",
+  "prompts": {},
+  "sessions": {
+    "s_90515a9982a36b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "e0f2874a-19cb-489e-988e-155c7e012076",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
