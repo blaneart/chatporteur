@@ -25,11 +25,13 @@ the rest from your SSD when they're needed.
 **Not sure which model to pick? Start with Nano.** It fits in memory and it's fast.
 Flash is there if you want to see how far a laptop can go.
 
-![Nano comparing baking soda and baking powder in a table, next to its speed and memory use](docs/assets/app.png)
+[![Demo: chatting with Nano, reading an image, dictating, switching adapters, coding through the local API, and chatting with Flash](docs/assets/demo.webp)](docs/assets/demo.mp4)
+
+[Watch the full video with sound](docs/assets/demo.mp4)
 
 ## Try it
 
-You'll need an Apple Silicon Mac with macOS 15 or newer. We've only tested the
+You'll need an Apple Silicon Mac with macOS 15 or newer. I've only tested the
 models with 48 GB of memory.
 
 1. Download the app from [Releases](https://github.com/blaneart/chatporteur/releases),
@@ -56,7 +58,7 @@ Click **Download**, wait for **Ready**, then click **Load Model**. That's it. Na
 read images too: just drop one into the chat.
 
 Got less memory? The app streams Nano from the SSD instead. Click **Pack Experts**
-in the inspector before you load it, and allow 67 GiB of disk in total. We haven't
+in the inspector before you load it, and allow 67 GiB of disk in total. I haven't
 confirmed this on a 16–36 GB Mac yet.
 
 ### Chat with Flash
@@ -91,8 +93,8 @@ reloading the model, and **Strength** sets how much they change the replies.
 | [Uncensored](https://huggingface.co/spellbreak/NemoChonk-Nano-95B-A7B-Preview-uncensored) | Nano | Fewer refusals | [Mistral 5 ecosystem](https://huggingface.co/spellbreak/NemoChonk-Nano-95B-A7B-Preview-uncensored/blob/main/LICENSE.md) |
 | [Medical Lab Insight](https://huggingface.co/kantesti/insight-2-422b) | Flash | Explaining lab reports | [Mistral 5 ecosystem](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview/blob/main/LICENSE.md) |
 
-Other people made these, and we haven't measured how good their answers are. We've
-only run Breadchonk; for the rest, we just checked that they fit the model. Medical
+Other people made these, and I haven't measured how good their answers are. I've
+only run Breadchonk; for the rest, I just checked that they fit the model. Medical
 Lab Insight doesn't replace a doctor.
 
 Adapters slow things down a bit: Nano wrote 56 tokens/s with Breadchonk and 67
@@ -200,4 +202,4 @@ Thanks also to [Mistral AI](https://huggingface.co/mistralai) for the models,
 [MrKingLollipop](https://huggingface.co/MrKingLollipop/NemoChonk-Flash-422B-A24B-MLX-oQh2)
 for the quantized versions, and [Colibrì](https://github.com/JustVugg/colibri),
 [oMLX](https://github.com/jundot/omlx) and [Yukon’s MLX.fast](https://yukon.org/mlxfast)
-for ideas we built on. The [full credits](docs/DESIGN.md#credits) say who inspired what.
+for ideas I built on. The [full credits](docs/DESIGN.md#credits) say who inspired what.
