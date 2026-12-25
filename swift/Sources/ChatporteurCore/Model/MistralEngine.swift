@@ -24,6 +24,9 @@ public struct EngineOptions: Sendable {
     /// far less: 181 GB for a 2,345-token prompt instead of 804 GB in chunks of 32. The activation buffers take
     /// 1.2 MB per token.
     public var streamedPrefillChunkRows: Int = 1_024
+    /// Experiment: read two neighbouring prompt chunks of oQh2 experts layer by layer, so an expert both need is read once
+    /// (`MistralEngine.encodePromptPair`). Same results. A second set of buffers takes about 0.2 MB per token of a chunk.
+    public var pairPromptChunks = false
     /// Verify blocks of up to this many rows roll GDP state back from a per-row history (786 KB/row/layer, CPU
     /// memcpy); wider blocks snapshot the block-start state and replay the accepted prefix on the GPU (exact: same
     /// kernel, inputs and order). 0 = always snapshot + replay: same speed on the 95B and ~200 MB less memory.
@@ -352,16 +355,30 @@ public final class MistralEngine: @unchecked Sendable {
         let depth: Int
     }
 
+    /// The `var`s are what a prompt chunk still needs while its neighbour runs (`encodePromptPair`). The order is the
+    /// initializer's.
     struct Scratch {
-        let tokens, mtpTokens, streams, h, mixIn, shortIn, ffnIn, mixOut, ffnOut, hidden: MTLBuffer
+        var tokens: MTLBuffer
+        let mtpTokens: MTLBuffer
+        var streams: MTLBuffer
+        let h, mixIn, shortIn, ffnIn, mixOut: MTLBuffer
+        var ffnOut, hidden: MTLBuffer
         let gdpQKVG, gdpDB, gdpConvOut, gdpY, gdpNormed: MTLBuffer
-        let mqaQKV, mqaAttn, mqaSplitO, mqaSplitM, mqaSplitL, idxNormed, idxQ, idxW, idxScores, sel: MTLBuffer
-        let denseH, moeLogits, moeIds, moeW, moeSlotIds, routedIn, routedRot, moeH, routedOut, routedNormed, sharedH: MTLBuffer
+        let mqaQKV, mqaAttn, mqaSplitO, mqaSplitM, mqaSplitL, idxNormed, idxQ, idxW, idxScores: MTLBuffer
+        var sel: MTLBuffer
+        let denseH, moeLogits: MTLBuffer
+        var moeIds, moeW, moeSlotIds: MTLBuffer
+        let routedIn: MTLBuffer
+        var routedRot: MTLBuffer
+        let moeH, routedOut, routedNormed, sharedH: MTLBuffer
         let partMax, partIdx, partSum, outIdx, outProb, logits: MTLBuffer
         let verifyCand, lmHeadGroups, draftLogits: MTLBuffer
-        let moeGroup, moeTiles, moePart, routerStats: MTLBuffer
+        let moeGroup, moeTiles: MTLBuffer
+        var moePart: MTLBuffer
+        let routerStats: MTLBuffer
         let mtpE, mtpCat, mtpX, mtpResid, mtpTmp, mtpOut, mtpPrev, mtpRootPrev: MTLBuffer
-        let visionRowMap, mtpVisionRowMap: MTLBuffer
+        var visionRowMap: MTLBuffer
+        let mtpVisionRowMap: MTLBuffer
     }
 
     // MARK: Properties
@@ -401,7 +418,10 @@ public final class MistralEngine: @unchecked Sendable {
     let finalNorm: BufferRef
     let readout: BufferRef
     let mtp: MTPHead?
-    let scratch: Scratch
+    private(set) var scratch: Scratch
+    /// The buffers of a pair's other chunk; everything not listed as `var` in `Scratch` is shared. They trade places after
+    /// each pair, because `scratch.hidden` must hold the latest rows.
+    private var pairScratch: Scratch?
     /// Widest verify block.
     let maxRows: Int
     /// Prefill / `forwardArgmax` chunk rows. May exceed `maxRows`.
@@ -942,6 +962,21 @@ public final class MistralEngine: @unchecked Sendable {
             visionRowMap: try b(R, "visionRowMap"), mtpVisionRowMap: try b(R, "mtpVisionRowMap"))
         moeTable = MoEGroupTable.carve(scratch.moeGroup, maxSlots: groupRows * kTop, maxTok: groupRows)
         moeTiles = MoETileTable.carve(scratch.moeTiles, maxSlots: R * kTop)
+        if options.pairPromptChunks && allOqh2 && chunkRows > Self.blockRows {
+            var other = scratch
+            other.tokens = try b(R, "pair.tokens")
+            other.streams = try b(R * S * D, "pair.streams")
+            other.ffnOut = try b(R * D, "pair.ffnOut")
+            other.hidden = try b(R * D, "pair.hidden")
+            other.sel = try b(R * maxIdxTop, "pair.sel")
+            other.moeIds = try b(R * kTop, "pair.moeIds")
+            other.moeW = try b(R * kTop, "pair.moeW")
+            other.moeSlotIds = try b(R * kTop, "pair.moeSlots")
+            other.routedRot = try b(R * config.moeLatentSize, "pair.routedRot")
+            other.moePart = try b(R * kTop * config.moeLatentSize, "pair.moePart")
+            other.visionRowMap = try b(R, "pair.visionRowMap")
+            pairScratch = other
+        }
         if let st = weights as? SafetensorsWeightStore {
             visionEncoder = PixtralVisionEncoder(config: config, source: .safetensors(st.reader), context: ctx)
         } else {
@@ -2314,6 +2349,159 @@ public final class MistralEngine: @unchecked Sendable {
                 activeWideBank = roundNewWideBank
                 if treeSplit == 0 || roundPrevReplay != nil { activeGDPBuf ^= 1 }
             }
+        }
+    }
+
+    /// Whether this request can read prompt chunks in pairs: standard routing of streamed oQh2 experts, without an adapter.
+    private var canPairPromptChunks: Bool {
+        pairScratch != nil && fastMoEKernel && asyncExpertOverlap && activeLoRA == nil && !allowZeroSyncResident
+            && expertCacheBias == 0 && !softRefreshActive && refreshLayers.isEmpty
+            && (promptExpertFloor == 0 || promptExpertFloor >= config.numExpertsPerTok)
+            && layers.allSatisfy { l in
+                guard let m = l.moe else { return true }
+                guard case .streamed(_, let signs) = m.experts else { return false }
+                return signs != nil && m.shortcutRead != nil && m.shortcutNorm != nil && l.ffnWR != nil && l.postNorm != nil
+            }
+    }
+
+    /// The main trunk for two neighbouring prompt chunks: the first in `scratch`, the second in `other`. Both finish a layer
+    /// before the next one starts, and each expert is read once for both. Layer `n` of the second chunk needs only what
+    /// layer `n` of the first one left behind, so this gives exactly what two calls of `encodeForward` give.
+    ///
+    /// Leaves both `hidden`. Stops like `encodeForward` does; the caller then restores the recurrent states.
+    private func encodePromptPair(_ s: GPUSession, with other: Scratch, rows: (Int, Int), start: Int,
+                                  goOn: (_ layersDone: Int) -> Bool) throws {
+        let c = config
+        let D = c.hiddenSize, S = c.numResidualStreams, K = c.numExpertsPerTok, L = c.moeLatentSize, I = c.moeIntermediateSize
+        let own = scratch
+        defer { scratch = own }
+        let parts = [(sc: own, rows: rows.0, base: start), (sc: other, rows: rows.1, base: start + rows.0)]
+        var sharedSel: [Int?] = [nil, nil]
+        /// Runs `body` for the first chunk, then the second. The encoders it calls find their chunk's buffers in `scratch`.
+        func each(_ body: (_ sc: Scratch, _ rows: Int, _ base: Int, _ index: Int) throws -> Void) throws {
+            for (k, p) in parts.enumerated() {
+                scratch = p.sc
+                try body(p.sc, p.rows, p.base, k)
+            }
+        }
+        func encodeMixer(_ layer: DecoderLayer, rows T: Int, base: Int, index: Int) throws {
+            let sc = scratch
+            if let g = layer.gdp {
+                try encodeGDP(s, g, layerIdx: layer.spec.index, rows: T, capture: false)
+            } else if let a = layer.mqa {
+                try encodeMQA(s, a, layerIdx: layer.spec.index, x: ref(sc.mixIn), out: ref(sc.mixOut), rows: T, base: base,
+                              sharedSel: &sharedSel[index])
+            }
+            try s.ke.wideWrite(streams: ref(sc.streams), update: ref(sc.mixOut), writeLogit: layer.attnWR.write,
+                               retentionLogit: layer.attnWR.retention, rows: T, streamsCount: S, dim: D,
+                               maxForget: c.wideResidualMaxForget, precomputed: true)
+        }
+
+        try each { sc, T, base, _ in
+            try encodeEmbed(s, tokens: ref(sc.tokens), out: ref(sc.h), rows: T)
+            try encodeVisionScatter(s, target: ref(sc.h), rowMapBuf: sc.visionRowMap, tokenStartPos: base, rows: T)
+            try s.ke.broadcastStreams(h: ref(sc.h), streams: ref(sc.streams), rows: T, streamsCount: S, dim: D)
+        }
+        for (layersDone, layer) in layers.enumerated() {
+            guard goOn(layersDone) else { throw PromptInterrupted() }
+            guard let m = layer.moe else {
+                try each { sc, T, base, k in
+                    try s.ke.wideReadRMS(streams: ref(sc.streams), readLogit: layer.attnWR.read, weight: layer.inputNorm,
+                                         out: ref(sc.mixIn), rows: T, streamsCount: S, dim: D, eps: eps, precomputed: true)
+                    try encodeMixer(layer, rows: T, base: base, index: k)
+                    if let fwr = layer.ffnWR, let pn = layer.postNorm { try encodeFFN(s, layer, fwr: fwr, postNorm: pn, rows: T) }
+                }
+                continue
+            }
+            guard let sr = m.shortcutRead, let sn = m.shortcutNorm, let fwr = layer.ffnWR, let pn = layer.postNorm,
+                  case .streamed(let st, let signs) = m.experts, let (sgn1, sgn2) = signs else {
+                throw MetalError.unsupported("layer \(layer.spec.index) can't be read in pairs")
+            }
+            func encodeInputs(_ sc: Scratch, _ T: Int) throws {
+                try s.ke.wideRead2RMS(streams: ref(sc.streams), readLogit1: layer.attnWR.read, weight1: layer.inputNorm,
+                                      readLogit2: sr, weight2: sn, out1: ref(sc.mixIn), out2: ref(sc.shortIn),
+                                      rows: T, streamsCount: S, dim: D, eps: eps, precomputed: true)
+            }
+            // The router reads the streams before attention changes them, so both chunks can be routed first.
+            let fullTopK = promptExpertFloor > 0
+            try each { sc, T, _, _ in
+                try encodeInputs(sc, T)
+                try m.gate.encode(s.ke, x: ref(sc.shortIn), out: ref(sc.moeLogits), rows: T)
+                try s.ke.routerTopK(logits: ref(sc.moeLogits), bias: m.routerBias, outIds: ref(sc.moeIds), outWeights: ref(sc.moeW),
+                                    rows: T, numExperts: c.nRoutedExperts, topK: K, scale: c.routedScalingFactor,
+                                    sigmoid: c.scoringFunc == "sigmoid", biasOnLogits: c.routerBiasSpace == "logit",
+                                    normTopK: c.normTopkProb, topP: fullTopK ? 1.0 : routerTopP, minK: fullTopK ? K : routerMinK,
+                                    slotLUT: nil, cacheBias: 0, exactTopJ: expertCacheExactTopJ,
+                                    blockBias: fullTopK ? 0 : expertBlockBias, blockExactJ: expertBlockExactJ,
+                                    maxK: fullTopK ? 0 : routerMaxK, treeSplit: 0)
+            }
+            try s.sync()
+
+            var ids: [Int32] = [], scores: [Float] = []
+            for p in parts {
+                let n = p.rows * K
+                ids += UnsafeBufferPointer(start: p.sc.moeIds.contents().assumingMemoryBound(to: Int32.self), count: n)
+                scores += UnsafeBufferPointer(start: p.sc.moeW.contents().assumingMemoryBound(to: Float.self), count: n)
+            }
+            let waves = st.planResolveWaves(expertIds: ids, scores: scores), weights = try Oqh2Weights(st, hiddenDim: I)
+            /// The CPU writes these, so the GPU must be done with the wave before.
+            func writeSlots(_ wave: StreamedExpertLayer.PrefillWave) {
+                var at = 0
+                for p in parts {
+                    let dst = p.sc.moeSlotIds.contents().assumingMemoryBound(to: Int32.self)
+                    for i in 0..<(p.rows * K) { dst[i] = wave.slots[at + i] }
+                    at += p.rows * K
+                }
+            }
+            writeSlots(waves[0])
+            let io = st.streamer.loadAsync(layer: st.layerIdx, jobs: waves[0].jobs, hotSlab: st.slab, coldSlab: st.sharedColdSlab)
+            do {
+                // Everything that needs no routed expert runs while the first ones are read.
+                try each { sc, T, base, k in
+                    try encodeInputs(sc, T)
+                    try encodeMixer(layer, rows: T, base: base, index: k)
+                    try s.ke.wideReadRMS(streams: ref(sc.streams), readLogit: fwr.read, weight: pn, out: ref(sc.ffnIn),
+                                         rows: T, streamsCount: S, dim: D, eps: eps, precomputed: true)
+                    try m.down.encode(s.ke, x: ref(sc.shortIn), out: ref(sc.routedIn), rows: T)
+                    try s.ke.oqhHadamard256(x: ref(sc.routedIn), signs: sgn1, out: ref(sc.routedRot), rows: T, dim: L)
+                    let shW1 = (useDenseShadows ? shadowSharedW1[layer.spec.index] : nil) ?? m.sharedW1
+                    let shW2 = (useDenseShadows ? shadowSharedW2[layer.spec.index] : nil) ?? m.sharedW2
+                    try shW1.encode(s.ke, x: ref(sc.ffnIn), out: ref(sc.sharedH), rows: T)
+                    try s.ke.clampedReLU2(x: ref(sc.sharedH), out: ref(sc.sharedH), count: T * shW1.outDim, clamp: c.activationTanhClampScale)
+                    try shW2.encode(s.ke, x: ref(sc.sharedH), out: ref(sc.ffnOut), rows: T, accumulate: false)
+                }
+                if let io {
+                    try s.commitAsync()
+                    try io.wait()
+                }
+            } catch {
+                try? io?.wait()
+                st.discardLatestPromotions()
+                throw error
+            }
+            for (w, wave) in waves.enumerated() {
+                if w > 0 {
+                    try s.sync()
+                    try st.load(wave.jobs)
+                    writeSlots(wave)
+                }
+                try each { sc, T, _, _ in
+                    try encodeOqh2Experts(s, rows: T, xRot: ref(sc.routedRot), idx: ref(sc.moeSlotIds), sco: ref(sc.moeW),
+                                          h: ref(sc.moeH), part: ref(sc.moePart), weights: weights, signs2: sgn2, skipOtherWaves: true)
+                }
+            }
+            try each { sc, T, _, _ in
+                try s.ke.moeWSumRMSNorm(part: ref(sc.moePart), scores: ref(sc.moeW), weight: m.expertNorm, raw: ref(sc.routedOut),
+                                        out: ref(sc.routedNormed), rows: T, dim: L, topK: K, eps: eps)
+                try m.up.encode(s.ke, x: ref(sc.routedNormed), out: ref(sc.ffnOut), rows: T, accumulate: true)
+                try s.ke.wideWrite(streams: ref(sc.streams), update: ref(sc.ffnOut), writeLogit: fwr.write,
+                                   retentionLogit: fwr.retention, rows: T, streamsCount: S, dim: D,
+                                   maxForget: c.wideResidualMaxForget, precomputed: true)
+            }
+        }
+        try each { sc, T, _, _ in
+            try s.ke.wideReadRMS(streams: ref(sc.streams), readLogit: readout, weight: finalNorm, out: ref(sc.hidden),
+                                 rows: T, streamsCount: S, dim: D, eps: eps, precomputed: true)
         }
     }
 
@@ -4171,6 +4359,10 @@ public final class MistralEngine: @unchecked Sendable {
         promptExpertFloor = o.promptExpertFloor
         defer { promptExpertFloor = 0 }
         emit(.promptProgress(processed: resume, total: prompt.count))
+        /// Undo a chunk that was stopped halfway.
+        func restore(_ states: [(MTLBuffer, Data)]) {
+            for (buffer, data) in states { data.withUnsafeBytes { _ = memcpy(buffer.contents(), $0.baseAddress!, data.count) } }
+        }
         while i < prompt.count {
             let prefixMedia = mediaSpans.filter { $0.position < i }
             if cancel?() == true { return stopReading(at: i) }
@@ -4209,16 +4401,57 @@ public final class MistralEngine: @unchecked Sendable {
             if i < historyEnd { limit = min(limit, historyEnd) }
             while cpIdx < checkpointTargets.count && checkpointTargets[cpIdx] <= i { cpIdx += 1 }
             if o.usePrefixCache && cpIdx < checkpointTargets.count { limit = min(limit, checkpointTargets[cpIdx]) }
-            let end = chunkEnd(from: i, limit: limit, chunk: prefillStep)
-            let isCheckpointEnd = o.usePrefixCache && cpIdx < checkpointTargets.count && end == checkpointTargets[cpIdx]
+            var end = chunkEnd(from: i, limit: limit, chunk: prefillStep)
+            var isCheckpointEnd = o.usePrefixCache && cpIdx < checkpointTargets.count && end == checkpointTargets[cpIdx]
+            var alreadyRead = false
+            // Two chunks at once, unless a snapshot is due between them.
+            if let other = pairScratch, canPairPromptChunks, end < prompt.count, end % Self.blockRows == 0, end - i > Self.blockRows,
+               !isCheckpointEnd, end != historyEnd, !(o.usePrefixCache && end == lastStart) {
+                var nextLimit = o.usePrefixCache && end < lastStart ? lastStart : prompt.count
+                if end < historyEnd { nextLimit = min(nextLimit, historyEnd) }
+                if o.usePrefixCache && cpIdx < checkpointTargets.count { nextLimit = min(nextLimit, checkpointTargets[cpIdx]) }
+                let half = end, nextEnd = chunkEnd(from: half, limit: nextLimit, chunk: prefillStep)
+                if nextEnd - half >= Self.blockRows {
+                    let states = try recurrentStates()
+                    writeTokens(prompt[i..<half].map { Int32($0) }, to: scratch.tokens)
+                    writeTokens(prompt[half..<nextEnd].map { Int32($0) }, to: other.tokens)
+                    let s = try session()
+                    do {
+                        try encodePromptPair(s, with: other, rows: (half - i, nextEnd - half), start: i, goOn: { done in
+                            if done > 0 {
+                                emit(.promptProgress(processed: i + (nextEnd - i) * done / self.layers.count, total: prompt.count))
+                            }
+                            return cancel?() != true
+                        })
+                    } catch is PromptInterrupted {
+                        try finishSession(s)
+                        restore(states)
+                        return stopReading(at: i)
+                    }
+                    if useMTP {
+                        writeTokens(prompt[(i + 1)...half].map { Int32($0) }, to: scratch.mtpTokens)
+                        try encodeMTP(s, tokens: ref(scratch.mtpTokens), hidden: ref(scratch.hidden), rows: half - i, tokenStartPos: i + 1)
+                    }
+                    try finishSession(s)
+                    position += half - i
+                    if useMTP { mtpPosition += half - i; fedRows = half - i }
+                    // From here on this is the second chunk, as if the trunk had just read it.
+                    pairScratch = scratch
+                    scratch = other
+                    i = half
+                    end = nextEnd
+                    isCheckpointEnd = o.usePrefixCache && cpIdx < checkpointTargets.count && end == checkpointTargets[cpIdx]
+                    alreadyRead = true
+                }
+            }
             let chunk = prompt[i..<end].map { Int32($0) }
             let isLast = end == prompt.count
-            writeTokens(chunk, to: scratch.tokens)
+            if !alreadyRead { writeTokens(chunk, to: scratch.tokens) }
             // A long chunk of streamed experts can take many seconds, so it reports progress and can be stopped halfway.
-            let slow = streamer != nil && chunk.count > Self.blockRows
+            let slow = streamer != nil && chunk.count > Self.blockRows && !alreadyRead
             let states = slow ? try recurrentStates() : []
             let s = try session()
-            do {
+            if !alreadyRead { do {
                 try encodeForward(s, rows: chunk.count, capture: false, tokenStartPos: i, goOn: { done in
                     guard slow else { return true }
                     if done > 0 { emit(.promptProgress(processed: i + chunk.count * done / self.layers.count, total: prompt.count)) }
@@ -4226,9 +4459,9 @@ public final class MistralEngine: @unchecked Sendable {
                 })
             } catch is PromptInterrupted {
                 try finishSession(s)
-                for (buffer, data) in states { data.withUnsafeBytes { _ = memcpy(buffer.contents(), $0.baseAddress!, data.count) } }
+                restore(states)
                 return stopReading(at: i)
-            }
+            } }
             if isLast {
                 if pureGreedy { try encodeArgmax(s, x: ref(scratch.hidden, floats: (chunk.count - 1) * D), rows: 1) }
                 else { try sampleLast(s, row: chunk.count - 1) }

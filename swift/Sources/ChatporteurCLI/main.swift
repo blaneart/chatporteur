@@ -1123,6 +1123,7 @@ func generate(_ dir: String, _ args: [String]) throws {
     if let hs = flagValue(args, "--hot-slots").flatMap(Int.init) { eo.hotSlots = hs; eo.ramBudgetGB = nil }
     if let cs = flagValue(args, "--cold-slots").flatMap(Int.init) { eo.coldSlots = cs }
     if let rows = flagValue(args, "--prompt-rows").flatMap(Int.init) { eo.prefillChunkRows = rows; eo.streamedPrefillChunkRows = rows }
+    eo.pairPromptChunks = args.contains("--pair-chunks")
     if args.contains("--allow-os-cache") { eo.noCacheStreaming = false }
     if args.contains("--no-shared-cold") { eo.sharedColdSlab = false }
     if let eb = flagValue(args, "--early-boost").flatMap(Double.init) { eo.earlyLayerBoost = eb }
@@ -1647,6 +1648,7 @@ usage: chatporteur-swift <command>
            [--no-prefix-cache] [--turn2 TEXT [--turn2-keep-reasoning]]
       --flash-turbo: approximate Flash routing. Reply tokens use fewer experts, chosen by router rank and not by cache.
       --prompt-rows: prompt tokens read at once, up to 1024 (default 256, or 1024 for Flash).
+      --pair-chunks: experiment that reads two Flash prompt chunks together, so shared experts are read once (also for quality).
       --prompt-expert-floor: experiment with retaining additional available experts during prompt processing.
       modes: baseline = serial greedy, everything off; mtp = MTP only (old Swift path); opt = MTP + all 6 zero-loss
       optimizations (minus --no-* flags). Prints token parity of every mode vs the first.

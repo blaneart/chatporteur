@@ -39,6 +39,7 @@ func quality(_ directory: String, _ args: [String]) throws {
     let initialSwap = swapUsedBytes()
     var eo = EngineOptions()
     if args.contains("--fp32-cache") { eo.fp8Cache = false }
+    eo.pairPromptChunks = args.contains("--pair-chunks")
     eo.maxContext = flagValue(args, "--max-context").flatMap(Int.init) ?? 16_384
     let packed = (directory as NSString).appendingPathComponent("packed_experts")
     if PackedExperts.hasPack(in: packed) {
