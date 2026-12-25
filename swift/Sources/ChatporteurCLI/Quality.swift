@@ -10,6 +10,8 @@ private struct QualityCase: Decodable {
     let maxTokens: Int?
     /// When set, the model reasons at this effort before answering. Otherwise reasoning is skipped.
     let effort: String?
+    /// Most tokens to spend on reasoning, as in the app. Default: no limit besides `maxTokens`.
+    let reasoningLimit: Int?
 }
 
 private struct QualityResult: Encodable {
@@ -37,7 +39,7 @@ func quality(_ directory: String, _ args: [String]) throws {
     let initialSwap = swapUsedBytes()
     var eo = EngineOptions()
     if args.contains("--fp32-cache") { eo.fp8Cache = false }
-    eo.maxContext = 16_384
+    eo.maxContext = flagValue(args, "--max-context").flatMap(Int.init) ?? 16_384
     let packed = (directory as NSString).appendingPathComponent("packed_experts")
     if PackedExperts.hasPack(in: packed) {
         eo.packedExpertsDirectory = packed
@@ -57,6 +59,7 @@ func quality(_ directory: String, _ args: [String]) throws {
     while let line = readLine() {
         let item = try JSONDecoder().decode(QualityCase.self, from: Data(line.utf8))
         options.maxTokens = item.maxTokens ?? 64
+        options.reasoningLimit = item.reasoningLimit
         let prompt: [Int]
         if let name = item.effort {
             guard let effort = ReasoningEffort(rawValue: name) else { fail("unknown effort '\(name)' in \(item.id)") }

@@ -1,0 +1,87 @@
+=== nano-decode ===
+loaded in 18.8 s (MTP yes, vision yes, 22.68 GB aligned copies, 36.70 GB GPU alloc)
+prompt ids (31): [1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 33593, 23665, 37, 3, 212988, 4087, 1263, 50388, 1398, 29650, 3871, 149270, 2667, 44098, 1376, 5325, 1476, 4091, 11435, 1046, 4]
+  run 1/5: 38.1 tok/s
+  run 2/5: 38.1 tok/s
+  run 3/5: 38.1 tok/s
+  run 4/5: 38.2 tok/s
+  run 5/5: 38.1 tok/s
+---- baseline: MTP off | fast-draft-head off | fast-moe off | PLD off | adaptive-MTP off | low-latency off | prefix-cache off
+ids: [34, 1073, 2731, 14852, 1376, 3236, 1058, 1418, 212988, 4087, 1263, 50388, 1398, 29650, 3871, 149270, 2667, 44098, 1376, 5325, 1476, 4091, 11435, 5254, 32909, 11609, 1046, 7464, 13954, 32606, 7716, 1069, 3871, 72797, 1684, 11435, 1044, 89047, 29650, 1044, 1347, 3063, 10713, 149270, 29650, 1044, 44098, 1063]...
+text: "[THINK]I need respond to user: \"Explain how a mixture of experts model chooses which weights to read for each token.\" Should interpret. User likely asks MoE model routing per token, sparse experts, gating network chooses experts, weights? Should explain clearly. Should consider ambiguity: \"which weights to read for each token\" perhaps in MoE, each token routed to experts based on gating function, top-k experts, each expert has weights (FFN), router computes probabilities, selects top-k, tokens processed by selected experts, combine outputs. Should explain training vs inference, load balancing, token choice, no single weight read?"
+prefill 31 tok 418 ms | decode 128 tok 38.1 tok/s (26.3 ms/tok, GPU 98%) | 127 rounds 1.00 tok/round
+  decode median: 38.1 tok/s
+  GPU: draft 0.0 ms (0.00 ms/round) | verify 3255.9 ms (25.64 ms/round) | rows T1:127x25.6ms
+  run 1/5: 53.8 tok/s
+  run 2/5: 53.8 tok/s
+  run 3/5: 53.8 tok/s
+  run 4/5: 53.8 tok/s
+  run 5/5: 53.8 tok/s
+---- opt: MTP on | fast-draft-head on | fast-moe on | PLD on | adaptive-MTP on | low-latency on | prefix-cache on
+ids: [34, 1073, 2731, 14852, 1376, 3236, 1058, 1418, 212988, 4087, 1263, 50388, 1398, 29650, 3871, 149270, 2667, 44098, 1376, 5325, 1476, 4091, 11435, 5254, 32909, 11609, 1046, 7464, 13954, 32606, 7716, 1069, 3871, 72797, 1684, 11435, 1044, 89047, 29650, 1044, 1347, 3063, 10713, 149270, 29650, 1044, 44098, 1063]...
+text: "[THINK]I need respond to user: \"Explain how a mixture of experts model chooses which weights to read for each token.\" Should interpret. User likely asks MoE model routing per token, sparse experts, gating network chooses experts, weights? Should explain clearly. Should consider ambiguity: \"which weights to read for each token\" perhaps in MoE, each token routed to experts based on gating function, top-k, each expert has weights (FFN parameters), token hidden state passed through selected experts, weighted sum outputs. Should explain training vs inference, router, top-k, load balancing, no single weight matrix read per token?"
+prefill 31 tok 44 ms | decode 128 tok 53.8 tok/s (18.6 ms/tok, GPU 98%) | 63 rounds 2.02 tok/round
+  decode median: 53.8 tok/s
+  GPU: draft 0.0 ms (0.00 ms/round) | verify 2322.5 ms (36.86 ms/round) | rows T2:1x28.8ms T4:61x36.8ms T8:1x47.2ms
+  MTP: 60 rounds, accept 49.6% (59/119), early stops 0, zero-draft 0, cooldown skips 0, fast draft head on
+  PLD: 3 rounds (0 wide), accept 46.2% (6/13)
+baseline vs opt: DIVERGE at token 84
+
+=== nano-read ===
+loaded in 18.0 s (MTP yes, vision yes, 22.68 GB aligned copies, 36.70 GB GPU alloc)
+prompt ids (2269): [1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 33593, 23665, 37, 3, 1035, 4989, 20156, 12182, 1319, 8299, 1266, 1091, 62479, 4106, 95924, 64055, 14174, 1035, 4874, 87847, 1041, 3878, 1638, 32315, 1339, 39880, 5016, 186918, 5853, 87328, 24293, 14174, 1041, 3878, 1638, 13355, 11077, 5016]...
+  run 1/2: 44.6 tok/s
+  run 2/2: 44.5 tok/s
+---- opt: MTP on | fast-draft-head on | fast-moe on | PLD on | adaptive-MTP on | low-latency on | prefix-cache off
+ids: [34, 1073, 2731, 14852, 56024, 3447, 1320, 6755, 58077, 1046, 32909, 8124, 6035, 1046, 32909, 18567, 81240, 1032, 1051, 58077, 100688, 4087, 20156, 12182, 1319, 8299, 1058, 7716, 1069, 9086, 101371, 17517, 11639, 1044, 162704, 145589, 1044, 57968, 36207, 124425, 82921, 28582, 1044, 5497, 139365, 39962, 6397, 2498]...
+text: "[THINK]I need respond summarize text in three sentences. Should understand content. Should produce concise 3 sentences capturing how Chatporteur works: MoE models Nano/Flash, speculative decoding, SSD streaming/cache/prefetch, context/session/image/dictation memory, installation and Voxtral perhaps. Should have exactly three sentences. Should"
+prefill 2269 tok 6345 ms | decode 64 tok 44.5 tok/s (22.5 ms/tok, GPU 100%) | 31 rounds 2.03 tok/round
+  decode median: 44.6 tok/s
+  GPU: draft 0.0 ms (0.00 ms/round) | verify 1392.6 ms (44.92 ms/round) | rows T4:31x44.9ms
+  MTP: 31 rounds, accept 53.2% (33/62), early stops 0, zero-draft 0, cooldown skips 0, fast draft head on
+
+=== flash-decode ===
+loaded in 9.5 s (MTP yes, vision yes, 36 NVMe-streamed (99 hot / 104 cold slots), 0.00 GB aligned copies, 32.79 GB GPU alloc)
+prompt ids (31): [1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 33593, 23665, 37, 3, 212988, 4087, 1263, 50388, 1398, 29650, 3871, 149270, 2667, 44098, 1376, 5325, 1476, 4091, 11435, 1046, 4]
+  run 1/5: 6.9 tok/s
+  run 2/5: 7.5 tok/s
+  run 3/5: 7.6 tok/s
+  run 4/5: 7.5 tok/s
+  run 5/5: 7.4 tok/s
+---- baseline: MTP off | fast-draft-head off | fast-moe off | PLD off | adaptive-MTP off | low-latency off | prefix-cache off
+ids: [34, 1073, 2731, 14852, 1376, 3236, 1058, 1418, 212988, 4087, 1263, 50388, 1398, 29650, 3871, 149270, 2667, 44098, 1376, 5325, 1476, 4091, 11435, 5254, 32909, 11609, 1046, 15380, 23322, 1398, 29650, 3871, 13954, 7716, 1069, 1320, 59061, 138335, 1726, 90035, 72797, 1046, 32909, 26787, 1347, 3063, 60437, 149270]...
+text: "[THINK]I need respond to user: \"Explain how a mixture of experts model chooses which weights to read for each token.\" Should interpret. Mixture of experts model likely MoE in neural nets / LLM routing. Should explain gating/router chooses expert weights per token, not literally reading weights? Should clarify. I should provide concise but sufficient explanation. Should think what exactly user expects. Could be asking about \"mixture of experts model chooses which weights to read for each token\" perhaps in context of MoE LLM, sparse weights. Should explain router/gating network computes token representation, scores experts, top-k selection, softmax, only selected"
+prefill 31 tok 3814 ms | decode 128 tok 7.4 tok/s (134.3 ms/tok, GPU 47%) | 127 rounds 1.00 tok/round
+  decode median: 7.5 tok/s
+  GPU: draft 0.0 ms (0.00 ms/round) | verify 8399.5 ms (66.14 ms/round) | rows T1:127x66.1ms
+  NVMe LFRU: hit 81.7% (42364/51823), promo 9459, evict 9459 | read 48430.7 MB @ 4.09 GB/s
+  run 1/5: 9.2 tok/s
+  run 2/5: 9.7 tok/s
+  run 3/5: 9.6 tok/s
+  run 4/5: 9.8 tok/s
+  run 5/5: 9.6 tok/s
+---- opt: MTP on | fast-draft-head on | fast-moe on | PLD on | adaptive-MTP on | low-latency on | prefix-cache on | self-spec(d=4,min=1,mtp=on,k=5,tp=0.75,pf=r8,fhead)
+ids: [34, 1073, 2731, 14852, 1376, 3236, 1058, 1418, 212988, 4087, 1263, 50388, 1398, 29650, 3871, 149270, 2667, 44098, 1376, 5325, 1476, 4091, 11435, 5254, 32909, 11609, 1046, 15380, 23322, 1398, 29650, 3871, 13954, 7716, 1069, 1320, 59061, 138335, 1726, 90035, 72797, 1046, 32909, 26787, 1347, 3063, 60437, 149270]...
+text: "[THINK]I need respond to user: \"Explain how a mixture of experts model chooses which weights to read for each token.\" Should interpret. Mixture of experts model likely MoE in neural nets / LLM routing. Should explain gating/router chooses expert weights per token, not literally reading weights? Should clarify. I should provide concise but sufficient explanation. Should think what exactly user expects. Could be asking about \"mixture of experts model chooses which weights to read for each token\" perhaps in context of MoE LLM, sparse weights. Should explain router/gating network computes token representation, scores experts, top-k selection, softmax, only selected"
+prefill 31 tok 541 ms | decode 128 tok 9.6 tok/s (104.1 ms/tok, GPU 57%) | 43 rounds 2.95 tok/round
+  decode median: 9.6 tok/s
+  GPU: draft 3399.1 ms (87.16 ms/round) | verify 4278.2 ms (99.49 ms/round) | rows T1:1x64.6ms T2:11x81.1ms T3:14x98.6ms T4:7x107.5ms T5:9x113.6ms T8:1x166.2ms
+  SelfSpec: 39 rounds, accept 84.4% (76/90), early stops 0, draft wall 3458.3 ms (88.7 ms/round), prefetch 52.2% (3010/5761 | pf=3958 skip=106 late=4 unpred=2673)
+  PLD: 3 rounds (0 wide), accept 61.5% (8/13)
+  NVMe LFRU: hit 81.8% (30730/37561), promo 6831, evict 6831 | read 39960.8 MB @ 3.47 GB/s
+baseline vs opt: IDENTICAL (128 tokens)
+
+=== flash-read ===
+loaded in 6.9 s (MTP yes, vision yes, 36 NVMe-streamed (99 hot / 104 cold slots), 0.00 GB aligned copies, 32.79 GB GPU alloc)
+prompt ids (2269): [1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 33593, 23665, 37, 3, 1035, 4989, 20156, 12182, 1319, 8299, 1266, 1091, 62479, 4106, 95924, 64055, 14174, 1035, 4874, 87847, 1041, 3878, 1638, 32315, 1339, 39880, 5016, 186918, 5853, 87328, 24293, 14174, 1041, 3878, 1638, 13355, 11077, 5016]...
+  run 1/2: 8.1 tok/s
+  run 2/2: 8.3 tok/s
+---- opt: MTP on | fast-draft-head on | fast-moe on | PLD on | adaptive-MTP on | low-latency on | prefix-cache off | self-spec(d=4,min=1,mtp=on,k=5,tp=0.75,pf=r8,fhead)
+ids: [34, 1073, 2731, 14852, 1376, 3236, 1058, 56024, 3447, 9137, 1320, 6755, 58077, 1046, 32909, 8124, 6035, 1046, 32909, 18567, 15473, 6755, 58077, 13954, 81240, 1046, 32909, 56024, 20156, 12182, 1319, 8299, 1058, 50388, 20951, 20256, 135948, 9086, 101371, 17517, 11639, 1044, 11435, 25403, 97974, 1834, 12805, 51720]...
+text: "[THINK]I need respond to user: summarize text above in three sentences. Should understand content. Should produce exactly three sentences likely concise. Should summarize Chatporteur works: mixture-of-experts models Nano/Flash, token generation dominated by weight reads, optimizations output head skipping, speculative decoding, chunked prompts, Flash SSD"
+prefill 2269 tok 187522 ms | decode 64 tok 8.3 tok/s (120.9 ms/tok, GPU 19%) | 17 rounds 3.71 tok/round
+  decode median: 8.2 tok/s
+  GPU: draft 1597.0 ms (99.81 ms/round) | verify 1955.0 ms (115.00 ms/round) | rows T2:2x85.0ms T3:3x102.2ms T4:6x120.1ms T5:6x126.3ms
+  SelfSpec: 16 rounds, accept 97.9% (46/47), early stops 0, draft wall 1624.9 ms (101.6 ms/round), prefetch 52.0% (2469/4750 | pf=2942 skip=266 late=0 unpred=2048)
+  PLD: 1 rounds (0 wide), accept 0.0% (0/3)
+  NVMe LFRU: hit 50.8% (155252/305553), promo 96700, evict 96700 | read 773816.1 MB @ 4.52 GB/s

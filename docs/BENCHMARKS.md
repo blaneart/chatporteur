@@ -6,12 +6,54 @@ Everything here ran on one Mac: an M4 Pro with 48 GB of memory, macOS 27.2.1 and
 6.4.2. Nano ran in memory. Flash streamed its experts from the internal SSD with a 32 GiB
 budget.
 
-These are small tests we wrote ourselves. They're good at catching something that broke.
-They don't replace full benchmarks such as GPQA or SWE-bench, and we haven't run any of
-those. The runs come from builds a few days apart, so trust the scores more than small
-differences in time.
+These are small tests: 100 questions from public benchmarks, and 102 prompts we wrote
+ourselves. They don't replace full benchmarks such as GPQA or SWE-bench, and we haven't run
+any of those. Unless a section says otherwise, the numbers are from 25 December 2026, on the
+code for 0.3.0 with no other apps running.
 
 ## Quality
+
+### Public tests
+
+100 questions from three public tests, the same ones for both models. They reasoned first,
+with the app's default limits: 12,288 tokens to think and 16,384 for the whole reply.
+
+| | Nano | Flash |
+| --- | ---: | ---: |
+| [MMLU-Pro](https://huggingface.co/datasets/TIGER-Lab/MMLU-Pro), knowledge and reasoning | 32/40 | 33/40 |
+| [HumanEval+](https://huggingface.co/datasets/evalplus/humanevalplus), coding | 36/40 | 37/40 |
+| [IFEval](https://huggingface.co/datasets/google/IFEval), following instructions | 19/20 | 19/20 |
+| **All** | **87/100** | **89/100** |
+| Median time per answer | 17 s | 114 s |
+| Whole run | 47 min | 5 h 20 min |
+
+**That's a tie.** The models only disagreed on four questions: Flash got three that Nano
+missed, and Nano got one that Flash missed. Nano gets there about seven times faster, so
+it's the one to start with.
+
+- **The samples are small.** With 40 questions, 32 right could mean anything from 65% to 90%
+  on the full test. Don't compare these scores with a leaderboard.
+- **The test may be too easy to separate them.** Ten questions beat both models, and at least
+  two of those are faulty: one gives a wrong example, and one has an answer key we can't
+  reproduce. We haven't tried harder work, where a bigger model usually helps more.
+- **Nobody picked the questions.** A fixed shuffle chose them before either model ran.
+- Other apps were open during this run, so the times are rough. The scores don't depend on
+  that.
+
+All the [replies](../benchmarks/results/final/public/) are saved.
+
+### Our own prompts
+
+We rerun these 102 prompts to catch something that broke. Nano still passes
+**81** of them, and Flash went from 74 to **76**:
+
+| | Short | Extra short | Long | All |
+| --- | ---: | ---: | ---: | ---: |
+| Nano | 36/50 | 34/40 | 11/12 | **81/102** |
+| Flash | 33/50 | 35/40 | 8/12 | **76/102** |
+
+The new replies are in [final](../benchmarks/results/final/). The next sections are from
+earlier builds, which also ran Flash Turbo, so their numbers differ a little.
 
 ### Short answers
 
@@ -128,25 +170,51 @@ didn't change the result of any of the 102 prompts.
 
 ### Writing
 
-Tokens per second on one 31-token prompt, writing 128 tokens. Median of three runs, not
-counting the time to read the prompt:
+Tokens per second on one 31-token prompt, writing 128 tokens. Median of five runs after a
+warm-up, not counting the time to read the prompt:
 
 | | Nano | Flash |
 | --- | ---: | ---: |
-| One token at a time | 37.2 | 7.0 |
-| With speculative decoding (default) | **55.7** | **9.5** |
-| Same, first run after loading | | 6.7 |
+| One token at a time | 38.1 | 7.5 |
+| With speculative decoding (default) | **53.8** | **9.6** |
 
-Flash Turbo reached 9.6 tokens/s, and 7.0 on the first run. The full output is in
-[decode.txt](../benchmarks/results/decode.txt) and
-[decode-turbo.txt](../benchmarks/results/decode-turbo.txt).
+The gain depends on how predictable the text is. Over the 100 public questions, Nano averaged
+58 tokens/s and Flash 8.7. The full output is in
+[speed.txt](../benchmarks/results/final/speed.txt).
+
+### Time to answer
+
+Median over the 50 short prompts, with reasoning off and the model loaded:
+
+| | First text | Finished |
+| --- | ---: | ---: |
+| Nano | 0.21 s | 0.26 s |
+| Flash | 3.08 s | 3.89 s |
+
+### Reading
+
+One 2,269-token prompt, about three pages of text:
+
+| | Time | Tokens per second |
+| --- | ---: | ---: |
+| Nano | **6.3 s** | 358 |
+| Flash | **3 min 8 s** | 12 |
+
+**Flash is slow with long text.** It reads 32 tokens at a time, and each batch needs many
+different experts from the SSD. If you want to paste in a document, use Nano.
+
+### Images and dictation
+
+Nano encodes a 1540×1540 image in about 17 s and a 1000×640 screenshot in 3.1 s. The app starts
+as soon as you attach one. Dictation turned 15.5 s of computer-generated English speech into
+text in 5.5 s, and got one word wrong: our app's name.
 
 Speculative decoding gave the same 128 tokens here, but that isn't guaranteed. In a check of
 ten 192-token Nano replies, nine matched and one split where two tokens were almost tied.
 
 ### Long prompts
 
-Nano, with a 2,847-token prompt and a 64-token reply:
+These are from earlier builds. Nano, with a 2,847-token prompt and a 64-token reply:
 
 | | Reading | Writing |
 | --- | ---: | ---: |
@@ -175,7 +243,8 @@ come faster:
 Each use of an expert counts 2% less with every round. In a simulation of 1,414 reply
 tokens, that read the least from the SSD out of the rates we tried (1%, 2%, 5% and 10%).
 
-The other Flash speeds and read counts on this page were measured before this change.
+The older Flash results under [Quality](#quality) were measured before this change. Rerunning
+the 12 long prompts now takes 437 s instead of 611 s, and reads 1,488 GB instead of 2,417 GB.
 
 ## Run it yourself
 
@@ -205,12 +274,26 @@ Use `--mode flash` or `--mode turbo` for the others. `--validation` and `--trans
 40 extra short prompts, `--reverse` runs a suite backwards, `--seeds 5` samples with five
 seeds, and `--fresh json-01` repeats one prompt in new processes.
 
-**Speed.** This runs three trials one token at a time, then three with speculative decoding:
+**Public tests.** Grading runs code written by the model, in a macOS sandbox without network
+access. You can stop `run` and start it again:
+
+```bash
+uv venv build/public-tests/venv
+uv pip install --python build/public-tests/venv numpy pyarrow nltk langdetect absl-py immutabledict
+build/public-tests/venv/bin/python benchmarks/public.py fetch
+build/public-tests/venv/bin/python benchmarks/public.py check
+build/public-tests/venv/bin/python benchmarks/public.py run --mode nano
+build/public-tests/venv/bin/python benchmarks/public.py score
+```
+
+To grade our saved replies instead, add `--out benchmarks/results/final/public` to `score`.
+
+**Speed.** This runs five trials one token at a time, then five with speculative decoding:
 
 ```bash
 swift/.build/release/chatporteur-swift generate models/nemochonk-nano-oq2e --max-context 16384 \
   --prompt 'Explain how a mixture of experts model chooses which weights to read for each token.' \
-  --effort medium --max-tokens 128 --warmup --repeat 3 --modes baseline,opt
+  --effort medium --max-tokens 128 --warmup --repeat 5 --modes baseline,opt
 ```
 
 For Flash, use its folder and add `--ram-budget 32 --early-boost 1.5`. For Turbo, also add
