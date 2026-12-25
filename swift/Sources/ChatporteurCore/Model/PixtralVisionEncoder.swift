@@ -111,16 +111,26 @@ public final class PixtralVisionEncoder: @unchecked Sendable {
 
     func isCached(_ image: ImageInput) -> Bool { cacheLock.withLock { cache[image.sha256Hex] != nil } }
 
-    /// GPU memory that encoding an image of `tokens` merged tokens takes at most: 0.99 GiB at 1540x1540, where 0.80 GiB was
-    /// measured. It is freed again afterwards.
+    /// GPU memory that encoding an image of `tokens` merged tokens takes at most: every buffer `encode` makes, as if none were
+    /// freed before the end. Debug builds do keep them all; optimized ones free some earlier (at 1540x1540,
+    /// 0.80 of 0.99 GiB). It is freed again afterwards.
     func workingBytes(tokens: Int) -> Int {
         let D = visionConfig.hiddenSize, I = visionConfig.intermediateSize, textD = modelConfig.hiddenSize
         let merge = modelConfig.spatialMergeSize * modelConfig.spatialMergeSize, patches = tokens * merge
-        let patchDim = (visionConfig.patchSize * visionConfig.patchSize * visionConfig.numChannels + 31) / 32 * 32
-        let activations = patches * (5 * D + patchDim + visionConfig.headDim) * 4 + 2 * min(patches, 1024) * I * 4
-        let layers = 2 * (4 * D * D + 3 * D * I) * 2
-        let projector = tokens * (merge * D + D + 2 * textD) * 4 + (merge * D * D + textD * D + textD * textD) * 2
-        return activations + layers + projector
+        let patchDim = visionConfig.patchSize * visionConfig.patchSize * visionConfig.numChannels
+        let paddedPatchDim = (patchDim + 31) / 32 * 32, chunk = min(patches, 1024)
+        let norm = D * 4
+        // RoPE cos and sin, patches; x, norm, Q, K, V; FFN gate and up
+        let activations = [patches * visionConfig.headDim / 2 * 4, patches * visionConfig.headDim / 2 * 4, patches * paddedPatchDim * 4]
+            + Array(repeating: patches * D * 4, count: 5) + [chunk * I * 4, chunk * I * 4]
+        // Patch convolution as stored and padded, ln_pre
+        let embedding = [D * patchDim * 2, D * paddedPatchDim * 2, norm]
+        let slot = Array(repeating: D * D * 2, count: 4) + Array(repeating: D * I * 2, count: 3) + [norm, norm]
+        // Unfolded and merged patches, both linear outputs; their weights and the norm
+        let projector = [tokens * merge * D * 4, tokens * D * 4, tokens * textD * 4, tokens * textD * 4,
+                         merge * D * D * 2, textD * D * 2, textD * textD * 2, norm]
+        let page = MetalContext.pageSize
+        return (activations + embedding + slot + slot + projector).reduce(0) { $0 + ($1 + page - 1) / page * page }
     }
 
     /// Encode a raw image (uses SHA-256 LRU cache when available).
@@ -133,14 +143,21 @@ public final class PixtralVisionEncoder: @unchecked Sendable {
         if let hit = cachedEmbedding(for: image.sha256Hex) { return hit }
         let t0 = DispatchTime.now().uptimeNanoseconds
         let processed = try PixtralImageProcessor.process(image, config: modelConfig)
-        guard let res = try encode(processed: processed, startTimeNs: t0, key: image.sha256Hex, isCancelled: isCancelled) else { return nil }
+        guard let res = try encodeAndFree(processed: processed, startTimeNs: t0, key: image.sha256Hex, isCancelled: isCancelled) else { return nil }
         insertCache(key: image.sha256Hex, value: res)
         return res
     }
 
     /// Encode an already-preprocessed image (also used directly by numerical parity tests).
     public func encode(processed: ProcessedVisionImage) throws -> EncodedVisionImage {
-        try encode(processed: processed, startTimeNs: DispatchTime.now().uptimeNanoseconds, key: nil, isCancelled: { false })!
+        try encodeAndFree(processed: processed, startTimeNs: DispatchTime.now().uptimeNanoseconds, key: nil, isCancelled: { false })!
+    }
+
+    /// `MTLBuffer.contents()` autoreleases its buffer. Without a pool here, up to 150 MB per image would stay allocated until
+    /// the generation thread exits, on top of what the next image needs.
+    private func encodeAndFree(processed: ProcessedVisionImage, startTimeNs t0: UInt64, key: String?,
+                               isCancelled: () -> Bool) throws -> EncodedVisionImage? {
+        try autoreleasepool { try encode(processed: processed, startTimeNs: t0, key: key, isCancelled: isCancelled) }
     }
 
     private func encode(processed: ProcessedVisionImage, startTimeNs t0: UInt64, key: String?,

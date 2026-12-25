@@ -511,19 +511,43 @@ final class VisionTests: XCTestCase {
         }
         let ctx = try MetalContext.shared(), cfg = try MistralModelConfig.load(path: realModelDir)
         let enc = try XCTUnwrap(PixtralVisionEncoder(config: cfg, source: .safetensors(try SafetensorsReader(path: realModelDir)), context: ctx))
-        let before = ctx.device.currentAllocatedSize
         final class Peak: @unchecked Sendable { var bytes = 0, done = false }
-        let peak = Peak(), device = ctx.device
-        let sampler = Thread { while !peak.done { peak.bytes = max(peak.bytes, device.currentAllocatedSize); usleep(500) } }
-        sampler.start()
-        let image = ImageInput(data: makeTestPNG(width: 1540, height: 1540), mimeType: "image/png")
-        let out = try autoreleasepool { try enc.encode(image: image) }
-        peak.done = true
-        let used = peak.bytes - before, estimate = enc.workingBytes(tokens: out.tokenCount)
-        print(String(format: "1540x1540: %.2f s, peak %.3f GiB, estimate %.3f GiB", out.encodeSeconds, Double(used) / 1_073_741_824,
-                     Double(estimate) / 1_073_741_824))
-        XCTAssertLessThanOrEqual(used, estimate)
-        XCTAssertGreaterThan(used, estimate / 2)
+        let device = ctx.device
+        _ = try enc.encode(image: ImageInput(data: makeTestPNG(width: 28, height: 28), mimeType: "image/png"))   // compiles the kernels
+        for (width, height) in [(28, 28), (448, 448), (1000, 640), (1540, 1540)] {
+            let image = ImageInput(data: makeTestPNG(width: width, height: height, seed: 1), mimeType: "image/png")
+            let before = device.currentAllocatedSize, peak = Peak()
+            let sampler = Thread { while !peak.done { peak.bytes = max(peak.bytes, device.currentAllocatedSize); usleep(500) } }
+            sampler.start()
+            defer { peak.done = true }
+            let out = try enc.encode(image: image)
+            let used = peak.bytes - before, left = device.currentAllocatedSize - before, estimate = enc.workingBytes(tokens: out.tokenCount)
+            print(String(format: "%dx%d: %.2f s, peak %.3f GiB, estimate %.3f GiB", width, height, out.encodeSeconds,
+                         Double(used) / 1_073_741_824, Double(estimate) / 1_073_741_824))
+            XCTAssertLessThanOrEqual(used, estimate, "\(width)x\(height)")
+            XCTAssertGreaterThan(used, estimate / 2, "\(width)x\(height)")
+            XCTAssertLessThan(left, 1 << 20, "\(width)x\(height): the engine counts on this memory for the next image")
+        }
+    }
+
+    /// The engine makes room for the largest image only, so each one has to free its buffers before the next.
+    func testEachImageFreesItsBuffers() throws {
+        let ctx = try MetalContext.shared()
+        var cfg = MistralModelConfig.synthetic(pattern: "M-", hidden: 256, vocab: 512, experts: 64, topK: 4)
+        cfg.vision = VisionConfig(hiddenSize: 64, intermediateSize: 128, numHiddenLayers: 2,
+                                  numAttentionHeads: 2, headDim: 32, numChannels: 3, imageSize: 560, patchSize: 14)
+        cfg.visionPreprocess = VisionPreprocessConfig(longestEdge: 560)
+        cfg.spatialMergeSize = 2
+        let store = try SyntheticCheckpoint.build(config: cfg, context: ctx, seed: 7)
+        try SyntheticCheckpoint.addVision(to: store, config: cfg)
+        let enc = try XCTUnwrap(PixtralVisionEncoder(config: cfg, source: .store(store), context: ctx))
+        func encode(_ seed: UInt8) throws {
+            _ = try enc.encode(image: ImageInput(data: makeTestPNG(width: 560, height: 560, seed: seed), mimeType: "image/png"))
+        }
+        try encode(0)
+        let before = ctx.device.currentAllocatedSize
+        for seed in 1...4 { try encode(UInt8(seed)) }
+        XCTAssertLessThan(ctx.device.currentAllocatedSize - before, 1 << 20)
     }
 
     // MARK: - Real Nano Pixtral Numerical Parity vs MLX Reference
