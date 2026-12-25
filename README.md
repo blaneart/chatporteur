@@ -66,7 +66,7 @@ for you, so a fast internal SSD helps a lot. Skip Flash on a 16 GB Mac: its shar
 weights alone take about 11.6 GiB.
 
 Flash is slow. With reasoning on, it can think for minutes before it answers, and it needs
-about three minutes to read three pages of text.
+about a minute to read three pages of text.
 
 Flash needs an [extra download](#use-the-terminal) before it can read images.
 

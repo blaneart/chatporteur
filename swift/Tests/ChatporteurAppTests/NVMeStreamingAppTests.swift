@@ -143,7 +143,8 @@ final class NVMeStreamingAppTests: XCTestCase {
         for k in m.layers.keys { m.layers[k]!.mode = "oqh2" }
         try m.save(directory: dir)
         let nonStreamed = try PackedExperts.nonStreamedBytes(in: tmp + "/model", streamedLayers: m.layerIndices)
-        let headroom = PackedExperts.headroomBytes(forKVCacheBytes: cfg.kvCacheBytes(maxContext: 512, includeMTP: cfg.mtp != nil, maxRows: 32))
+        let headroom = PackedExperts.headroomBytes(forKVCacheBytes: cfg.kvCacheBytes(maxContext: 512, includeMTP: cfg.mtp != nil, maxRows: 32),
+                                                   chunkBytes: cfg.longChunkBytes(rows: EngineOptions().streamedPrefillChunkRows))
         let records = m.layers.values.map(\.recordBytes)
         let minimum = nonStreamed + headroom + PackedExperts.sharedColdSlots(config: cfg) * records.max()! + 16 * records.reduce(0, +)
         for (bytes, fits) in [(minimum, true), (minimum - 1, false)] {

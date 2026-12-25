@@ -658,6 +658,25 @@ final class AdapterManagerTests: XCTestCase {
         _ = try await app.reply(1)
     }
 
+    func testAnAdapterWhoseFolderIsGoneAtLoadHoldsTheQueue() async throws {
+        let downloads = makeDownloads()
+        let adapter = try importAdapter(into: downloads)
+        let app = ScriptedApp(adapters: downloads)
+        defer { app.close() }
+        app.state.selectAdapter(adapter)
+        try FileManager.default.removeItem(at: try XCTUnwrap(downloads.installedURL(for: adapter)))
+
+        app.state.send("hi")   // loads the model
+        try await app.until("the model is loaded") { app.state.loadState.isReady }
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertTrue(app.backend.requests.isEmpty)
+        XCTAssertTrue(app.state.isQueueHeld)
+        XCTAssertTrue(app.state.errorBanner?.contains(adapter.name) == true)
+        app.state.sendQueuedNow()
+        try await app.answer(1, "hello")
+        XCTAssertNil(app.state.selectedConversation?.messages.last?.adapterID, "the base model wrote it")
+    }
+
     func testCancellingWhileTheAdapterLoads() async throws {
         let downloads = makeDownloads()
         let adapter = try importAdapter(into: downloads)

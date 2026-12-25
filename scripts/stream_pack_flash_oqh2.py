@@ -488,6 +488,9 @@ def main() -> None:
                 hf_download_file(args.repo, fname, dest, token=args.token)
                 print(f"  fetched {fname}", flush=True)
             except Exception as e:
+                if fname == "tokenizer.json":  # not in the Flash repository
+                    raise RuntimeError(f"Could not download {fname} from {args.repo}. Copy Nano's into {out_dir} first "
+                                       "(README.md, 'Download the models without the app'), then run this again.") from e
                 if fname in REQUIRED_FILES:
                     raise RuntimeError(f"Could not download {fname}. Run the same command again to continue.") from e
                 print(f"  (optional {fname} skipped: {e})", flush=True)

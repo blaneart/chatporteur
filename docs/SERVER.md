@@ -18,7 +18,9 @@ taken, the app picks one nearby.
 - **Who can use it.** Only programs on your Mac, and they don't need a key. Turn the
   server off when you don't need it.
 - **Adapters.** Clients get the [LoRA adapter](../README.md#use-lora-adapters) you've
-  equipped, at the strength you set. A request can't pick another one.
+  equipped, at the strength you set. A request can't pick another one. If the adapter can't
+  be loaded with the model, waiting requests fail and the app shows why. Later ones get the
+  model without it.
 - **Menu bar.** While the server is on, a tabby sits in the menu bar, and closing the
   window leaves the server running. Choose **Open Chatporteur** there to get the window
   back, or turn off **Show in menu bar** to keep the app in the Dock.
@@ -36,7 +38,8 @@ swift/.build/release/chatporteur-swift serve models/nemochonk-flash-oqh2 \
   --ram-budget 32 --early-boost 1.5 --max-context 16384
 ```
 
-Add `--host` or `--port` to change the address, and press Ctrl-C to stop. `serve`
+Add `--host` or `--port` to change the address, and press Ctrl-C to stop. The server never
+asks for a key, so with `--host 0.0.0.0` anyone on your network can use the model. `serve`
 ignores `--lora`, so use the app if you want an adapter.
 
 ## Send a request
@@ -173,7 +176,8 @@ HTTP 400 with `prompt is too long`.
 ### When something stops early
 
 - **You disconnect.** The request stops. Send the same prompt again and it continues
-  from the part it already read.
+  from the part it already read. Flash reads 1,024 tokens at a time and loses the ones it
+  hadn't finished, up to about 20 seconds of work.
 - **The limit cuts off a tool call.** That call isn't sent, since it may be incomplete.
   Finished calls still are, and the reply ends with `length`, `max_tokens` or
   `incomplete`.

@@ -172,9 +172,9 @@ class RangeStream:
         buf = bytearray()
         retries = 0
         while len(buf) < n:
-            if self.resp is None:
-                self._open()
             try:
+                if self.resp is None:
+                    self._open()
                 need = min(CHUNK_SIZE, n - len(buf))
                 chunk = self.resp.read(need)
                 if not chunk:
@@ -198,9 +198,9 @@ class RangeStream:
         rem = n
         retries = 0
         while rem > 0:
-            if self.resp is None:
-                self._open()
             try:
+                if self.resp is None:
+                    self._open()
                 chunk = self.resp.read(min(CHUNK_SIZE, rem))
                 if not chunk:
                     raise IOError(f"unexpected EOF at byte {self.pos}/{self.abs_end}")

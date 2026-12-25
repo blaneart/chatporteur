@@ -11,6 +11,9 @@ ourselves. They don't replace full benchmarks such as GPQA or SWE-bench, and we 
 any of those. Unless a section says otherwise, the numbers are from 25 December 2026, on the
 code for 0.3.0 with no other apps running.
 
+Flash's saved replies are from just before it began to read prompts in longer chunks. With that
+change, 96 of its replies to our 102 prompts are the same word for word, and the same 76 pass.
+
 ## Quality
 
 ### Public tests
