@@ -1,0 +1,19 @@
+README.md
+  s_309ded97497a52::t_8e53e7ed64f940 28-30,34,61,96-97,205
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "23d6ac2e706d19e4226290f11d09098d245e516d",
+  "prompts": {},
+  "sessions": {
+    "s_309ded97497a52": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "33722a20-1ad7-46c6-a28e-57c6fb43fb51",
+        "model": "unknown"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
