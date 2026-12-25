@@ -1,7 +1,8 @@
 import Foundation
 
 /// Turns the image encoder in Mistral's own Flash checkpoint into the `vision.safetensors` and `vision_config.json` that
-/// the engine reads beside a text-only Flash. The result is byte for byte what scripts/download_flash_vision.py writes.
+/// the engine reads beside a text-only Flash. The result is byte for byte what the script it replaced writes
+/// (scripts/download_flash_vision.py on the `dev` branch).
 ///
 /// The 276 tensors are two stretches of one 18.3 GB file, already in the order they are stored here. No weight changes:
 /// some rows only move.
