@@ -25,7 +25,7 @@ the rest from your SSD when they're needed.
 **Not sure which model to pick? Start with Nano.** It fits in memory and it's fast.
 Flash is there if you want to see how far a laptop can go.
 
-![Flash explaining how it fits on a 48 GB Mac, alongside the live expert cache and Metal memory counters](docs/assets/app.png)
+![Nano comparing baking soda and baking powder in a table, next to its speed and memory use](docs/assets/app.png)
 
 ## Try it
 
