@@ -13,9 +13,10 @@ public struct GenerationOptions: Sendable {
     public var repetitionPenalty: Float = 1.0
     /// Number of most recent tokens (prompt tail + generated) checked by `repetitionPenalty`.
     public var repetitionWindow: Int = 256
-    /// Automatic verbatim-cycle loop breaker: detects runaway tail cycles and runs a penalized escape step
-    /// (or closes `[/THINK]` if trapped inside reasoning). Changes the output once it fires, so `LoopDetector` only
-    /// flags long runs: ordinary repetition (tables, zero matrices, identical records) must pass untouched.
+    /// Automatic loop breaker. A verbatim cycle at the tail (`LoopDetector`) gets a penalized escape step, or closes
+    /// `[/THINK]` if it keeps coming back inside reasoning. Reasoning that goes round the same few drafts in changing
+    /// order (`ReasoningLoopDetector`) is closed right away. Both change the output once they fire, so they only flag
+    /// long runs: ordinary repetition (tables, zero matrices, identical records) must pass untouched.
     public var loopBreaker: Bool = true
     /// Close `[/THINK]` once the reply has this many tokens, which leaves the rest of `maxTokens` for the answer.
     public var reasoningLimit: Int? = nil
@@ -267,7 +268,7 @@ public struct TelemetrySnapshot: Sendable, Equatable {
     public var fastMoEActive = false
     public var draftHeadChecks = 0
     public var draftHeadMismatches = 0
-    /// Number of times the automatic verbatim-cycle loop breaker intervened during decode.
+    /// Number of times the automatic loop breaker intervened during decode.
     public var loopBreaks = 0
     public var expertCache: CacheMetrics? = nil
     public var streamedBytes = 0
@@ -383,6 +384,73 @@ public enum LoopDetector {
             }
         }
         return nil
+    }
+}
+
+/// Finds reasoning that keeps writing the same few drafts with changing words between them ("No. I'll write: ...").
+/// Such a loop is never an exact cycle, so `LoopDetector` misses it.
+///
+/// It is one when most of the last `window` tokens belong to phrases that occur there at least `minCopies` times.
+/// Rows of a table or matrix don't count as phrases, because they are made of very few different tokens. Numbered
+/// records do, but the numbers between them show that the text is getting somewhere.
+public enum ReasoningLoopDetector {
+    public static let window = 1024
+    public static let phraseLength = 16
+    public static let minCopies = 6
+    /// Share of `window` that repeated phrases must cover. In the loop this was built for they cover 0.68 to 0.93, in
+    /// the saved benchmark replies at most 0.18.
+    public static let minCoverage = 0.6
+    /// Different tokens a phrase needs.
+    public static let minDistinct = 8
+    /// The reply is checked each time its length is a multiple of this, so that the result doesn't depend on how many
+    /// drafted tokens a round accepts.
+    public static let stride = 64
+
+    /// Whether the end of `reasoning` is such a loop. `isNumber` tells if a token contains a digit.
+    public static func detect(_ reasoning: some RandomAccessCollection<Int>, isNumber: (Int) -> Bool) -> Bool {
+        guard reasoning.count >= window else { return false }
+        let tokens = Array(reasoning.suffix(window))
+        let covered = repeated(tokens)
+        guard Double(covered.count { $0 }) >= minCoverage * Double(window) else { return false }
+        // The text between the repeated phrases
+        var gaps = 0, numbered = 0, i = 0
+        while i < window {
+            guard !covered[i] else { i += 1; continue }
+            var hasNumber = false
+            while i < window && !covered[i] {
+                hasNumber = hasNumber || isNumber(tokens[i])
+                i += 1
+            }
+            gaps += 1
+            if hasNumber { numbered += 1 }
+        }
+        return numbered * 2 <= gaps
+    }
+
+    /// Share of the last `window` tokens that repeated phrases cover.
+    static func coverage(_ reasoning: some RandomAccessCollection<Int>) -> Double {
+        let tokens = Array(reasoning.suffix(window))
+        return tokens.isEmpty ? 0 : Double(repeated(tokens).count { $0 }) / Double(tokens.count)
+    }
+
+    /// Marks the tokens that belong to a phrase with `minCopies` copies in `tokens`.
+    private static func repeated(_ tokens: [Int]) -> [Bool] {
+        var covered = [Bool](repeating: false, count: tokens.count)
+        guard tokens.count >= phraseLength else { return covered }
+        var lastSeen: [Int: Int] = [:]
+        let previous = tokens.indices.map { lastSeen.updateValue($0, forKey: tokens[$0]) ?? -1 }
+        var starts: [ArraySlice<Int>: [Int]] = [:]
+        for i in 0...(tokens.count - phraseLength) {
+            let phrase = i..<(i + phraseLength)
+            guard phrase.count(where: { previous[$0] < i }) >= minDistinct else { continue }
+            starts[tokens[phrase], default: []].append(i)
+        }
+        for copies in starts.values where copies.count >= minCopies {
+            for i in copies {
+                for j in i..<(i + phraseLength) { covered[j] = true }
+            }
+        }
+        return covered
     }
 }
 
