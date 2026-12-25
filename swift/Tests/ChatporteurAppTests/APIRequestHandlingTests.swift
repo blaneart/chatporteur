@@ -94,6 +94,27 @@ final class APIRequestHandlingTests: XCTestCase {
         XCTAssertEqual(run([], ["a", "b"]).text, ["a", "b"])
     }
 
+    func testStreamedUsageFollowsStreamOptions() async throws {
+        func chunks(_ extra: [String: Any]) async throws -> [[String: Any]] {
+            let text = try await post(chatPath, body("hi", extra.merging(["stream": true]) { $1 })).text
+            XCTAssertTrue(text.hasSuffix("data: [DONE]\n\n"))
+            return try text.components(separatedBy: "\n\n").filter { $0.hasPrefix("data: {") }.map {
+                try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.dropFirst(6).utf8)) as? [String: Any])
+            }
+        }
+        let asked = try await chunks(["stream_options": ["include_usage": true]])
+        let last = try XCTUnwrap(asked.last)
+        XCTAssertEqual((last["choices"] as? [Any])?.count, 0)
+        XCTAssertGreaterThan(try XCTUnwrap((last["usage"] as? [String: Any])?["completion_tokens"] as? Int), 0)
+        XCTAssertTrue(asked.dropLast().allSatisfy { $0["usage"] is NSNull && ($0["choices"] as? [Any])?.count == 1 })
+        XCTAssertNotNil(asked.dropLast().last?["timings"])
+
+        let plain = try await chunks([:])
+        XCTAssertTrue(plain.allSatisfy { ($0["choices"] as? [Any])?.count == 1 })
+        XCTAssertNotNil(plain.last?["usage"] as? [String: Any])
+        XCTAssertTrue(plain.dropLast().allSatisfy { $0["usage"] == nil })
+    }
+
     func testStopSequencesEndTheReply() async throws {
         let full = try await post(chatPath, body())
         let message = (full.json["choices"] as? [[String: Any]])?.first?["message"] as? [String: Any]

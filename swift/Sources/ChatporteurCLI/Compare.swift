@@ -460,6 +460,31 @@ private struct ReferenceFile {
 
 // MARK: - Running the engine
 
+/// The options in `o` that change predictions, as far as they differ from the defaults. Results made with different ones
+/// must not end up in one folder.
+func approximations(_ o: GenerationOptions, ramBudgetGB: Double?) -> [String] {
+    let normal = GenerationOptions()
+    var out: [String] = []
+    if o.fastHalfMath { out.append("--half-math") }
+    if !o.fastMoEKernel { out.append("--no-fast-moe") }
+    func add<T: Equatable>(_ flag: String, _ option: KeyPath<GenerationOptions, T>) {
+        if o[keyPath: option] != normal[keyPath: option] { out.append("\(flag) \(o[keyPath: option])") }
+    }
+    add("--router-top-p", \.routerTopP)
+    add("--router-min-k", \.routerMinK)
+    add("--router-max-k", \.routerMaxK)
+    add("--prompt-expert-floor", \.promptExpertFloor)
+    add("--cache-bias", \.expertCacheBias)
+    add("--cache-exact-j", \.expertCacheExactTopJ)
+    add("--block-bias", \.expertBlockBias)
+    add("--block-exact-j", \.expertBlockExactJ)
+    add("--shadow-shared", \.denseShadowSharedBits)
+    add("--shadow-gdp", \.denseShadowGDPBits)
+    // These prefer experts that are in memory, and the budget decides how many are.
+    if let ramBudgetGB, o.expertCacheBias != 0 || o.promptExpertFloor > 0 { out.append("--ram-budget \(ramBudgetGB)") }
+    return out
+}
+
 private struct Scorer {
     /// Full logits held in memory at once (1 MiB per position).
     static let block = 512
@@ -491,7 +516,7 @@ private struct Scorer {
         let evalRows = flagValue(args, "--eval-rows").flatMap(Int.init) ?? promptRows
         o.mtpDepthOverride = max(1, evalRows) - 1
         options = o
-        let extra = ["--half-math", "--no-fast-moe"].filter(args.contains)
+        let extra = approximations(o, ramBudgetGB: eo.packedExpertsDirectory == nil ? nil : eo.ramBudgetGB)
             + [engine.usesFP8Cache ? "FP8 cache" : "FP32 cache"]
         settings = ([engine.streamedLayerCount > 0 ? "experts streamed" : "in memory",
                      "asked for \(promptRows) prompt rows and \(evalRows) scored rows"] + extra).joined(separator: ", ")
@@ -715,6 +740,14 @@ private func selfCheck() throws {
                            doc("b1", in: "b", [(1, 0, 0, true)]), doc("b2", in: "b", [(1, 0, 0, true)])])
     check("differences between categories don't widen the interval", strata.high!.kl - strata.low!.kl, 0)
 
+    check("default options are not listed", Double(approximations(GenerationOptions(), ramBudgetGB: 32).count), 0)
+    var routed = GenerationOptions()
+    routed.routerTopP = 0.5
+    check("routing is listed", approximations(routed, ramBudgetGB: 32) == ["--router-top-p 0.5"] ? 1 : 0, 1)
+    routed.expertCacheBias = 0.25
+    check("and so is the budget once it matters", approximations(routed, ramBudgetGB: 32)
+        == ["--router-top-p 0.5", "--cache-bias 0.25", "--ram-budget 32.0"] ? 1 : 0, 1)
+
     // <s> [INST] u [/INST] a a </s> [INST] u [/INST] call </s>, two tool results r r in a row, a </s>
     let chat = [1, 3, 50, 4, 60, 61, 2, 3, 51, 4, 62, 2, 7, 70, 70, 8, 7, 71, 71, 8, 63, 2]
     check("only the model's own tokens are scored",
@@ -746,7 +779,10 @@ func compareCommand(_ command: String, _ args: [String]) throws {
     if let out = flagValue(args, "--report") {
         guard let ref = flagValue(args, "--ref") else { fail("--report needs --ref DIR") }
         let data = try Data(contentsOf: URL(fileURLWithPath: ref).appendingPathComponent("manifest.json"))
-        return try report(nil, in: URL(fileURLWithPath: out, isDirectory: true), reference: JSONDecoder().decode(Manifest.self, from: data))
+        let results = URL(fileURLWithPath: out, isDirectory: true)
+        let made = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: results.appendingPathComponent("manifest.json")))
+        guard made.referenceHash == hex(SHA256.hash(data: data)) else { fail("the results in \(out) were not compared with \(ref)") }
+        return try report(nil, in: results, reference: JSONDecoder().decode(Manifest.self, from: data))
     }
     guard let dir = args.first, !dir.hasPrefix("--") else { print("usage:\n" + compareUsage); exit(2) }
     if command == "record" { try record(dir, args) } else { try compare(dir, args) }

@@ -49,3 +49,25 @@ def test_flash_download_pins_revision_and_preserves_cache(tmp_path, monkeypatch)
     monkeypatch.setitem(sys.modules, "huggingface_hub", SimpleNamespace(hf_hub_download=download))
     assert pack.hf_download_file(pack.REPO_ID, dest.name, dest) == dest
     assert (cache / "other").read_bytes() == b"keep"
+
+
+@pytest.mark.parametrize("missing", ["config.json", "tokenizer.json"])
+def test_flash_stops_without_a_required_file(tmp_path, monkeypatch, missing):
+    fetched = []
+
+    def download(repo, name, dest, token=None):
+        fetched.append(name)
+        if name == missing:
+            raise OSError("offline")
+        dest.write_text("{}")
+        return dest
+
+    monkeypatch.setattr(pack, "hf_download_file", download)
+    monkeypatch.setattr(pack.shutil, "disk_usage", lambda _: SimpleNamespace(free=200 * 1024**3))
+    for name in ("HF_XET_CACHE", "HF_XET_HIGH_PERFORMANCE", "HF_HUB_CACHE", "HF_HUB_DISABLE_PROGRESS_BARS"):
+        monkeypatch.setenv(name, "")  # main() sets these; this puts them back afterwards
+    monkeypatch.setattr(sys, "argv", ["pack", "--out", str(tmp_path)])
+    with pytest.raises(RuntimeError, match=missing):
+        pack.main()
+    assert fetched[-1] == missing, "no weights are downloaded"
+    assert (tmp_path / ".hf_staging" / "source.json").exists(), "the same command can continue"

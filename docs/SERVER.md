@@ -64,6 +64,9 @@ curl -N "$base/v1/chat/completions" \
   }'
 ```
 
+The chunk that ends the reply also carries `usage`. With `"stream_options": {"include_usage": true}`,
+`usage` comes in a chunk of its own after that one, as in OpenAI's API.
+
 **Anthropic Messages**
 
 ```bash

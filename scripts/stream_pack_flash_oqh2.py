@@ -43,6 +43,7 @@ CONFIG_FILES = [
     "generation_config.json",
     "special_tokens_map.json",
 ]
+REQUIRED_FILES = {"config.json", "tokenizer.json"}  # the engine can't load the checkpoint without them
 
 DTYPE_NBYTES = {
     "BOOL": 1, "U8": 1, "I8": 1,
@@ -487,6 +488,8 @@ def main() -> None:
                 hf_download_file(args.repo, fname, dest, token=args.token)
                 print(f"  fetched {fname}", flush=True)
             except Exception as e:
+                if fname in REQUIRED_FILES:
+                    raise RuntimeError(f"Could not download {fname}. Run the same command again to continue.") from e
                 print(f"  (optional {fname} skipped: {e})", flush=True)
 
     # 2. Fetch HF index.json (saved to stage_dir, NOT out_dir until final clean index is built)

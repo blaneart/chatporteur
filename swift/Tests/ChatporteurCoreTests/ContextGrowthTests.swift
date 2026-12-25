@@ -61,6 +61,20 @@ final class ContextGrowthTests: XCTestCase {
         XCTAssertEqual(small.contextCapacity, 896, "700 + margin, rounded up to 128")
     }
 
+    /// Up to 256 rows are written at once here, more than the margin a single step reserves.
+    func testLongBlocksFromAnyPositionGrowTheCaches() throws {
+        let small = try makeEngine(step: 128), full = try makeEngine(step: 1024)
+        let p = prompt(12, 400)
+        for e in [small, full] { _ = try e.forwardArgmax(Array(p[..<100])) }
+        XCTAssertEqual(try small.forwardArgmax(Array(p[100...])), try full.forwardArgmax(Array(p[100...])))
+
+        let fresh = try makeEngine(step: 128)
+        var o = GenerationOptions()
+        o.mtpDepthOverride = 255   // score 256 rows at a time
+        XCTAssertEqual(try fresh.evalLogits(tokens: p, evalStart: 100, options: o),
+                       try full.evalLogits(tokens: p, evalStart: 100, options: o))
+    }
+
     func testShortChatGivesMemoryBackAndLongChatResumesExactly() throws {
         let e = try makeEngine(step: 128), cold = try makeEngine(step: 1024)
         let long = prompt(3, 600)

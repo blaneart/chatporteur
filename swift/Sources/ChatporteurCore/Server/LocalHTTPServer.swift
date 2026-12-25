@@ -794,9 +794,14 @@ public final class LocalHTTPServer: @unchecked Sendable {
         var content = "", reasoning = ""
         var calls: [ToolCall] = []
         var stop = StopSequenceFilter(req.stopSequences)
+        func send(_ chunk: [String: Any]) {
+            var chunk = chunk
+            if req.streamsUsage && chunk["usage"] == nil { chunk["usage"] = NSNull() }   // as OpenAI does until the last chunk
+            c.write(OpenAIAPI.sse(chunk))
+        }
         if req.stream {
             c.startEventStream()
-            c.write(OpenAIAPI.sse(OpenAIAPI.chunk(id: id, model: model, created: created, role: true)))
+            send(OpenAIAPI.chunk(id: id, model: model, created: created, role: true))
             c.startPings(OpenAIAPI.ping, every: config.pingInterval)
         }
         do {
@@ -805,14 +810,14 @@ public final class LocalHTTPServer: @unchecked Sendable {
                                               isCancelled: { stop.matched != nil || c.clientGone() }) { event in
                 for ev in stop.filter(event) { switch ev {
                 case .reasoning(let s):
-                    if req.stream { c.write(OpenAIAPI.sse(OpenAIAPI.chunk(id: id, model: model, created: created, reasoning: s))) }
+                    if req.stream { send(OpenAIAPI.chunk(id: id, model: model, created: created, reasoning: s)) }
                     else { reasoning += s }
                 case .content(let s):
-                    if req.stream { c.write(OpenAIAPI.sse(OpenAIAPI.chunk(id: id, model: model, created: created, content: s))) }
+                    if req.stream { send(OpenAIAPI.chunk(id: id, model: model, created: created, content: s)) }
                     else { content += s }
                 case .toolCall(let tc):
                     if req.stream {
-                        c.write(OpenAIAPI.sse(OpenAIAPI.chunk(id: id, model: model, created: created, toolCall: (calls.count, tc))))
+                        send(OpenAIAPI.chunk(id: id, model: model, created: created, toolCall: (calls.count, tc)))
                     }
                     calls.append(tc)
                 case .finished(let f, _): finish = f
@@ -826,9 +831,10 @@ public final class LocalHTTPServer: @unchecked Sendable {
             let reason = OpenAIAPI.finishReason(stop.matched != nil ? .eos : finish)
             if req.stream {
                 var last = OpenAIAPI.chunk(id: id, model: model, created: created, finishReason: reason)
-                last["usage"] = OpenAIAPI.usage(t)
+                if !req.streamsUsage { last["usage"] = OpenAIAPI.usage(t) }
                 last["timings"] = OpenAIAPI.timings(t)
-                c.write(OpenAIAPI.sse(last))
+                send(last)
+                if req.streamsUsage { send(OpenAIAPI.usageChunk(id: id, model: model, created: created, telemetry: t)) }
                 c.write(OpenAIAPI.done)
             } else {
                 c.respond(200, json: OpenAIAPI.completion(id: id, model: model, created: created, content: content, reasoning: reasoning,

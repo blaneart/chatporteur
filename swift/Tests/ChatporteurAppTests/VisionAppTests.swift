@@ -204,6 +204,31 @@ final class VisionAppTests: XCTestCase {
     }
 
     @MainActor
+    func testAMessageWhoseImageCannotBeSavedReturnsToTheComposer() async throws {
+        let app = ScriptedApp(supportsVision: true)
+        defer { app.close() }
+        try await app.load()
+        let s = app.state
+        let folder = s.store.attachmentsDirectory
+        try Data().write(to: folder)   // a file where the folder should be
+        s.composerText = "look"
+        XCTAssertTrue(s.addPendingImage(data: makeAppTestPNG(width: 48, height: 32), mimeType: "image/png", displayName: "a.png"))
+        s.sendComposer()
+        XCTAssertEqual(s.composerText, "look")
+        XCTAssertEqual(s.pendingAttachments.map(\.displayName), ["a.png"])
+        XCTAssertNotNil(s.errorBanner)
+        XCTAssertEqual(s.selectedConversation?.messages.count, 0)
+        XCTAssertTrue(s.queuedMessages.isEmpty)
+
+        try FileManager.default.removeItem(at: folder)
+        s.sendComposer()
+        _ = try await app.reply(1)
+        XCTAssertEqual(s.composerText, "")
+        XCTAssertTrue(s.pendingAttachments.isEmpty)
+        XCTAssertEqual(s.selectedConversation?.messages.first?.attachments.count, 1)
+    }
+
+    @MainActor
     func testImageChatContinuesOnTextOnlyModel() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("app_vision_\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: dir) }

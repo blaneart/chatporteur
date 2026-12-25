@@ -540,7 +540,8 @@ public final class AppState {
     /// The next one goes out when a reply ends or is stopped. After an error the queue is held, since the next message
     /// would probably fail too. Without a model it waits until one is loaded. Deleting a chat deletes its messages.
     public private(set) var queuedMessages: [QueuedMessage] = []
-    /// The last reply failed. The queue goes on with `sendQueuedNow()`, the next message or a newly loaded model.
+    /// The last reply failed, or the adapter the messages were meant for could not be loaded. The queue goes on with
+    /// `sendQueuedNow()`, the next message or a newly loaded model.
     public private(set) var isQueueHeld = false
     /// Set while the model reads the prompt of the running reply.
     public private(set) var promptProgress: PromptProgress?
@@ -1174,11 +1175,15 @@ public final class AppState {
     }
 
     public func delete(_ id: UUID) {
+        // A chat whose file is still there would come back at the next launch.
+        do { try store.delete(id: id) } catch {
+            errorBanner = "Could not delete the chat: \(error.localizedDescription)"
+            return
+        }
         if pendingDictationSend?.draft.conversationID == id { dictation.cancel() }
         queuedMessages.removeAll { $0.conversationID == id }
         if id == generatingConversationID { stop() }
         preparation.cancel(in: id)
-        try? store.delete(id: id)
         conversations.removeAll { $0.id == id }
         if selectedConversationID == id { selectedConversationID = conversations.first?.id }
         deleteSavedSessions(of: id)
@@ -1222,7 +1227,16 @@ public final class AppState {
         activeTab = .chat
         composerText = ""
         pendingAttachments = []
-        send(text, attachments: attachments)
+        if !send(text, attachments: attachments, in: selectedConversation?.id ?? newConversation()) {
+            returnToComposer(text, attachments)
+            prepareAttachedImages()
+        }
+    }
+
+    /// Give a message that could not be sent back to the user, before anything written since.
+    private func returnToComposer(_ text: String, _ attachments: [PendingImageAttachment]) {
+        composerText = composerText.isEmpty ? text : text + "\n" + composerText
+        pendingAttachments = attachments + pendingAttachments
     }
 
     // MARK: Dictation
@@ -1293,7 +1307,7 @@ public final class AppState {
             if acceptsMessages, index(of: draft.conversationID) != nil {
                 if composerText == draft.text { composerText = "" }
                 pendingAttachments.removeAll { item in draft.attachments.contains { $0.id == item.id } }
-                send(text, attachments: draft.attachments, in: draft.conversationID)
+                if !send(text, attachments: draft.attachments, in: draft.conversationID) { returnToComposer(text, draft.attachments) }
             } else if composerText == draft.text {
                 composerText += suffix
             }
@@ -1318,21 +1332,23 @@ public final class AppState {
         send(text, attachments: attachments, reasoning: reasoning, in: id)
     }
 
-    private func send(_ text: String, attachments: [PendingImageAttachment], reasoning: ReasoningOverride? = nil, in id: UUID) {
+    /// False if the message was neither sent nor queued, with the reason in the error banner.
+    @discardableResult
+    private func send(_ text: String, attachments: [PendingImageAttachment], reasoning: ReasoningOverride? = nil, in id: UUID) -> Bool {
         let message = QueuedMessage(conversationID: id, text: text, attachments: attachments, reasoning: reasoning)
         guard loadState.isReady else {
             queuedMessages.append(message)
             if !loadState.isLoading { load() }   // sends the queue once the model is ready
-            return
+            return true
         }
         // Messages of one chat stay in the order they were written, also after an error held the queue.
         if isGenerating || isApplyingAdapter || !queuedMessages(in: id).isEmpty {
             queuedMessages.append(message)
             sendQueuedNow(in: id)
-        } else {
-            isQueueHeld = false
-            deliver(message)
+            return true
         }
+        isQueueHeld = false
+        return deliver(message)
     }
 
     public func cancelQueued(_ id: UUID) { queuedMessages.removeAll { $0.id == id } }
@@ -1350,9 +1366,8 @@ public final class AppState {
     }
 
     /// Add a message to its chat and start the reply. False if it can't be sent, with the reason in the error banner.
-    @discardableResult
     private func deliver(_ message: QueuedMessage) -> Bool {
-        guard !isGenerating, let backend, loadState.isReady else { return false }
+        guard !isGenerating, let backend, loadState.isReady, var i = index(of: message.conversationID) else { return false }
         let attachments = message.attachments
         if !attachments.isEmpty && loadState.info?.supportsVision != true {
             errorBanner = "The loaded model does not support image inputs. Switch to Nano for vision."
@@ -1365,11 +1380,12 @@ public final class AppState {
                                                       mimeType: a.input.mimeType ?? ImageInput.mimeType(forImageData: a.input.data),
                                                       width: a.width, height: a.height, displayName: a.displayName))
             } catch {
+                // No chat refers to the images already saved.
+                for image in saved { try? FileManager.default.removeItem(at: store.attachmentURL(for: image)) }
                 errorBanner = "Could not save attached image: \(error.localizedDescription)"
                 return false
             }
         }
-        guard var i = index(of: message.conversationID) else { return false }
         conversations[i].append(ChatMessage(role: .user, content: message.text, attachments: saved))
         i = bumpToTop(i)
         startAssistantTurn(in: i, backend: backend, reasoning: message.reasoning)
@@ -1807,19 +1823,18 @@ public final class AppState {
                 let info = try await b.load(cfg)
                 // Finish actor hops before publishing readiness and starting the shared API.
                 let engine = await b.loadedEngine()
-                guard self.backend === b else { await b.unload(); return }
-                if Task.isCancelled {
-                    self.backend = nil
-                    self.finishCancelledLoad()
-                    await b.unload()
-                    return
-                }
+                guard await self.continuesLoad(of: b) else { return }
                 self.attachedEngine = engine
                 self.adapterWasUpdated = false
+                var adapterFailed = false
                 if let adapter = self.activeAdapter, let url = self.adapters.installedURL(for: adapter) {
                     do {
-                        self.activeLoRASummary = try await b.applyLoRA(path: url.path, scale: Float(self.adapterScale))
+                        let summary = try await b.applyLoRA(path: url.path, scale: Float(self.adapterScale))
+                        guard await self.continuesLoad(of: b) else { return }
+                        self.activeLoRASummary = summary
                     } catch {
+                        guard await self.continuesLoad(of: b) else { return }
+                        adapterFailed = true
                         self.selectedAdapterID = nil
                         self.activeLoRASummary = nil
                         self.persist()
@@ -1841,7 +1856,11 @@ public final class AppState {
                 self.refreshDiskSessionCacheUsage()
                 self.syncAPIServer()
                 self.applyUpdatedAdapter()   // if it was updated while the model read the old files
-                self.sendQueuedNow()
+                if adapterFailed {
+                    self.isQueueHeld = !self.queuedMessages.isEmpty   // they were meant for the adapter
+                } else {
+                    self.sendQueuedNow()
+                }
                 self.prepareAttachedImages()
             } catch {
                 guard self.backend === b else { await b.unload(); return }
@@ -1870,6 +1889,17 @@ public final class AppState {
             return Set(files.values).allSatisfy { fm.fileExists(atPath: dir.appendingPathComponent($0).path) }
         }
         return ((try? fm.contentsOfDirectory(atPath: path)) ?? []).contains { $0.hasSuffix(".safetensors") }
+    }
+
+    /// Whether `load()` may go on with `b` after a wait. If it was cancelled or replaced meanwhile, `b` is unloaded.
+    private func continuesLoad(of b: any InferenceBackend) async -> Bool {
+        if backend === b {
+            if !Task.isCancelled { return true }
+            backend = nil
+            finishCancelledLoad()
+        }
+        await b.unload()
+        return false
     }
 
     private func finishCancelledLoad() {
