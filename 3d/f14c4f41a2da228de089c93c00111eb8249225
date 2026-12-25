@@ -1,0 +1,45 @@
+README.md
+  s_abd0b958e2b533::t_fbb1a6cb6d8d33 73-74
+docs/SERVER.md
+  s_abd0b958e2b533::t_7286efabc609cc 102
+swift/Sources/Chatporteur/ModelDownloadsView.swift
+  s_abd0b958e2b533::t_c111369691cba7 31,112,154-227,257
+swift/Sources/Chatporteur/RootView.swift
+  s_abd0b958e2b533::t_b5d0a43a7ec57d 28-29,31-36,38
+swift/Sources/ChatporteurAppCore/AppState.swift
+  s_abd0b958e2b533::t_064d95e4d4bb80 347,647,661,668-672,1058,1063-1074,1076,1078,1080,2463
+swift/Sources/ChatporteurAppCore/Downloads/CheckpointCatalog.swift
+  s_abd0b958e2b533::t_d1cec4944b7d2c 12-14,27-48
+swift/Sources/ChatporteurAppCore/Downloads/CheckpointTransfer.swift
+  s_abd0b958e2b533::t_9156fe9f6e4201 53,99,104
+swift/Sources/ChatporteurAppCore/Downloads/FlashVisionDownload.swift
+  s_abd0b958e2b533::t_c36660a1d997ba 1-107
+swift/Sources/ChatporteurAppCore/Downloads/OptionalDownload.swift
+  s_abd0b958e2b533::t_72074cc6ae2fe0 1-60
+swift/Sources/ChatporteurAppCore/Downloads/VoxtralDownload.swift
+  s_abd0b958e2b533::t_ead47c006e86b9 74-76,81,88,94,102,107,113
+swift/Sources/ChatporteurCore/IO/FlashVisionConverter.swift
+  s_abd0b958e2b533::t_697e88abd0c3d2 1-167
+swift/Tests/ChatporteurAppTests/ModelDownloadTests.swift
+  s_abd0b958e2b533::t_82a3f4b0c5028d 2,14-24,56-138
+swift/Tests/ChatporteurAppTests/VisionAppTests.swift
+  s_abd0b958e2b533::t_e95a396b972818 197-198
+swift/Tests/ChatporteurCoreTests/FlashVisionConverterTests.swift
+  s_abd0b958e2b533::t_8f03c3755d459c 1-73
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "3df14c4f41a2da228de089c93c00111eb8249225",
+  "prompts": {},
+  "sessions": {
+    "s_abd0b958e2b533": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f4701458-6e76-4a9e-9e81-2625333cce48",
+        "model": "unknown"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
