@@ -4,10 +4,11 @@ import Foundation
 // OpenCode compatible). OpenAI Responses (Codex) is in `ResponsesAPI.swift`. Pure Foundation JSON, no networking, so
 // every helper is unit-testable.
 
-public struct APIRequestError: Error, CustomStringConvertible, Equatable {
+public struct APIRequestError: Error, LocalizedError, CustomStringConvertible, Equatable {
     public let message: String
     public init(_ message: String) { self.message = message }
     public var description: String { message }
+    public var errorDescription: String? { description }
 }
 
 /// Which tool the reply must call, if any.

@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 import Metal
 
-public enum SafetensorsError: Error, CustomStringConvertible {
+public enum SafetensorsError: Error, LocalizedError, CustomStringConvertible {
     case io(String)
     case badHeader(String)
     case missingTensor(String)
@@ -16,6 +16,8 @@ public enum SafetensorsError: Error, CustomStringConvertible {
         case .dtype(let s): return "dtype: \(s)"
         }
     }
+
+    public var errorDescription: String? { description }
 }
 
 public enum TensorDType: String, Sendable, Codable {

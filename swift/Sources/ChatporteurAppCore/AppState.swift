@@ -386,7 +386,12 @@ public final class AppState {
     // Discrete load-time settings offload the loaded model immediately (it no longer matches them);
     // the RAM-budget slider only marks the model stale so dragging does not thrash load/unload.
     public var modelPath: String = BackendConfiguration.defaultModelPath {
-        didSet { runtimeChanged(oldValue != modelPath, offload: true); packedInputsChanged(oldValue != modelPath) }
+        didSet {
+            runtimeChanged(oldValue != modelPath, offload: true)
+            packedInputsChanged(oldValue != modelPath)
+            // Choosing the same folder again also helps when streaming is off.
+            if !restoring, oldValue != modelPath || !useNVMeStreaming { streamIfFolderNeedsIt() }
+        }
     }
     /// The app chose the downloaded model's folder itself and nothing has loaded it yet, so the setup guide stays.
     public private(set) var awaitsFirstLoad = false { didSet { persist() } }
@@ -1709,7 +1714,18 @@ public final class AppState {
         useNVMeStreaming = needsStreaming(selectedModel)
         guard useNVMeStreaming else { return }
         if selectedModel == .nano { nvmePackScope = .all }
-        ramBudgetGB = max(10, min(selectedModel == .nano ? 24 : 32, gpuSafeBudgetGiB))
+        ramBudgetGB = streamingBudgetGB(upTo: selectedModel == .nano ? 24 : 32)
+    }
+
+    private func streamingBudgetGB(upTo limit: Double) -> Double { max(10, min(limit, gpuSafeBudgetGiB)) }
+
+    /// A folder like Flash's has its experts only in `packed_experts/`, so it can't load without streaming. Give it the
+    /// settings a download gets. Other folders keep the user's settings.
+    private func streamIfFolderNeedsIt() {
+        guard !needsModelFolder, PackedExperts.isOnlyCopyOfExperts(inModel: modelPath) else { return }
+        packedExpertsPath = ""
+        useNVMeStreaming = true
+        ramBudgetGB = streamingBudgetGB(upTo: 32)
     }
 
     public var needsModelFolder: Bool {
@@ -2311,7 +2327,7 @@ public final class AppState {
             case .success: self.packState = .idle
             case .failure(let e):
                 if e is PackCancelled { self.packState = .idle } else {
-                    self.packState = .failed("\(e)")
+                    self.packState = .failed(e.localizedDescription)
                 }
             }
             await self.refreshPackedCacheStatus().value

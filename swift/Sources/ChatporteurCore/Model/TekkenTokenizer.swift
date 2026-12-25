@@ -1,8 +1,9 @@
 import Foundation
 
-public enum TokenizerError: Error, CustomStringConvertible {
+public enum TokenizerError: Error, LocalizedError, CustomStringConvertible {
     case load(String)
     public var description: String { switch self { case .load(let s): return "tokenizer: \(s)" } }
+    public var errorDescription: String? { description }
 }
 
 /// Mistral 5 documents `low`, `high` (the default) and `max`.

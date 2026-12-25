@@ -24,6 +24,15 @@ extension PackedExperts {
         }
     }
 
+    /// The model folder's own `packed_experts/` has experts that its safetensors files lack, so the model only runs when
+    /// it streams them. Reads headers, no weights.
+    public static func isOnlyCopyOfExperts(inModel modelDirectory: String) -> Bool {
+        let directory = (modelDirectory as NSString).appendingPathComponent("packed_experts")
+        guard hasPack(in: directory), let manifest = try? PackedManifest.load(directory: directory),
+              let reader = try? SafetensorsReader(path: modelDirectory) else { return false }
+        return !Set(manifest.layerIndices).isSubset(of: moeLayerIndices(reader: reader))
+    }
+
     private final class PackPresence: @unchecked Sendable {
         static let shared = PackPresence()
         private let lock = NSLock()
