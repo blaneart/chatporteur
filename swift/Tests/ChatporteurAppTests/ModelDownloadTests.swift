@@ -131,7 +131,7 @@ final class ModelDownloadTests: XCTestCase {
         let folder = URL(fileURLWithPath: path)
         try Data("{}".utf8).write(to: folder.appendingPathComponent("config.json"))
         try await FlashVisionInstaller(folder: folder).install { _ in }
-        // What scripts/download_flash_vision.py writes.
+        // What scripts/download_flash_vision.py on the `dev` branch writes.
         XCTAssertEqual(try CheckpointTransfer.digest(folder.appendingPathComponent("vision.safetensors")),
                        "d3f1fd1f651fbeba8187b14d27a648fe658197a32d2abe342bb8cc54e33f0b45")
     }

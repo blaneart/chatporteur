@@ -51,7 +51,7 @@ public enum FlashShardPacker {
         }
     }
 
-    /// Match stream_pack_flash_oqh2.py. For layers with at least 10% dead W1
+    /// Match stream_pack_flash_oqh2.py on the `dev` branch. For layers with at least 10% dead W1
     /// rows, store only the live rows plus their original UInt16 row numbers.
     private static func write(layer: Int, sources: [PackedExpertsWriter.Source], to packed: URL) throws -> PackedLayer {
         let w1 = sources[0], scale = sources[1], w2 = sources[2], secondScale = sources[3]

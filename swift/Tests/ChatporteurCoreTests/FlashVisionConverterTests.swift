@@ -60,7 +60,7 @@ final class FlashVisionConverterTests: XCTestCase {
         let parts = FlashVisionConverter.Layout().parts
         XCTAssertEqual(parts.map { $0.reduce(0) { $0 + $1.byteCount } }, [33_558_528, 3_360_722_944])
         XCTAssertEqual(parts.flatMap { $0 }.count, 276)
-        // The file made by scripts/download_flash_vision.py, if this Mac has it.
+        // An installed file, if this Mac has one.
         let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("models/nemochonk-flash-oqh2")
         guard let file = try? FileHandle(forReadingFrom: folder.appendingPathComponent("vision.safetensors")) else {

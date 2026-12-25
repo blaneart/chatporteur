@@ -156,9 +156,9 @@ check that the number of projections it prints matches what you trained.
 <details>
 <summary>Download the models without the app</summary>
 
-Run these from the repository root with [uv](https://docs.astral.sh/uv/).
-
 **Nano**
+
+Run this from the repository root with [uv](https://docs.astral.sh/uv/):
 
 ```bash
 uvx --from huggingface-hub hf download dsif2012/NemoChonk-Nano-95B-A7B-Preview-oQ2e-mtp \
@@ -167,22 +167,10 @@ uvx --from huggingface-hub hf download dsif2012/NemoChonk-Nano-95B-A7B-Preview-o
 
 **Flash**
 
-Start with a new folder. The first command gets the tokenizer from the Nano
-repository, and the second downloads and packs the weights. If it stops, run the same
-commands again.
-
-```bash
-uvx --from huggingface-hub hf download dsif2012/NemoChonk-Nano-95B-A7B-Preview-oQ2e-mtp tokenizer.json \
-  --revision 580a22731cc70e0076251d57ccf13ba14d648d85 --local-dir models/nemochonk-flash-oqh2
-uv run --no-project --with numpy --with huggingface-hub python scripts/stream_pack_flash_oqh2.py \
-  --out models/nemochonk-flash-oqh2
-```
-
-If you want Flash to read images, add the 3.16 GiB vision weights:
-
-```bash
-python3 scripts/download_flash_vision.py --out models/nemochonk-flash-oqh2
-```
+Flash has to be repacked for this engine while it downloads, and the app does that. If your
+Mac has no screen, check out the `dev` branch and follow
+[its instructions](https://github.com/blaneart/chatporteur/blob/dev/README.md#use-the-terminal),
+which use the older Python scripts.
 
 </details>
 
