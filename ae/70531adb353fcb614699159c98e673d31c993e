@@ -1,0 +1,39 @@
+docs/SERVER.md
+  s_abd0b958e2b533::t_2168438da047e7 6-7,106-126,225
+swift/Sources/ChatporteurAppCore/AppState.swift
+  s_abd0b958e2b533::t_944acba0b87ce2 1287,1321,2070-2079
+swift/Sources/ChatporteurAppCore/Dictation/SpeechHost.swift
+  s_abd0b958e2b533::t_3587390f27066f 11-15,17-18,29-35,39-45,55-58,60-61,64-90,104
+swift/Sources/ChatporteurAppCore/Downloads/VoxtralDownload.swift
+  s_abd0b958e2b533::t_d07ed05021e9ea 81
+swift/Sources/ChatporteurCore/Server/APIProtocol.swift
+  s_abd0b958e2b533::t_02c20efcf3c909 14-24,493,761
+swift/Sources/ChatporteurCore/Server/LocalHTTPServer.swift
+  s_abd0b958e2b533::t_7df4ccdee02a1f 273-277,326-331,356,697-698,700,990-1010
+swift/Sources/ChatporteurCore/Server/TranscriptionAPI.swift
+  s_abd0b958e2b533::t_64b108c26ed1d6 1-82
+swift/Sources/ChatporteurCore/Voxtral/AudioFileReader.swift
+  s_abd0b958e2b533::t_ecd973a63b0894 7-14,29,38-39
+swift/Tests/ChatporteurAppTests/LaunchTests.swift
+  s_abd0b958e2b533::t_45d3eee7c8027f 34
+swift/Tests/ChatporteurAppTests/LocalHTTPServerTests.swift
+  s_abd0b958e2b533::t_91599b69ae788c 480-481,497-502
+swift/Tests/ChatporteurAppTests/TranscriptionAPITests.swift
+  s_abd0b958e2b533::t_b7d13beba2ea87 1-137
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ae70531adb353fcb614699159c98e673d31c993e",
+  "prompts": {},
+  "sessions": {
+    "s_abd0b958e2b533": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f4701458-6e76-4a9e-9e81-2625333cce48",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
