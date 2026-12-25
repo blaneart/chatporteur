@@ -1,4 +1,5 @@
 import ChatporteurCore
+import CryptoKit
 import Foundation
 import XCTest
 @testable import ChatporteurAppCore
@@ -10,6 +11,17 @@ private final class FixtureProtocol: URLProtocol, @unchecked Sendable {
     override func startLoading() {
         let url = request.url!
         if url.lastPathComponent == "stall" { return }
+        if url.lastPathComponent.hasPrefix("large") {
+            // 100 bytes counting up. "large-whole" ignores the range.
+            let bounds = request.value(forHTTPHeaderField: "Range")!.dropFirst("bytes=".count).split(separator: "-").map { Int($0)! }
+            let whole = url.lastPathComponent == "large-whole"
+            let response = HTTPURLResponse(url: url, statusCode: whole ? 200 : 206, httpVersion: nil,
+                                           headerFields: whole ? nil : ["Content-Range": "bytes \(bounds[0])-\(bounds[1])/100"])!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(whole ? 0...99 : UInt8(bounds[0])...UInt8(bounds[1])))
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
         let partial = request.value(forHTTPHeaderField: "Range") == "bytes=3-" && url.lastPathComponent != "full"
         let range = url.lastPathComponent == "invalid" ? "bytes 2-5/6" : "bytes 3-5/6"
         let response = HTTPURLResponse(url: url, statusCode: partial ? 206 : 200, httpVersion: nil,
@@ -39,6 +51,89 @@ final class ModelDownloadTests: XCTestCase {
             try await CheckpointTransfer.fetch(.init(.nano, name, 6, digest), to: target, configuration: config) { _ in }
             XCTAssertEqual(try Data(contentsOf: target), Data("abcdef".utf8))
         }
+    }
+
+    func testAPartOfALargerFileIsFetchedAndResumed() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [FixtureProtocol.self]
+        let wanted = Data(40...59), repository = URL(string: "https://huggingface.co/a/b")!
+        let sha = SHA256.hash(data: wanted).map { String(format: "%02x", $0) }.joined()
+        let target = root.appendingPathComponent("part-1")
+        func part(_ name: String) -> CheckpointFile {
+            CheckpointFile(repository, revision: "r", name, part: "part-1", from: 40, size: 20, of: 100, sha)
+        }
+        try await CheckpointTransfer.fetch(part("large"), to: target, configuration: config) { _ in }
+        XCTAssertEqual(try Data(contentsOf: target), wanted)
+        try FileManager.default.removeItem(at: target)
+        try wanted.prefix(7).write(to: target.appendingPathExtension("part"))
+        do {
+            try await CheckpointTransfer.fetch(part("large-whole"), to: target, configuration: config) { _ in }
+            XCTFail("took the start of the file for the part")
+        } catch { XCTAssertEqual(target.appendingPathExtension("part").byteCount, 7) }
+        try await CheckpointTransfer.fetch(part("large"), to: target, configuration: config) { _ in }
+        XCTAssertEqual(try Data(contentsOf: target), wanted)
+    }
+
+    func testImageSupportIsAddedToFlash() async throws {
+        let folder = root.appendingPathComponent("flash")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data(#"{"model_type":"mistral_large5"}"#.utf8).write(to: folder.appendingPathComponent("config.json"))
+        nonisolated(unsafe) var offline = true
+        var hasFolder = false
+        let vision = FlashVisionDownload { url in
+            var installer = FlashVisionInstaller(folder: url)
+            installer.fetch = { file, url, progress in
+                if file.name == "part-2" && offline { throw InstallError("offline") }
+                try Data(repeating: 1, count: file.size).write(to: url)
+                progress(file.size)
+            }
+            installer.convert = { parts, output in
+                try parts.reduce(Data()) { try $0 + Data(contentsOf: $1) }.write(to: output)
+            }
+            return installer
+        }
+        let parts = [3, 4].enumerated().map {
+            CheckpointFile(FlashVisionInstaller.repository, revision: "r", "f", part: "part-\($0 + 1)", from: 0, size: $1, of: 9, "")
+        }
+        func run(gib: Int = 100) async throws {
+            vision.start(parts: parts, availableBytes: gib << 30)
+            for _ in 0..<500 where vision.isActive { try await Task.sleep(for: .milliseconds(2)) }
+            XCTAssertFalse(vision.isActive)
+        }
+        vision.folder = { hasFolder ? folder : nil }
+        try await run()
+        XCTAssertFalse(vision.hasFlash)
+        XCTAssertNil(vision.error, "without Flash there is nothing to do")
+        hasFolder = true
+        try await run(gib: 5)
+        XCTAssertEqual(vision.error, "Free at least 2 more GiB on this disk to add images to Flash.")
+        XCTAssertFalse(vision.canResume)
+        try await run()
+        XCTAssertEqual(vision.error, "offline")
+        XCTAssertTrue(vision.canResume)
+        XCTAssertFalse(MistralModelConfig.directorySupportsVision(folder.path))
+        offline = false
+        try await run()
+        XCTAssertNil(vision.error)
+        XCTAssertTrue(vision.isInstalled)
+        XCTAssertFalse(vision.canResume)
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: folder.path)),
+                       ["config.json", "vision.safetensors", "vision_config.json"])
+        XCTAssertEqual(folder.appendingPathComponent("vision.safetensors").byteCount, 7)
+        XCTAssertEqual(try MistralModelConfig.load(path: folder.path).vision?.numHiddenLayers, 30)
+    }
+
+    /// Downloads 3.2 GiB. Set CHATPORTEUR_VISION_DOWNLOAD to a folder with room for twice that.
+    func testRealImageSupport() async throws {
+        guard let path = ProcessInfo.processInfo.environment["CHATPORTEUR_VISION_DOWNLOAD"] else {
+            throw XCTSkip("CHATPORTEUR_VISION_DOWNLOAD is not set")
+        }
+        let folder = URL(fileURLWithPath: path)
+        try Data("{}".utf8).write(to: folder.appendingPathComponent("config.json"))
+        try await FlashVisionInstaller(folder: folder).install { _ in }
+        // What scripts/download_flash_vision.py writes.
+        XCTAssertEqual(try CheckpointTransfer.digest(folder.appendingPathComponent("vision.safetensors")),
+                       "d3f1fd1f651fbeba8187b14d27a648fe658197a32d2abe342bb8cc54e33f0b45")
     }
 
     func testADamagedFileIsReplaced() async throws {

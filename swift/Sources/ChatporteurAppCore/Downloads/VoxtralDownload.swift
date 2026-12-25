@@ -1,6 +1,5 @@
 import ChatporteurCore
 import Foundation
-import Observation
 
 /// Downloads Mistral's Voxtral Mini 4B Realtime and shrinks it for this Mac.
 ///
@@ -72,91 +71,45 @@ struct VoxtralInstaller: Sendable {
     }
 }
 
-/// The state of Voxtral's installation, for the download sheet.
-@MainActor @Observable
-public final class VoxtralDownload {
+/// The state of Voxtral's installation, for the download window.
+@MainActor
+public final class VoxtralDownload: OptionalDownload {
     public static let downloadGB = "8.9", installedGiB = "3.0"
     public static var requiredGiB: Int { VoxtralInstaller.requiredGiB }
     public static var repository: URL { VoxtralInstaller.repository }
 
-    public private(set) var progress: DownloadProgress?
-    public private(set) var error: String?
-    public private(set) var isActive = false
-    public private(set) var isPausing = false
-    public private(set) var isInstalled = false
-    public private(set) var canResume = false
-    @ObservationIgnored private var task: Task<Void, Never>?
-    @ObservationIgnored private let installer: VoxtralInstaller
+    private let installer: VoxtralInstaller
 
     public convenience init(root: URL? = nil) {
         self.init(installer: VoxtralInstaller(root: root ?? AppStoragePaths.root.appendingPathComponent("Models")))
     }
     init(installer: VoxtralInstaller) {
         self.installer = installer
+        super.init()
         refresh()
     }
 
     public var installedURL: URL? { isInstalled ? installer.destination : nil }
 
-    public func refresh() {
+    public override func refresh() {
         isInstalled = installer.installed
         canResume = installer.hasPartial
     }
 
     public func start() { start(files: VoxtralInstaller.files) }
     func start(files: [CheckpointFile], availableBytes: Int? = nil) {
-        guard !isActive else { return }
-        error = nil
-        isActive = true
         let installer = installer
-        let report: @Sendable (DownloadProgress) -> Void = { update in
-            Task { @MainActor in if self.isActive { self.progress = update } }
-        }
-        task = Task {
-            var failure: String?
-            do {
-                // The conversion is heavy work, so it must not run on the main actor.
-                try await Task.detached {
-                    try await installer.install(files: files, availableBytes: availableBytes, progress: report)
-                }.cancellableValue
-            } catch {
-                if !Task.isCancelled {
-                    failure = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-                }
-            }
-            self.error = failure
-            isActive = false; isPausing = false; progress = nil; task = nil
-            refresh()
-        }
-    }
-
-    public func pause() {
-        guard isActive, let task else { return }
-        isPausing = true
-        task.cancel()
+        run { try await installer.install(files: files, availableBytes: availableBytes, progress: $0) }
     }
 
     public func discardPartial() {
         guard !isActive, installer.hasPartial else { return }
-        do { try FileManager.default.removeItem(at: installer.stage); error = nil }
-        catch { self.error = error.localizedDescription }
-        refresh()
+        remove(installer.stage)
     }
 
     /// Deletes the installed model. Turning Voxtral off keeps it.
     public func removeFiles() {
         guard !isActive, installer.installed else { return }
-        do { try FileManager.default.removeItem(at: installer.destination); error = nil }
-        catch { self.error = error.localizedDescription }
-        refresh()
-    }
-}
-
-private extension Task where Failure == Error {
-    /// The task's value. Cancelling the caller cancels the task too.
-    var cancellableValue: Success {
-        get async throws {
-            try await withTaskCancellationHandler { try await value } onCancel: { cancel() }
-        }
+        remove(installer.destination)
     }
 }

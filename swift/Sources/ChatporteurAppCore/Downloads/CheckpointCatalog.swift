@@ -9,6 +9,9 @@ struct CheckpointFile: Sendable {
     let name: String
     let size: Int
     let sha256: String
+    /// Where the bytes begin in the file at `url`, and that file's size, when only a part of it is wanted.
+    var start = 0
+    var wholeSize: Int?
 
     init(_ source: ChatModel, _ name: String, _ size: Int, _ sha256: String) {
         self.init(source.repository, revision: source.revision, name, size, sha256, source: source)
@@ -20,6 +23,28 @@ struct CheckpointFile: Sendable {
         self.name = name
         self.size = size
         self.sha256 = sha256
+    }
+
+    /// `size` bytes of a larger file, saved as `part`.
+    init(_ repository: URL, revision: String, _ name: String, part: String, from start: Int, size: Int, of wholeSize: Int, _ sha256: String) {
+        source = nil
+        url = repository.appending(path: "resolve/\(revision)/\(name)")
+        self.name = part
+        self.size = size
+        self.sha256 = sha256
+        self.start = start
+        self.wholeSize = wholeSize
+    }
+
+    /// The `Range` header for what is missing after `offset` bytes, or nil for all of a file.
+    func range(after offset: Int) -> String? {
+        if wholeSize != nil { return "bytes=\(start + offset)-\(start + size - 1)" }
+        return offset > 0 ? "bytes=\(offset)-" : nil
+    }
+
+    /// The `Content-Range` that answers it.
+    func contentRange(after offset: Int) -> String {
+        "bytes \(start + offset)-\(start + size - 1)/\(wholeSize ?? size)"
     }
 }
 

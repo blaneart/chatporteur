@@ -28,6 +28,7 @@ struct ModelDownloadsView: View {
                         ModelDownloadCard(model: model)
                     }
                     Text("Optional").font(.headline)
+                    FlashVisionDownloadCard()
                     VoxtralDownloadCard()
                     HStack {
                         Image(systemName: "folder")
@@ -108,14 +109,7 @@ private struct ModelDownloadCard: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             if downloads.active == model, let status = downloads.progress {
-                ProgressView(value: status.fraction)
-                HStack {
-                    Text(status.message).lineLimit(1).truncationMode(.middle)
-                    Spacer()
-                    Text(String(format: "%.2f / %.2f GiB", Double(status.received) / 1073741824,
-                                Double(status.total) / 1073741824)).monospacedDigit()
-                }
-                .font(.caption)
+                DownloadStatus(status: status)
             }
             HStack {
                 Link("Hugging Face ↗", destination: model.repository)
@@ -157,6 +151,80 @@ private struct ModelDownloadCard: View {
     }
 }
 
+private struct DownloadStatus: View {
+    let status: DownloadProgress
+
+    var body: some View {
+        ProgressView(value: status.fraction)
+        HStack {
+            Text(status.message).lineLimit(1).truncationMode(.middle)
+            Spacer()
+            Text(String(format: "%.2f / %.2f GiB", Double(status.received) / 1073741824,
+                        Double(status.total) / 1073741824)).monospacedDigit()
+        }
+        .font(.caption)
+    }
+}
+
+/// Mistral's image encoder for Flash. Nano comes with its own.
+private struct FlashVisionDownloadCard: View {
+    @Environment(AppState.self) private var state
+    @State private var confirmDiscard = false
+    private var vision: FlashVisionDownload { state.flashVision }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Image(systemName: "photo").font(.system(size: 17)).frame(width: 24)
+                Text("Images for Flash").font(.headline)
+            }
+            Text("Lets Flash read images. Nano already can.").fixedSize(horizontal: false, vertical: true)
+            Text(details).font(.callout).foregroundStyle(.secondary)
+            if let error = vision.error {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .font(.callout).foregroundStyle(.red).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let status = vision.progress { DownloadStatus(status: status) }
+            HStack {
+                Link("Hugging Face ↗", destination: FlashVisionDownload.repository)
+                Spacer()
+                actions
+            }
+            .font(.callout)
+        }
+        .padding(16)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.separator))
+        .onAppear { vision.refresh() }
+        .confirmationDialog("Discard the incomplete download?", isPresented: $confirmDiscard, titleVisibility: .visible) {
+            Button("Discard Download", role: .destructive) { vision.discardPartial() }
+        }
+    }
+
+    private var details: String {
+        if vision.isInstalled { return "\(FlashVisionDownload.downloadGiB) GiB installed" }
+        let size = "\(FlashVisionDownload.downloadGiB) GiB download · Allow \(FlashVisionDownload.requiredGiB) GiB free"
+        return vision.hasFlash ? size : "\(size) · Download or select Flash first"
+    }
+
+    @ViewBuilder private var actions: some View {
+        if vision.isActive {
+            if vision.progress == nil { ProgressView().controlSize(.small) }
+            Button(vision.isPausing ? "Pausing…" : "Pause") { vision.pause() }.disabled(vision.isPausing)
+        } else if vision.isInstalled {
+            Label("Ready", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+            if state.needsReloadForVision {
+                Button("Reload Flash") { state.load() }.buttonStyle(.borderedProminent)
+            }
+        } else {
+            if vision.canResume { Button("Discard…") { confirmDiscard = true } }
+            Button(vision.canResume ? "Resume" : "Download") { vision.start() }
+                .buttonStyle(.borderedProminent).disabled(!vision.hasFlash)
+        }
+    }
+}
+
 /// Voxtral is off until the user turns it on. Turning it on offers the download and never starts it.
 private struct VoxtralDownloadCard: View {
     @Environment(AppState.self) private var state
@@ -186,14 +254,7 @@ private struct VoxtralDownloadCard: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if let status = voxtral.progress {
-                    ProgressView(value: status.fraction)
-                    HStack {
-                        Text(status.message).lineLimit(1).truncationMode(.middle)
-                        Spacer()
-                        Text(String(format: "%.2f / %.2f GiB", Double(status.received) / 1073741824,
-                                    Double(status.total) / 1073741824)).monospacedDigit()
-                    }
-                    .font(.caption)
+                    DownloadStatus(status: status)
                 }
                 HStack {
                     Link("Hugging Face ↗", destination: VoxtralDownload.repository)

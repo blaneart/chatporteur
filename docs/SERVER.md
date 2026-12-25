@@ -99,7 +99,7 @@ All three support streaming, tool calls and images. There's also `GET /health` a
 
 Images can be base64 data or public `http(s)` URLs, up to 20 MB, 100 megapixels and
 32,768 pixels per side. Flash needs its
-[vision weights](../README.md#use-the-terminal) first. Without them, image requests
+[image download](../README.md#chat-with-flash) first. Without them, image requests
 return HTTP 400.
 
 ## Use Claude Code
