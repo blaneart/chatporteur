@@ -1060,13 +1060,17 @@ public final class AppState {
         return selectedModel == .nano
     }
 
-    /// All running downloads from the download window together, or nil. Adapters show theirs in their own tab.
-    public var downloadProgress: DownloadProgress? {
-        let running = [(downloads.active != nil, downloads.progress), (flashVision.isActive, flashVision.progress), (voxtral.isActive, voxtral.progress)]
-            .filter(\.0).map { $0.1 ?? DownloadProgress(message: "Starting…", received: 0, total: 0) }
+    /// What the main window says about the running downloads, or nil. Adapters show theirs in their own tab.
+    public var runningDownload: (name: String, progress: DownloadProgress)? {
+        let starting = DownloadProgress(message: "Starting…", received: 0, total: 0)
+        var running: [(name: String, progress: DownloadProgress)] = []
+        if let model = downloads.active { running.append((model.label, downloads.progress ?? starting)) }
+        if flashVision.isActive { running.append(("Images", flashVision.progress ?? starting)) }
+        if voxtral.isActive { running.append(("Dictation", voxtral.progress ?? starting)) }
         guard running.count > 1 else { return running.first }
-        return DownloadProgress(message: "\(running.count) downloads", received: running.reduce(0) { $0 + $1.received },
-                                total: running.reduce(0) { $0 + $1.total })
+        return ("\(running.count) downloads", DownloadProgress(message: running.map(\.name).joined(separator: ", "),
+                                                              received: running.reduce(0) { $0 + $1.progress.received },
+                                                              total: running.reduce(0) { $0 + $1.progress.total }))
     }
 
     public var hasPausedDownload: Bool { !downloads.resumable.isEmpty || flashVision.canResume || voxtral.canResume }

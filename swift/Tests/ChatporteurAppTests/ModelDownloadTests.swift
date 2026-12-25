@@ -138,16 +138,17 @@ final class ModelDownloadTests: XCTestCase {
                          sampleMemory: false, downloads: ModelDownloads(root: root.appendingPathComponent("models")), flashVision: vision)
         s.selectModel(.flash)
         s.modelPath = folder.path
-        XCTAssertNil(s.downloadProgress)
+        XCTAssertNil(s.runningDownload)
         XCTAssertFalse(s.hasPausedDownload)
         vision.start(parts: [CheckpointFile(FlashVisionInstaller.repository, revision: "r", "f", part: "p", from: 0, size: 100, of: 200, "")],
                      availableBytes: 100 << 30)
-        XCTAssertEqual(s.downloadProgress?.fraction, 0, "it shows at once")
-        for _ in 0..<500 where s.downloadProgress?.fraction != 0.25 { try await Task.sleep(for: .milliseconds(2)) }
-        XCTAssertEqual(s.downloadProgress?.fraction, 0.25)
+        XCTAssertEqual(s.runningDownload?.progress.fraction, 0, "it shows at once")
+        for _ in 0..<500 where s.runningDownload?.progress.fraction != 0.25 { try await Task.sleep(for: .milliseconds(2)) }
+        XCTAssertEqual(s.runningDownload?.progress.fraction, 0.25)
+        XCTAssertEqual(s.runningDownload?.name, "Images")
         vision.pause()
         for _ in 0..<500 where vision.isActive { try await Task.sleep(for: .milliseconds(2)) }
-        XCTAssertNil(s.downloadProgress)
+        XCTAssertNil(s.runningDownload)
         XCTAssertTrue(s.hasPausedDownload)
     }
 

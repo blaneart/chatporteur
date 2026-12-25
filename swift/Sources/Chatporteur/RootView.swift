@@ -96,6 +96,7 @@ struct StatusChromeRow: View {
     @Environment(AppState.self) private var state
     /// Height of the titlebar band (traffic lights + chrome controls); the inspector header matches it.
     static let height: CGFloat = 56
+    @State private var width: CGFloat = 0
 
     var body: some View {
         HStack(spacing: 6) {
@@ -107,7 +108,7 @@ struct StatusChromeRow: View {
             Spacer(minLength: 4)
             WorkspaceTabs()
             Spacer(minLength: 4)
-            DownloadsButton()
+            DownloadsButton(room: width < 520 ? .icon : width < 640 ? .short : .full)
             ChromeButton(symbol: "slider.horizontal.3", help: "Toggle Inspector (⌘I)", active: state.isInspectorVisible) {
                 state.isInspectorVisible.toggle()
             }
@@ -115,32 +116,37 @@ struct StatusChromeRow: View {
         .padding(.leading, state.isSidebarVisible ? 12 : 80)
         .padding(.trailing, 12)
         .frame(height: Self.height)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
     }
 }
 
-/// Opens the download window. Shows how far a running download is, a dot while one is paused, and "Ready" after the last one
-/// has finished until the window has been opened.
+/// Opens the download window. Names a running download and shows how far it is, has a dot while one is paused, and says what
+/// is ready after the last one has finished, until the window has been opened.
 private struct DownloadsButton: View {
+    /// How much fits: a narrow window leaves out the name, and the narrowest one all text.
+    enum Room { case icon, short, full }
+    let room: Room
     @Environment(AppState.self) private var state
     @State private var hovering = false
-    @State private var isFinished = false
+    @State private var finished: String?
 
     var body: some View {
-        let progress = state.downloadProgress
+        let running = state.runningDownload
+        let isPlain = running == nil && finished == nil
         Button { state.downloads.isPresented = true } label: {
             HStack(spacing: 6) {
-                if let progress {
+                if let running {
                     ZStack {
                         Circle().stroke(Theme.separator, lineWidth: 2.5)
-                        Circle().trim(from: 0, to: progress.fraction).rotation(.degrees(-90))
+                        Circle().trim(from: 0, to: running.progress.fraction).rotation(.degrees(-90))
                             .stroke(Theme.ember, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
                     }
                     .frame(width: 14, height: 14)
-                    Text(progress.fraction, format: .percent.precision(.fractionLength(0)).rounded(rule: .down))
-                        .font(.system(size: 11.5, weight: .medium)).monospacedDigit().foregroundStyle(Theme.ink)
-                } else if isFinished {
-                    Image(systemName: "checkmark.circle.fill").font(.system(size: 14)).foregroundStyle(.green)
-                    Text("Ready").font(.system(size: 11.5, weight: .medium)).foregroundStyle(Theme.ink)
+                    if room == .full { Text(running.name) }
+                    if room != .icon { Text(running.progress.fraction, format: .percent.precision(.fractionLength(0)).rounded(rule: .down)).monospacedDigit() }
+                } else if let finished {
+                    Image(systemName: "checkmark.circle.fill").font(.system(size: 14)).foregroundStyle(Theme.ember)
+                    if room != .icon { Text(room == .short ? "Ready" : "\(finished) ready") }
                 } else {
                     Image(systemName: "arrow.down.circle")
                         .font(.system(size: 14, weight: .medium)).foregroundStyle(.secondary)
@@ -149,7 +155,9 @@ private struct DownloadsButton: View {
                         }
                 }
             }
-            .padding(.horizontal, isPlain ? 0 : 9)
+            .font(.system(size: 11.5, weight: .medium)).foregroundStyle(Theme.ink)
+            .fixedSize()
+            .padding(.horizontal, isPlain || room == .icon ? 0 : 9)
             .frame(minWidth: 30).frame(height: 28)
             .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
                 .fill(isPlain ? Color.primary.opacity(hovering ? 0.07 : 0) : Theme.soft.opacity(hovering ? 1 : 0.7)))
@@ -157,22 +165,22 @@ private struct DownloadsButton: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
-        .onChange(of: progress == nil) { _, ended in
+        .onChange(of: running?.name) { old, new in
             // A download that failed or was paused leaves a part behind.
-            isFinished = ended && !state.hasPausedDownload && !state.downloads.isPresented
+            finished = new == nil && !state.hasPausedDownload && !state.downloads.isPresented ? old : nil
         }
-        .onChange(of: state.downloads.isPresented) { if $1 { isFinished = false } }
-        .tip(tip(progress), edge: .bottom)
-        .accessibilityLabel(tip(progress))
+        .onChange(of: state.downloads.isPresented) { if $1 { finished = nil } }
+        .tip(tip, edge: .bottom)
+        .accessibilityLabel(tip)
     }
 
-    private var isPlain: Bool { state.downloadProgress == nil && !isFinished }
-
-    private func tip(_ progress: DownloadProgress?) -> String {
-        if progress == nil, isFinished { return "The download has finished. Click to open the download window" }
-        guard let progress else { return state.hasPausedDownload ? "A download is paused. Click to resume it" : "Download models" }
-        guard progress.total > 0 else { return progress.message }
-        return progress.message + String(format: " · %.1f of %.1f GiB", Double(progress.received) / 1_073_741_824, Double(progress.total) / 1_073_741_824)
+    private var tip: String {
+        guard let (name, progress) = state.runningDownload else {
+            if let finished { return "\(finished) ready. Click to open the download window" }
+            return state.hasPausedDownload ? "A download is paused. Click to resume it" : "Download models"
+        }
+        guard progress.total > 0 else { return "\(name): \(progress.message)" }
+        return "\(name): \(progress.message)" + String(format: " · %.1f of %.1f GiB", Double(progress.received) / 1_073_741_824, Double(progress.total) / 1_073_741_824)
     }
 }
 
@@ -183,12 +191,13 @@ private struct WorkspaceTabs: View {
         ViewThatFits(in: .horizontal) {
             tabs(showParameters: true)
             tabs(showParameters: false)
+            tabs(showParameters: false, showAdapters: false)
         }
         .padding(3)
         .background(RoundedRectangle(cornerRadius: 8).fill(Theme.soft))
     }
 
-    private func tabs(showParameters: Bool) -> some View {
+    private func tabs(showParameters: Bool, showAdapters: Bool = true) -> some View {
         HStack(spacing: 3) {
             modelTab(.nano, showParameters: showParameters)
             tab(selected: state.activeTab == .wardrobe, action: state.openWardrobe) {
@@ -201,8 +210,9 @@ private struct WorkspaceTabs: View {
                     }
                 }
                 .frame(width: 16, height: 18)
-                Text("Adapters")
+                if showAdapters { Text("Adapters") }
             }
+            .accessibilityLabel("Adapters")
             .help(state.activeAdapter.map { "\($0.name) is equipped" } ?? "Browse LoRA adapters")
             modelTab(.flash, showParameters: showParameters)
         }
