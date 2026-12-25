@@ -40,9 +40,15 @@ models with 48 GB of memory.
 2. Drag **Chatporteur** to **Applications** and open it.
 3. Follow the welcome screen. It downloads a model, loads it and starts a chat.
 
-Apple hasn't notarized the app, so macOS may block the first launch.
-[Apple explains](https://support.apple.com/en-us/102445) how to open it anyway.
-Check the download against the SHA-256 on the release page first.
+**The first time, macOS blocks the app,** because Apple hasn't notarized it. Check the download
+against the SHA-256 on the release page, then:
+
+1. Click **Done** in the warning, not **Move to Bin**.
+2. Open **System Settings → Privacy & Security** and scroll down to **Security**.
+3. Click **Open Anyway** next to Chatporteur, and confirm.
+
+You only do this once for each version. [Apple's page](https://support.apple.com/en-us/102445)
+says more.
 
 | Model | Free disk you need | Size once installed |
 | --- | ---: | ---: |
@@ -50,7 +56,8 @@ Check the download against the SHA-256 on the release page first.
 | Flash 422B | 110 GiB | 99.4 GiB |
 
 You can pause a download and pick it up later, even after a restart. To get another
-model, open **Chat → Download Models…**.
+model, click the download button at the top of the window, or open
+**Chat → Download Models…**.
 
 ### Chat with Nano
 
@@ -112,7 +119,8 @@ output head.
 You can point other apps at the model you've loaded. Turn on **Inspector → Local API
 server → Serve OpenAI & Anthropic API**. It only listens on your Mac, and it doesn't
 ask for an API key. The [API guide](docs/SERVER.md) has examples, plus setup for
-Claude Code and [Codex](docs/SERVER.md#use-codex).
+Claude Code and [Codex](docs/SERVER.md#use-codex). With dictation installed, it also
+[turns recordings into text](docs/SERVER.md#transcribe-audio).
 
 ## Build from source
 

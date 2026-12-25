@@ -3391,7 +3391,7 @@ public final class MistralEngine: @unchecked Sendable {
 
     /// Rewind the main state after a `capture` forward of `T` rows, keeping the first `keep` rows.
     /// Note: when `T > historyRows`, ping-pong `storeMode == 2` skipped the final speculative write,
-    /// so we queue `pendingGDPReplay = (0, keep)` even when `keep == T` (replayed in registers next round!).
+    /// so this queues `pendingGDPReplay = (0, keep)` even when `keep == T` (replayed in registers next round!).
     func rollback(keep: Int, of T: Int) {
         guard T > 1 else { return }
         let K = config.linearConvKernelDim
@@ -3678,7 +3678,7 @@ public final class MistralEngine: @unchecked Sendable {
         }
 
         // Now profile ONE warm T-row forward broken down by op category (each category timed with separate GPU commits
-        // AND compared against the single-CB total so we see exact GPU compute + barrier/launch overhead).
+        // AND compared against the single-CB total to show exact GPU compute + barrier/launch overhead).
         let block = (0..<T).map { Int32(prompt[min(prompt.count - 1, preLen + $0)]) }
         writeTokens(block, to: scratch.tokens)
         allowZeroSyncResident = (o.expertCacheBias < 0)
@@ -4971,7 +4971,7 @@ public final class MistralEngine: @unchecked Sendable {
                                 }
                                 // Immediately feed Turbo's predicted missing experts to background NVMe prefetcher
                                 // (guaranteed row-0 misses at high priority ahead of speculative rows 1..k!)
-                                // so NVMe runs concurrently with our next RAM draft round AND with Exact Verify!
+                                // so NVMe runs concurrently with the next RAM draft round AND with Exact Verify!
                                 let rowsToPF = Array(innerRows.prefix(min(innerRows.count, addedHere + 1)))
                                 if rowsToPF.contains(0) {
                                     enqueueDraftMisses(rows: [0], highPriority: isFirstDraftRound)

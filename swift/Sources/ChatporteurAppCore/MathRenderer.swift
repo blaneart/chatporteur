@@ -2,7 +2,7 @@ import Foundation
 
 // MARK: - LaTeX math -> AttributedString (dependency-free, UI-free)
 //
-// Models emit LaTeX (`\[ ... \]`, `\( ... \)`, `$...$`, `$$...$$`). We don't ship a TeX engine, so
+// Models emit LaTeX (`\[ ... \]`, `\( ... \)`, `$...$`, `$$...$$`). The app doesn't ship a TeX engine, so
 // math is converted to Unicode (Greek, operators, arrows, √, fractions as a/b) and every math run is
 // tagged with `MathStyleAttribute` (script depth, baseline offset, italic/bold). The SwiftUI layer
 // turns that into a serif font, smaller size and baseline shift for sub/superscripts.
@@ -206,7 +206,7 @@ struct TeXParser {
             let ch = c[i]
             if ch == "}" { i += 1; if untilBrace { return out }; continue }
             if ch.isWhitespace || ch == "~" {
-                // TeX ignores math spaces; we keep at most one so "a + b" stays readable. `~` is a hard space.
+                // TeX ignores math spaces; at most one is kept so "a + b" stays readable. `~` is a hard space.
                 i += 1
                 if ch == "~" { out += atom(" ", st) } else if !out.characters.isEmpty { pendingSpace = true }
                 continue

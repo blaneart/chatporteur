@@ -1060,6 +1060,21 @@ public final class AppState {
         return selectedModel == .nano
     }
 
+    /// What the main window says about the running downloads, or nil. Adapters show theirs in their own tab.
+    public var runningDownload: (name: String, progress: DownloadProgress)? {
+        let starting = DownloadProgress(message: "Starting…", received: 0, total: 0)
+        var running: [(name: String, progress: DownloadProgress)] = []
+        if let model = downloads.active { running.append((model.label, downloads.progress ?? starting)) }
+        if flashVision.isActive { running.append(("Images", flashVision.progress ?? starting)) }
+        if voxtral.isActive { running.append(("Dictation", voxtral.progress ?? starting)) }
+        guard running.count > 1 else { return running.first }
+        return ("\(running.count) downloads", DownloadProgress(message: running.map(\.name).joined(separator: ", "),
+                                                              received: running.reduce(0) { $0 + $1.progress.received },
+                                                              total: running.reduce(0) { $0 + $1.progress.total }))
+    }
+
+    public var hasPausedDownload: Bool { !downloads.resumable.isEmpty || flashVision.canResume || voxtral.canResume }
+
     /// The Flash in use, or else the one this app downloaded.
     private var flashFolder: URL? {
         if selectedModel == .flash, Self.hasCheckpoint(at: modelPath) { return URL(fileURLWithPath: modelPath) }
@@ -1284,7 +1299,7 @@ public final class AppState {
         errorBanner = nil
         preparation.cancel()
         let speech = speech
-        speech.dictationStarted()
+        speech.started()
         dictation.start(model: model) { speech.takeTurn($0) }
     }
 
@@ -1318,7 +1333,7 @@ public final class AppState {
     }
 
     private func dictationEnded(_ result: Dictation.End) {
-        speech.dictationEnded()
+        speech.ended()
         let pending = pendingDictationSend
         pendingDictationSend = nil
         if case .failed(let error) = result { errorBanner = error }
@@ -2066,6 +2081,16 @@ public final class AppState {
                 preparation.apiRequestArrived()
                 client?.keepRetryState()
                 box.apply(to: &o)
+            }
+            let speech = speech, voxtral = voxtral.installer
+            server.onTranscribe = { file, isCancelled in
+                guard voxtral.installed else {
+                    throw APIRequestError("Transcribing needs Voxtral. In Chatporteur, open Chat → Download Models…, turn on Dictation and click Download.")
+                }
+                preparation.apiRequestArrived()
+                return try speech.transcribe(file: file, isCancelled: isCancelled) {
+                    try speech.transcriber(model: voxtral.destination, delay: SpeechHost.fileDelay)
+                }
             }
             server.onRequestCompleted = { [weak self] telemetry, count in
                 Task { @MainActor [weak self] in

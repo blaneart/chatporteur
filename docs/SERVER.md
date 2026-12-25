@@ -3,7 +3,8 @@
 [Quick start](../README.md#try-it) · [How it works](DESIGN.md) · [Benchmarks](BENCHMARKS.md)
 
 Chatporteur can serve the model you've loaded to other apps on your Mac. It speaks
-three formats: OpenAI Chat Completions, OpenAI Responses and Anthropic Messages.
+three formats: OpenAI Chat Completions, OpenAI Responses and Anthropic Messages. It can
+also [transcribe audio](#transcribe-audio).
 
 ## From the app
 
@@ -102,6 +103,27 @@ Images can be base64 data or public `http(s)` URLs, up to 20 MB, 100 megapixels 
 [image download](../README.md#chat-with-flash) first. Without them, image requests
 return HTTP 400.
 
+## Transcribe audio
+
+The app's server can also turn speech into text, with the same model as
+[dictation](../README.md#dictate-messages). Turn on **Dictation** in **Chat → Download Models…**
+and download it first. Then send a recording the way OpenAI's tools do:
+
+```bash
+curl -sS "$base/v1/audio/transcriptions" -F file=@recording.m4a -F model=voxtral
+```
+
+You get `{"text": "…"}`, or the bare text with `-F response_format=text`. It takes most formats
+macOS can play, up to 256 MB, and works without a chat model loaded.
+
+- **The models can't listen.** Audio inside a chat request returns HTTP 400. Transcribe it first,
+  then put the text in your message.
+- **Sharing the GPU.** On a Mac where the chat model and Voxtral don't fit in memory together, a
+  transcription waits for a running reply to end. After that, the two take turns.
+- **Not supported:** timestamps, subtitles, streaming and translation. `language`, `prompt` and
+  `temperature` are ignored.
+- `serve` in the terminal has no transcription. Use `chatporteur-swift transcribe` instead.
+
 ## Use Claude Code
 
 Click **Copy Claude Code** in the inspector. You get a command with your port, model
@@ -116,7 +138,7 @@ assumes 1M tokens and lets the conversation outgrow the model.
 
 ## Use Codex
 
-We tested Codex CLI 0.172.0 with Nano. Add this to `~/.codex/config.toml`, with your port:
+I tested Codex CLI 0.172.0 with Nano. Add this to `~/.codex/config.toml`, with your port:
 
 ```toml
 model = "nemochonk-nano-oq2e"
@@ -166,7 +188,7 @@ To leave your usual Codex setup alone, put the file in another folder and run
 `serve` defaults to 131,072 tokens for Nano in memory, and 32,768 when experts stream
 from the SSD. `--max-context` goes up to 1,048,576, but memory usually runs out first.
 Nano needs about 1 GiB for 128k tokens and 7.7 GiB for 1M, on top of the weights. If the
-window doesn't fit, the server says how much does and uses that. We estimate about
+window doesn't fit, the server says how much does and uses that. I estimate about
 270,000 tokens on a 48 GB Mac.
 
 Long prompts take a while: 270,000 tokens is around 13 minutes of reading. Streaming
@@ -182,7 +204,7 @@ HTTP 400 with `prompt is too long`.
   Finished calls still are, and the reply ends with `length`, `max_tokens` or
   `incomplete`.
 
-### What we do for coding agents
+### What the server does for coding agents
 
 - Tools marked `defer_loading` stay out of the prompt until they're needed, so the part
   before them stays cached. Anthropic's hosted tool search can't run here, so requests
@@ -200,7 +222,7 @@ HTTP 400 with `prompt is too long`.
 - **Reasoning** comes back as `reasoning_text`. Send it back to keep it in the
   conversation. Encrypted reasoning from other models is ignored.
 - **Custom tools** work, but their grammar is only described to the model, not enforced.
-- **Not supported:** `background`, `prompt`, files, audio and structured output,
+- **Not supported:** `background`, `prompt`, files, [audio](#transcribe-audio) and structured output,
   including `codex exec --output-schema`. These return HTTP 400.
   `parallel_tool_calls: false` is ignored here and in Chat Completions.
 

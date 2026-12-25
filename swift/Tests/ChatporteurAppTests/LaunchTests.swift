@@ -31,7 +31,7 @@ final class LaunchTests: XCTestCase {
 
     private func launch(memoryGiB: Double = 48) -> AppState {
         AppState(store: ConversationStore(directory: dir.appendingPathComponent("chats")), defaults: defaults,
-                 sampleMemory: false, systemMemoryGiB: memoryGiB, diskSessionCacheDirectory: dir.appendingPathComponent("sessions")) { [unowned self] in
+                 sampleMemory: false, downloads: ModelDownloads(root: dir.appendingPathComponent("models")), systemMemoryGiB: memoryGiB, diskSessionCacheDirectory: dir.appendingPathComponent("sessions")) { [unowned self] in
             let b = MockBackend(); self.created.append(b); return b
         }
     }

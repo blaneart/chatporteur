@@ -816,9 +816,10 @@ struct SamplingSection: View {
                     }
                     .controlSize(.small)
                 }
+                // Rounded here: with `step`, SwiftUI prepares about 2,000 stops, and opening this section froze for 0.1 s.
                 Slider(value: Binding(get: { min(max(Double(state.maxTokens), 64), Double(sliderUpper)) },
-                                      set: { state.maxTokens = Int($0) }),
-                       in: 64...Double(sliderUpper), step: 64)
+                                      set: { state.maxTokens = max(64, Int(($0 / 64).rounded()) * 64) }),
+                       in: 64...Double(sliderUpper))
                 HStack(alignment: .firstTextBaseline) {
                     Text("Up to \(state.replyLimit(for: state.reasoningEffort).reasoning.formatted()) for reasoning")
                         .font(.system(size: 10)).monospacedDigit().foregroundStyle(.tertiary)

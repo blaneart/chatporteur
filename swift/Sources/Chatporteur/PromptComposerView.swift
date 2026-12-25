@@ -433,10 +433,10 @@ struct ContextWindowPill: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
-        .help(tooltip(usage: usage, approx: approx, pct: pct))
+        .tip(showPopover ? "" : tooltip(usage: usage, approx: approx, pct: pct))
         .accessibilityLabel("Context window")
         .accessibilityValue("\(approx)\(Format.tokens(usage.usedTokens)) of \(Format.tokens(usage.limitTokens)) tokens, \(pct)")
-        .popover(isPresented: $showPopover, arrowEdge: .top) {
+        .card(isPresented: $showPopover, edge: .top) {
             ContextWindowPopover()
                 .environment(state)
         }
@@ -563,6 +563,7 @@ private struct ContextWindowPopover: View {
                 }
             }
         }
+        .foregroundStyle(Theme.ink)
         .padding(14)
         .frame(width: 268)
     }

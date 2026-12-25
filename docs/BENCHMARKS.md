@@ -6,13 +6,13 @@ Everything here ran on one Mac: an M4 Pro with 48 GB of memory, macOS 27.2.1 and
 6.4.2. Nano ran in memory. Flash streamed its experts from the internal SSD with a 32 GiB
 budget.
 
-These are small tests: 100 questions from public benchmarks, and 102 prompts we wrote
-ourselves. They don't replace full benchmarks such as GPQA or SWE-bench, and we haven't run
+These are small tests: 100 questions from public benchmarks, and 102 prompts I wrote
+myself. They don't replace full benchmarks such as GPQA or SWE-bench, and I haven't run
 any of those. Unless a section says otherwise, the numbers are from 25 December 2026, on the
 code for 0.3.0 with no other apps running.
 
 Flash's saved replies are from just before it began to read prompts in longer chunks. With that
-change, 96 of its replies to our 102 prompts are the same word for word, and the same 76 pass.
+change, 96 of its replies to my 102 prompts are the same word for word, and the same 76 pass.
 
 ## Quality
 
@@ -37,17 +37,17 @@ it's the one to start with.
 - **The samples are small.** With 40 questions, 32 right could mean anything from 65% to 90%
   on the full test. Don't compare these scores with a leaderboard.
 - **The test may be too easy to separate them.** Ten questions beat both models, and at least
-  two of those are faulty: one gives a wrong example, and one has an answer key we can't
-  reproduce. We haven't tried harder work, where a bigger model usually helps more.
+  two of those are faulty: one gives a wrong example, and one has an answer key I can't
+  reproduce. I haven't tried harder work, where a bigger model usually helps more.
 - **Nobody picked the questions.** A fixed shuffle chose them before either model ran.
 - Other apps were open during this run, so the times are rough. The scores don't depend on
   that.
 
 All the [replies](../benchmarks/results/final/public/) are saved.
 
-### Our own prompts
+### My own prompts
 
-We rerun these 102 prompts to catch something that broke. Nano still passes
+I rerun these 102 prompts to catch something that broke. Nano still passes
 **81** of them, and Flash went from 74 to **76**:
 
 | | Short | Extra short | Long | All |
@@ -97,21 +97,21 @@ Nano's one miss ran out of tokens before it answered. Flash got two facts wrong:
 hafnium is element 71 and misdated the Treaty of Tordesillas.
 
 **Why does the bigger model score lower?** On the short prompts, it's mostly formatting. By
-our count, 11 of Flash's 20 misses had the right answer in the wrong form, against 4 of
+my count, 11 of Flash's 20 misses had the right answer in the wrong form, against 4 of
 Nano's 14. The test also forces the models to skip reasoning, which Mistral doesn't offer,
 and Flash sometimes thinks out loud in its answer instead.
 
-The wrong facts are in the compressed model we use, not in our engine. We ran the same
+The wrong facts are in the compressed model I use, not in my engine. I ran the same
 weights through the [publisher's code](https://huggingface.co/MrKingLollipop/NemoChonk-Flash-422B-A24B-MLX-oQh2),
-set to 32-bit precision like ours. It picked the same token as our engine at 3,364 of 3,366
+set to 32-bit precision like mine. It picked the same token as my engine at 3,364 of 3,366
 places in the long answers, wrong facts included, and the same first token on 90 of 90 short
-prompts. Heavy compression is the likely cause, but we haven't tested the original Flash to
+prompts. Heavy compression is the likely cause, but I haven't tested the original Flash to
 confirm it.
 
 ### Greedy or sampled?
 
 Chatporteur always picks the likeliest token by default. The model cards recommend
-sampling instead, with temperature 1.0 and `min_p` 0.005. We tried both on Nano:
+sampling instead, with temperature 1.0 and `min_p` 0.005. I tried both on Nano:
 
 | | Greedy | Sampled, average | Sampled, range | Runs |
 | --- | ---: | ---: | ---: | ---: |
@@ -127,7 +127,7 @@ short, exact answer.
 short prompts it scored the same as Flash, 65, and gave the same answer 83 times. On long
 answers it saved about 9% of the time, though 11 of the 12 replies were worded differently.
 
-What's cached doesn't change its answers. We ran 62 prompts forwards and backwards, and got
+What's cached doesn't change its answers. I ran 62 prompts forwards and backwards, and got
 the same tokens every time.
 
 That wasn't true of older versions, which only used experts that were already in memory.
@@ -137,11 +137,11 @@ The last one was much faster, but it passed just 4 of the 12 long prompts. It al
 
 ### How much does 2-bit cost Nano?
 
-The Nano we use stores its experts in 2 bits. Mistral's own are 4-bit. Passes can't show the
-difference clearly: the 4-bit model gets 85 of 102 prompts and ours gets 81, which could be
+The Nano I use stores its experts in 2 bits. Mistral's own are 4-bit. Passes can't show the
+difference clearly: the 4-bit model gets 85 of 102 prompts and mine gets 81, which could be
 chance.
 
-So we also compared their predictions token by token, over 71 documents and 30,712 tokens.
+So I also compared their predictions token by token, over 71 documents and 30,712 tokens.
 KL measures how far apart they are, and 0 means identical. Brackets show 95% intervals.
 
 | Text | Mean KL (nats) | Same top token | Perplexity, 4-bit | Perplexity, 2-bit |
@@ -223,7 +223,7 @@ want to paste in a document, Nano is still the better choice.
 
 Nano encodes a 1540×1540 image in about 17 s and a 1000×640 screenshot in 3.1 s. The app starts
 as soon as you attach one. Dictation turned 15.5 s of computer-generated English speech into
-text in 5.5 s, and got one word wrong: our app's name.
+text in 5.5 s, and got one word wrong: the app's name.
 
 Speculative decoding gave the same 128 tokens here, but that isn't guaranteed. In a check of
 ten 192-token Nano replies, nine matched and one split where two tokens were almost tied.
@@ -240,8 +240,8 @@ These are from earlier builds. Nano, with a 2,847-token prompt and a 64-token re
 Nano has since become faster at reading. It now takes in 256 tokens at once instead of 32,
 which raised a 15,829-token prompt from 220.6 to **337.4 tokens/s**.
 
-In our longest test, Nano read 139,888 tokens of this repository in 7 min 41 s and found all
-three facts we'd hidden in them. We ran that once.
+In my longest test, Nano read 139,888 tokens of this repository in 7 min 41 s and found all
+three facts I'd hidden in them. I ran that once.
 
 ### Expert cache policy
 
@@ -257,14 +257,14 @@ come faster:
 | The same prompt again | 8.8 tokens/s | **8.8 tokens/s** | 97 → 91 GB |
 
 Each use of an expert counts 2% less with every round. In a simulation of 1,414 reply
-tokens, that read the least from the SSD out of the rates we tried (1%, 2%, 5% and 10%).
+tokens, that read the least from the SSD out of the rates I tried (1%, 2%, 5% and 10%).
 
 The older Flash results under [Quality](#quality) were measured before this change. Rerunning
 the 12 long prompts now takes 437 s instead of 611 s, and reads 1,488 GB instead of 2,417 GB.
 
 ## Run it yourself
 
-You can grade our saved answers without any model. You only need Python 3.11 or newer, and
+You can grade my saved answers without any model. You only need Python 3.11 or newer, and
 macOS for the long answers:
 
 ```bash
@@ -305,7 +305,7 @@ build/public-tests/venv/bin/python benchmarks/public.py run --mode nano
 build/public-tests/venv/bin/python benchmarks/public.py score
 ```
 
-To grade our saved replies instead, add `--out benchmarks/results/final/public` to `score`.
+To grade my saved replies instead, add `--out benchmarks/results/final/public` to `score`.
 
 **Speed.** This runs five trials one token at a time, then five with speculative decoding:
 

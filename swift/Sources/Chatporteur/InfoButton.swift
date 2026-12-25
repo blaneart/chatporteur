@@ -14,9 +14,8 @@ struct InfoButton: View {
                 .frame(width: 18, height: 18).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help("What is this?")
         .accessibilityLabel("About \(topic.title)")
-        .popover(isPresented: $isShown, arrowEdge: .bottom) { InfoCard(topic: topic) }
+        .card(isPresented: $isShown) { InfoCard(topic: topic) }
     }
 }
 
@@ -29,6 +28,7 @@ struct InfoCard: View {
             ForEach(topic.paragraphs, id: \.self) { Text(LocalizedStringKey($0)) }
         }
         .font(.system(size: 12))
+        .foregroundStyle(Theme.ink)
         .fixedSize(horizontal: false, vertical: true)
         .frame(width: 290, alignment: .leading)
         .padding(14)
@@ -56,7 +56,7 @@ enum InfoTopic: CaseIterable {
         case .adapters: [
             "An adapter is a small add-on that changes how a model answers. Other people make them, not Chatporteur or Mistral.",
             "**Before you download one,** open its Hugging Face page. Check who made it, what it was trained for and its license.",
-            "Chatporteur checks that the files fit the model. For the adapters listed here, it also checks that they are the exact version we picked. It can't tell whether the answers are correct or safe.",
+            "Chatporteur checks that the files fit the model. For the adapters listed here, it also checks that they are the exact version it expects. It can't tell whether the answers are correct or safe.",
             "Don't rely on an adapter for medical, legal or money decisions.",
         ]
         case .strength: [

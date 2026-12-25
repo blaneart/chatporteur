@@ -270,9 +270,11 @@ private final class HTTPConnection: @unchecked Sendable {
             + "Access-Control-Allow-Methods: \(Self.allowMethods)\r\n"
     }
 
-    func respond(_ status: Int, json: Any) {
-        let body = Data(JSONText.encode(json).utf8)
-        write("HTTP/1.1 \(status) \(Self.reason(status))\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\n"
+    func respond(_ status: Int, json: Any) { respond(status, Data(JSONText.encode(json).utf8), type: "application/json") }
+    func respond(_ status: Int, text: String) { respond(status, Data(text.utf8), type: "text/plain; charset=utf-8") }
+
+    private func respond(_ status: Int, _ body: Data, type: String) {
+        write("HTTP/1.1 \(status) \(Self.reason(status))\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\n"
               + corsHeaders() + "Connection: close\r\n\r\n")
         write(body)
     }
@@ -321,6 +323,12 @@ public final class LocalHTTPServer: @unchecked Sendable {
         get { stateLock.withLock { _onEngineNeeded } }
         set { stateLock.withLock { _onEngineNeeded = newValue } }
     }
+    /// Turns the audio file at a URL into text, on a server thread. The second argument says whether the client has hung up.
+    /// Without this hook, audio is refused.
+    public var onTranscribe: (@Sendable (URL, @escaping () -> Bool) throws -> String)? {
+        get { stateLock.withLock { _onTranscribe } }
+        set { stateLock.withLock { _onTranscribe = newValue } }
+    }
     /// Fail the requests that wait for a model.
     public func engineUnavailable() { stateLock.withLock { _engineMisses += 1 } }
     /// What `/v1/models` lists until a model is attached.
@@ -345,6 +353,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
     private var _requestCount = 0
     private var _onEngineNeeded: (@Sendable () -> Void)?
     private var _engineMisses = 0
+    private var _onTranscribe: (@Sendable (URL, @escaping () -> Bool) throws -> String)?
     private var _activeRequests = 0
     private var _onActivityChanged: (@Sendable () -> Void)?
     private var _active: [ObjectIdentifier: HTTPConnection] = [:]
@@ -685,8 +694,10 @@ public final class LocalHTTPServer: @unchecked Sendable {
             messages(r, c)
         case ("POST", "/v1/messages/count_tokens"):
             countTokens(r, c)
+        case ("POST", "/v1/audio/transcriptions"):
+            transcribe(r, c)
         case (_, "/health"), (_, "/v1/models"), (_, "/v1/chat/completions"), (_, "/v1/responses"),
-             (_, "/v1/messages"), (_, "/v1/messages/count_tokens"):
+             (_, "/v1/messages"), (_, "/v1/messages/count_tokens"), (_, "/v1/audio/transcriptions"):
             c.respond(405, json: OpenAIAPI.error("method not allowed"))
         default:
             c.respond(404, json: OpenAIAPI.error("no route for \(r.method) \(r.path)", type: "not_found_error"))
@@ -973,6 +984,27 @@ public final class LocalHTTPServer: @unchecked Sendable {
             c.respond(200, json: ["input_tokens": try req.multimodalPrompt(tok, config: e.config).tokens.count])
         } catch {
             c.respond(400, json: AnthropicAPI.error("invalid_request_error", "\(error)"))
+        }
+    }
+
+    private func transcribe(_ r: HTTPRequest, _ c: HTTPConnection) {
+        guard let onTranscribe else {
+            c.respond(400, json: OpenAIAPI.error("This server can't transcribe audio. Use the server in the Chatporteur app.")); return
+        }
+        countActive(1)
+        defer { countActive(-1) }
+        do {
+            let request = try TranscriptionRequest.parse(r.body, contentType: r.headers["content-type"] ?? "")
+            let file = FileManager.default.temporaryDirectory.appendingPathComponent("transcription-\(UUID().uuidString)")
+                .appendingPathExtension(request.fileExtension.isEmpty ? "audio" : request.fileExtension)
+            defer { try? FileManager.default.removeItem(at: file) }
+            guard FileManager.default.createFile(atPath: file.path, contents: request.audio, attributes: [.posixPermissions: 0o600]) else {
+                c.respond(500, json: OpenAIAPI.error("could not save the audio", type: "server_error")); return
+            }
+            let text = try onTranscribe(file) { c.clientGone() }
+            if request.plainText { c.respond(200, text: text + "\n") } else { c.respond(200, json: ["text": text]) }
+        } catch {
+            c.respond(400, json: OpenAIAPI.error((error as? LocalizedError)?.errorDescription ?? "\(error)"))
         }
     }
 
