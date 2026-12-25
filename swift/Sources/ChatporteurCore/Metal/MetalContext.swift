@@ -1019,7 +1019,7 @@ public struct KernelEncoder {
     /// Sort the slots of a prompt chunk by expert and cut them into tiles of up to 24. No limit on `nSlots`.
     public func moeExpertTiles(indices: BufferRef, scores: BufferRef, table: MoETileTable, nSlots: Int, experts: Int,
                                latentDim: Int, hiddenDim: Int) throws {
-        precondition(experts <= 1_024 && latentDim % 64 == 0 && hiddenDim % 64 == 0)
+        precondition(experts <= 1_024)
         try use("moe_expert_tiles")
         set(indices, 0); set(scores, 1); set(table.args, 2); set(table.tiles, 3); set(table.slots, 4)
         setParams(MoETileParams(nSlots: Self.u(nSlots), nExperts: Self.u(experts), w1Groups: Self.u((hiddenDim + 15) / 16),
@@ -1032,6 +1032,7 @@ public struct KernelEncoder {
     public func affine2Tiles(w1: Bool, x: BufferRef, weight: BufferRef, scales: BufferRef, biases: BufferRef, out: BufferRef,
                              inDim: Int, outDim: Int, topK: Int, limit: Float, wStride: Int, sStride: Int,
                              table: MoETileTable) throws {
+        precondition(inDim % 64 == 0)
         try use(w1 ? "affine2_w1_tiles" : "affine2_w2_tiles")
         set(x, 0); set(weight, 1); set(scales, 2); set(biases, 3); set(table.tiles, 4); set(table.slots, 5); set(out, 6)
         setParams(MoEFastParams(inDim: Self.u(inDim), outDim: Self.u(outDim), topK: Self.u(topK), nSlots: 0, limit: limit,
@@ -1718,6 +1719,26 @@ public struct KernelEncoder {
         set(t.header, 7); set(t.expert, 8); set(t.count, 9); set(t.members, 10)
         set(coldWeight ?? weight, 11); set(coldRscale ?? rscale, 12)
         groups((outDim + 15) / 16, nTok * topK, threads: 128)
+    }
+
+    /// W1 (+ clamped ReLU2) or W2 (per-slot partial dots) for every tile of `table`. Same results as `oqh2W1Fast` /
+    /// `oqh2W2Fast`, up to the order of the additions. `rows`: rows stored per expert, fewer than `outDim` if pruned.
+    public func oqh2Tiles(w1: Bool, x: BufferRef, weight: BufferRef, rscale: BufferRef, rowIdx: BufferRef?, out: BufferRef,
+                          inDim: Int, outDim: Int, rows: Int, topK: Int, limit: Float, wStride: Int, rsStride: Int,
+                          idxStride: Int, hotSlots: Int? = nil, coldWeight: BufferRef? = nil, coldRscale: BufferRef? = nil,
+                          coldRowIdx: BufferRef? = nil, coldWStride: Int = 0, coldRSStride: Int = 0, coldIdxStride: Int = 0,
+                          table: MoETileTable) throws {
+        precondition(inDim % 128 == 0)
+        try use(w1 ? "oqh2_w1_tiles" : "oqh2_w2_tiles")
+        set(x, 0); set(weight, 1); set(rscale, 2); set(rowIdx ?? rscale, 3); set(table.tiles, 4); set(table.slots, 5); set(out, 6)
+        setParams(OqhMoEParams(inDim: Self.u(inDim), outDim: Self.u(outDim), packedRows: Self.u(rows), topK: Self.u(topK),
+                               nSlots: 0, limit: limit, wStride: Self.u(wStride), rsStride: Self.u(rsStride),
+                               idxStride: Self.u(idxStride), nTok: 0, grouped: 1, pruned: rowIdx != nil ? 1 : 0,
+                               hotSlots: hotSlots.map(Self.u) ?? 0xFFFF_FFFF, coldWStride: Self.u(coldWStride),
+                               coldRSStride: Self.u(coldRSStride), coldIdxStride: Self.u(coldIdxStride), halfH: 0), 7)
+        set(coldWeight ?? weight, 8); set(coldRscale ?? rscale, 9); set(coldRowIdx ?? rowIdx ?? rscale, 10)
+        encoder.dispatchThreadgroups(indirectBuffer: table.args.buffer, indirectBufferOffset: table.args.offset + (w1 ? 0 : 16),
+                                     threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
     }
 
     // ---- 13. Pixtral Vision & Multimodal Projector

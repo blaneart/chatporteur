@@ -14,12 +14,16 @@ public struct EngineOptions: Sendable {
     /// (32 x 3072 x 4 B per buffer); GDP rollback for blocks wider than `historyRows` uses snapshot + replay,
     /// so this does not scale the 786 KB-per-row GDP history.
     public var maxBatchRows: Int = 32
-    /// Prompt tokens read per chunk (up to 512), separate from `maxBatchRows` so that a longer chunk doesn't enlarge verify
+    /// Prompt tokens read per chunk (up to 1,024), separate from `maxBatchRows` so that a longer chunk doesn't enlarge verify
     /// blocks. Longer chunks are faster because more tokens share each expert's weights, and give bit-identical results
     /// (see `MistralEngine.blockRows`). On Nano 512 is only 2% faster than 256, and Stop waits for the chunk to finish.
-    /// Streamed experts cap it at 32 (oQh2) or 8 to stay within the cold-expert slab budget, and so does a `maxBatchRows`
-    /// below 32.
+    /// A `maxBatchRows` below 32 caps it, and so do streamed experts: at 8, except for oQh2, which uses
+    /// `streamedPrefillChunkRows`.
     public var prefillChunkRows: Int = 256
+    /// The same for oQh2 experts streamed from the SSD (Flash). A chunk reads each expert it needs once, so longer ones read
+    /// far less: 181 GB for a 2,345-token prompt instead of 804 GB in chunks of 32. The activation buffers take
+    /// 1.2 MB per token.
+    public var streamedPrefillChunkRows: Int = 1_024
     /// Verify blocks of up to this many rows roll GDP state back from a per-row history (786 KB/row/layer, CPU
     /// memcpy); wider blocks snapshot the block-start state and replay the accepted prefix on the GPU (exact: same
     /// kernel, inputs and order). 0 = always snapshot + replay: same speed on the 95B and ~200 MB less memory.
@@ -406,12 +410,14 @@ public final class MistralEngine: @unchecked Sendable {
     public let usesFP8Cache: Bool
     /// Rows in every activation buffer.
     let scratchRows: Int
-    /// Prompts are read in whole blocks of this many tokens, one or more per chunk. With resident 2-bit experts, every kernel
+    /// Prompts are read in whole blocks of this many tokens, one or more per chunk. With 2-bit experts, every kernel
     /// a chunk of whole blocks takes computes a row the same way whatever else is in the chunk, so the chunk size doesn't
     /// change the results by even a bit.
     /// The sparse-attention indexer also scores one block at a time: its buffer has a float per row and context token,
     /// which `MistralModelConfig.kvCacheBytes` counts for 32 rows.
     public static let blockRows = 32
+    /// Slots `moe_expert_tiles` can tell apart. Streamed experts are numbered by slab slot: hot ones, then staged ones.
+    static let maxExpertSlots = 1_024
     let historyRows: Int
     let eps: Float
     let moeTable: MoEGroupTable
@@ -675,16 +681,14 @@ public final class MistralEngine: @unchecked Sendable {
         }
         self.streamer = streamer
         let allOqh2 = streamer.map { !$0.manifest.layers.isEmpty && $0.manifest.layers.values.allSatisfy { $0.mode == "oqh2" } } ?? false
-        // The grouped oQh2 kernels take 1,024 slots, i.e. 102 rows of 10 experts.
-        let resident = w.tensorNames.contains { $0.hasSuffix(".w1.rscale") } ? 1_024 / max(1, config.numExpertsPerTok) : 512
-        let chunkCap = streamer == nil ? resident : (allOqh2 ? 32 : 8)
-        let rows = max(1, min(chunkCap, options.prefillChunkRows, maxRows < Self.blockRows ? maxRows : .max))
+        let wanted = allOqh2 ? options.streamedPrefillChunkRows : min(options.prefillChunkRows, streamer == nil ? 1_024 : 8)
+        let rows = max(1, min(1_024, wanted, maxRows < Self.blockRows ? maxRows : .max))
         self.chunkRows = rows > Self.blockRows ? rows / Self.blockRows * Self.blockRows : rows
         self.scratchRows = max(maxRows, chunkRows)
         let useSharedCold = options.sharedColdSlab && allOqh2
         let coldSlots: Int
         if let cs = options.coldSlots {
-            coldSlots = cs
+            coldSlots = min(cs, Self.maxExpertSlots - config.nRoutedExperts)
         } else if useSharedCold {
             coldSlots = PackedExperts.sharedColdSlots(config: config)
         } else if let st = streamer {
@@ -1653,6 +1657,17 @@ public final class MistralEngine: @unchecked Sendable {
         gpuSecondsTotal += s.gpuSeconds
     }
 
+    struct PromptInterrupted: Error {}
+
+    /// The recurrent states, which every prompt chunk overwrites. Context rows are only appended, so putting these back is
+    /// enough to undo a chunk that stopped halfway.
+    private func recurrentStates() throws -> [(MTLBuffer, Data)] {
+        try flushPendingReplay()
+        return layers.compactMap(\.gdp).flatMap { [$0.convState, gdpState($0)] }.map {
+            ($0, Data(bytes: $0.contents(), count: $0.length))
+        }
+    }
+
     /// CPU copy of the current state, which must hold exactly `tokens` (GPU idle; buffers are shared storage).
     /// Full append-only KV pages covered by an existing prefix snapshot in `sessionPool` are reused by reference.
     func captureSnapshot(kind: SessionSnapshot.Kind, tokens: [Int], mediaSpans: [MediaSpan] = [],
@@ -1956,9 +1971,12 @@ public final class MistralEngine: @unchecked Sendable {
     /// When `treeSplit > 0`, rows `0..<treeSplit` form branch A (`x0, a1..`) and rows `treeSplit..<T` form branch B (`b1..`) forked from `x0`.
     /// When `discardGDPState == true` (single-shot self-speculation Turbo draft), GDP reads the exact committed state
     /// (with pending prefix replay + conv rollback folded in registers) without mutating committed GDP/conv buffers!
+    /// `goOn` is asked before every layer, with the number of finished ones. If it says no, this throws `PromptInterrupted`
+    /// before `hidden` is written.
     func encodeForward(_ s: GPUSession, rows T: Int, capture: Bool, treeSplit: Int = 0,
                        discardGDPState: Bool = false,
                        tokenStartPos: Int? = nil,
+                       goOn: (_ layersDone: Int) -> Bool = { _ in true },
                        hook: ((_ stage: String, _ session: GPUSession) throws -> Void)? = nil) throws {
         let c = config
         let D = c.hiddenSize, S = c.numResidualStreams
@@ -1980,7 +1998,8 @@ public final class MistralEngine: @unchecked Sendable {
         try hook?("embed", s)
         try s.ke.broadcastStreams(h: ref(sc.h), streams: ref(sc.streams), rows: T, streamsCount: S, dim: D)
         var sharedSel: Int? = nil
-        for layer in layers {
+        for (layersDone, layer) in layers.enumerated() {
+            guard goOn(layersDone) else { throw PromptInterrupted() }
             // 1. Zero-Sync Resident-Only GPU-Direct Fast Path (`expertCacheBias < 0` during warm decode):
             // Routes directly among hot-slab experts on GPU via `slotLUT` (writing slot indices to `moeIds`),
             // executing the entire 87-layer forward in ONE Metal command buffer with ZERO CPU syncs & ZERO preads!
@@ -1991,13 +2010,7 @@ public final class MistralEngine: @unchecked Sendable {
                (allowPartialResidentDraft ? (st.warmFraction >= 0.55) : st.isCacheWarm), let (sgn1, sgn2) = signs {
                 let K = c.numExpertsPerTok, L = c.moeLatentSize, I = c.moeIntermediateSize
                 let lim = c.activationTanhClampScale
-                let slab = st.slab, rec = slab.recordBytes, lay = slab.layout
-                guard let w1w = slab.segmentRef("w1.weight"), let w1rs = slab.segmentRef("w1.rscale"),
-                      let w2w = slab.segmentRef("w2.weight"), let w2rs = slab.segmentRef("w2.rscale") else {
-                    throw SafetensorsError.missingTensor("packed oqh2 layer \(st.layerIdx) segments/signs")
-                }
-                let rowIdx = slab.segmentRef("w1.row_idx")
-                let packedRows = lay.packedHiddenDims ?? I
+                let expertWeights = try Oqh2Weights(st, hiddenDim: I)
                 try s.ke.wideRead2RMS(streams: ref(sc.streams), readLogit1: layer.attnWR.read, weight1: layer.inputNorm,
                                       readLogit2: sr, weight2: sn, out1: ref(sc.mixIn), out2: ref(sc.shortIn),
                                       rows: T, streamsCount: S, dim: D, eps: eps, precomputed: true)
@@ -2019,7 +2032,7 @@ public final class MistralEngine: @unchecked Sendable {
                 // active expert and the edge boundary MoE layers (first 2 & final 2) with +2 active experts & J>=2,
                 // keeping unique experts compact (~5.5-6.5) across the 18 heavy unpruned middle layers.
                 let isEdge = (layer.spec.index <= 4) || (layer.spec.index >= c.numHiddenLayers - 5)
-                let isEarlyPruned = (rowIdx != nil)
+                let isEarlyPruned = (expertWeights.rowIdx != nil)
                 let layerMaxK = starveExactRefresh ? 0 : (routerMaxK > 0 ? min(K, routerMaxK + (isEdge ? 2 : (isEarlyPruned ? 1 : 0))) : 0)
                 let layerMinK = starveExactRefresh ? K : (routerMaxK > 0 ? min(layerMaxK, routerMinK + (isEdge ? 1 : 0)) : routerMinK)
                 let layerTrueMaxK = (starveExactRefresh || layerMaxK >= 4) ? K : layerMaxK
@@ -2044,24 +2057,8 @@ public final class MistralEngine: @unchecked Sendable {
                 try s.ke.clampedReLU2(x: ref(sc.sharedH), out: ref(sc.sharedH), count: T * shW1.outDim, clamp: lim)
                 try shW2.encode(s.ke, x: ref(sc.sharedH), out: ref(sc.ffnOut), rows: T, accumulate: false)
                 try encodeLoRA(s.ke, .sharedW2(layer.spec.index), x: ref(sc.sharedH), out: ref(sc.ffnOut), rows: T)
-                var table: MoEGroupTable?
-                if fastMoEKernel && T > 1 {
-                    try s.ke.moeExpertGroup(indices: ref(sc.moeIds), scores: ref(sc.moeW), table: moeTable,
-                                            nSlots: T * K, nTok: T)
-                    table = moeTable
-                }
-                if rowIdx != nil { try s.ke.zeroF32(out: ref(sc.moeH), count: fastHalfMath ? ((T * K * I + 1) / 2) : (T * K * I)) }
-                try s.ke.oqh2W1Fast(x: ref(sc.routedRot), weight: w1w, rscale: w1rs, rowIdx: rowIdx,
-                                    indices: ref(sc.moeIds), scores: ref(sc.moeW), out: ref(sc.moeH),
-                                    inDim: L, outDim: I, packedRows: packedRows, topK: K, nTok: T, limit: lim,
-                                    wStride: rec / 4, rsStride: rec / 2, idxStride: rowIdx != nil ? rec / 2 : 0,
-                                    table: table, halfMath: fastHalfMath, halfH: fastHalfMath)
-                try s.ke.oqhHadamard256(x: ref(sc.moeH), signs: sgn2, out: ref(sc.moeH), rows: T * K, dim: I,
-                                        scores: ref(sc.moeW), halfIO: fastHalfMath)
-                try s.ke.oqh2W2Fast(h: ref(sc.moeH), weight: w2w, rscale: w2rs,
-                                    indices: ref(sc.moeIds), scores: ref(sc.moeW), part: ref(sc.moePart),
-                                    inDim: I, outDim: L, topK: K, nTok: T, wStride: rec / 4, rsStride: rec / 2,
-                                    table: table, halfMath: fastHalfMath, halfH: fastHalfMath)
+                try encodeOqh2Experts(s, rows: T, xRot: ref(sc.routedRot), idx: ref(sc.moeIds), sco: ref(sc.moeW), h: ref(sc.moeH),
+                                      part: ref(sc.moePart), weights: expertWeights, signs2: sgn2, skipOtherWaves: false)
                 try s.ke.moeWSumRMSNorm(part: ref(sc.moePart), scores: ref(sc.moeW), weight: m.expertNorm,
                                         raw: ref(sc.routedOut), out: ref(sc.routedNormed), rows: T, dim: L, topK: K, eps: eps)
                 try m.up.encode(s.ke, x: ref(sc.routedNormed), out: ref(sc.ffnOut), rows: T, accumulate: true)
@@ -2113,21 +2110,8 @@ public final class MistralEngine: @unchecked Sendable {
                     scP.update(from: allScores, count: allScores.count)
                 }
 
-                let slab = st.slab, rec = slab.recordBytes, lay = slab.layout
-                guard let w1w = slab.segmentRef("w1.weight"), let w1rs = slab.segmentRef("w1.rscale"),
-                      let w2w = slab.segmentRef("w2.weight"), let w2rs = slab.segmentRef("w2.rscale") else {
-                    throw SafetensorsError.missingTensor("packed oqh2 layer \(st.layerIdx) segments/signs")
-                }
-                let rowIdx = slab.segmentRef("w1.row_idx")
-                let packedRows = lay.packedHiddenDims ?? I
-                let coldSlab = st.sharedColdSlab
-                let coldRec = coldSlab?.recordBytes ?? rec
-                let cw1w = coldSlab?.segmentRef("w1.weight", layout: lay)
-                let cw1rs = coldSlab?.segmentRef("w1.rscale", layout: lay)
-                let cw1ri = coldSlab?.segmentRef("w1.row_idx", layout: lay)
-                let cw2w = coldSlab?.segmentRef("w2.weight", layout: lay)
-                let cw2rs = coldSlab?.segmentRef("w2.rscale", layout: lay)
-                let hotLimit: Int? = coldSlab != nil ? st.hotSlots : nil
+                let slab = st.slab, lay = slab.layout, coldSlab = st.sharedColdSlab
+                let expertWeights = try Oqh2Weights(st, hiddenDim: I)
 
                 func encodeOverlapCB_B() throws {
                     if let g = layer.gdp {
@@ -2156,29 +2140,9 @@ public final class MistralEngine: @unchecked Sendable {
                 }
 
                 func encodeOqhWave(passIndicesToHadamard: Bool) throws {
-                    var table: MoEGroupTable?
-                    if fastMoEKernel && T > 1 {
-                        try s.ke.moeExpertGroup(indices: ref(sc.moeSlotIds), scores: ref(sc.moeW), table: moeTable,
-                                                nSlots: T * K, nTok: T)
-                        table = moeTable
-                    }
-                    if rowIdx != nil { try s.ke.zeroF32(out: ref(sc.moeH), count: fastHalfMath ? ((T * K * I + 1) / 2) : (T * K * I)) }
-                    try s.ke.oqh2W1Fast(x: ref(sc.routedRot), weight: w1w, rscale: w1rs, rowIdx: rowIdx,
-                                        indices: ref(sc.moeSlotIds), scores: ref(sc.moeW), out: ref(sc.moeH),
-                                        inDim: L, outDim: I, packedRows: packedRows, topK: K, nTok: T, limit: lim,
-                                        wStride: rec / 4, rsStride: rec / 2, idxStride: rowIdx != nil ? rec / 2 : 0,
-                                        table: table, hotSlots: hotLimit, coldWeight: cw1w, coldRscale: cw1rs,
-                                        coldRowIdx: cw1ri, coldWStride: coldRec / 4, coldRSStride: coldRec / 2,
-                                        coldIdxStride: cw1ri != nil ? coldRec / 2 : 0, halfMath: fastHalfMath, halfH: fastHalfMath)
-                    try s.ke.oqhHadamard256(x: ref(sc.moeH), signs: sgn2, out: ref(sc.moeH), rows: T * K, dim: I,
-                                            scores: ref(sc.moeW),
-                                            indices: passIndicesToHadamard ? ref(sc.moeSlotIds) : nil,
-                                            halfIO: fastHalfMath)
-                    try s.ke.oqh2W2Fast(h: ref(sc.moeH), weight: w2w, rscale: w2rs,
-                                        indices: ref(sc.moeSlotIds), scores: ref(sc.moeW), part: ref(sc.moePart),
-                                        inDim: I, outDim: L, topK: K, nTok: T, wStride: rec / 4, rsStride: rec / 2,
-                                        table: table, hotSlots: hotLimit, coldWeight: cw2w, coldRscale: cw2rs,
-                                        coldWStride: coldRec / 4, coldRSStride: coldRec / 2, halfMath: fastHalfMath, halfH: fastHalfMath)
+                    try encodeOqh2Experts(s, rows: T, xRot: ref(sc.routedRot), idx: ref(sc.moeSlotIds), sco: ref(sc.moeW),
+                                          h: ref(sc.moeH), part: ref(sc.moePart), weights: expertWeights, signs2: sgn2,
+                                          skipOtherWaves: passIndicesToHadamard)
                 }
 
                 if st.maxColdStagingNeeded(for: allIds, scores: allScores) <= st.coldSlots {
@@ -2650,6 +2614,89 @@ public final class MistralEngine: @unchecked Sendable {
         }
     }
 
+    /// Where the kernels find a layer's oQh2 experts: one array of slots, plus the shared staging slab of a streamed layer.
+    struct Oqh2Weights {
+        let w1: (BufferRef, BufferRef), w2: (BufferRef, BufferRef)
+        let s1: (Int, Int), s2: (Int, Int)
+        /// Rows stored per expert in W1. `rowIdx` says which ones when dead rows were pruned.
+        let rows: Int
+        var rowIdx: BufferRef? = nil
+        var idxStride = 0
+        var hotSlots: Int? = nil
+        var cold1: (BufferRef, BufferRef)? = nil, cold2: (BufferRef, BufferRef)? = nil
+        var coldRowIdx: BufferRef? = nil
+        var coldRecord = 0
+
+        init(w1: (BufferRef, BufferRef), w2: (BufferRef, BufferRef), s1: (Int, Int), s2: (Int, Int), rows: Int) {
+            self.w1 = w1; self.w2 = w2; self.s1 = s1; self.s2 = s2; self.rows = rows
+        }
+
+        init(_ st: StreamedExpertLayer, hiddenDim: Int) throws {
+            let slab = st.slab, rec = slab.recordBytes, lay = slab.layout
+            guard let a = slab.segmentRef("w1.weight"), let b = slab.segmentRef("w1.rscale"),
+                  let c = slab.segmentRef("w2.weight"), let d = slab.segmentRef("w2.rscale") else {
+                throw SafetensorsError.missingTensor("packed oqh2 layer \(st.layerIdx) segments/signs")
+            }
+            self.init(w1: (a, b), w2: (c, d), s1: (rec / 4, rec / 2), s2: (rec / 4, rec / 2), rows: lay.packedHiddenDims ?? hiddenDim)
+            rowIdx = slab.segmentRef("w1.row_idx")
+            idxStride = rowIdx != nil ? rec / 2 : 0
+            guard let cold = st.sharedColdSlab else { return }
+            func pair(_ x: String, _ y: String) -> (BufferRef, BufferRef)? {
+                guard let a = cold.segmentRef(x, layout: lay), let b = cold.segmentRef(y, layout: lay) else { return nil }
+                return (a, b)
+            }
+            hotSlots = st.hotSlots
+            cold1 = pair("w1.weight", "w1.rscale"); cold2 = pair("w2.weight", "w2.rscale")
+            coldRowIdx = cold.segmentRef("w1.row_idx", layout: lay)
+            coldRecord = cold.recordBytes
+        }
+    }
+
+    /// Routed oQh2 experts from the rotated input to the per-slot partial sums in `part`. Slots with a negative index
+    /// belong to another wave: they are skipped, and `skipOtherWaves` keeps the Hadamard step off them too.
+    func encodeOqh2Experts(_ s: GPUSession, rows n: Int, xRot: BufferRef, idx: BufferRef, sco: BufferRef, h: BufferRef,
+                           part: BufferRef, weights w: Oqh2Weights, signs2: BufferRef, skipOtherWaves: Bool) throws {
+        let K = config.numExpertsPerTok, L = config.moeLatentSize, I = config.moeIntermediateSize
+        let lim = config.activationTanhClampScale
+        // Whole blocks of a prompt take the tiles, which always compute in FP32 and add in one order. See `blockRows`.
+        let tiled = fastMoEKernel && n >= Self.blockRows, half = fastHalfMath && !tiled
+        let coldW = w.coldRecord / 4, coldRS = w.coldRecord / 2, coldIdx = w.coldRowIdx != nil ? w.coldRecord / 2 : 0
+        var table: MoEGroupTable?
+        if tiled {
+            try s.ke.moeExpertTiles(indices: idx, scores: sco, table: moeTiles, nSlots: n * K, experts: Self.maxExpertSlots,
+                                    latentDim: L, hiddenDim: w.rows)
+        } else if fastMoEKernel && n > 1 {
+            try s.ke.moeExpertGroup(indices: idx, scores: sco, table: moeTable, nSlots: n * K, nTok: n)
+            table = moeTable
+        }
+        if w.rowIdx != nil { try s.ke.zeroF32(out: h, count: half ? ((n * K * I + 1) / 2) : (n * K * I)) }
+        if tiled {
+            try s.ke.oqh2Tiles(w1: true, x: xRot, weight: w.w1.0, rscale: w.w1.1, rowIdx: w.rowIdx, out: h, inDim: L, outDim: I,
+                               rows: w.rows, topK: K, limit: lim, wStride: w.s1.0, rsStride: w.s1.1, idxStride: w.idxStride,
+                               hotSlots: w.hotSlots, coldWeight: w.cold1?.0, coldRscale: w.cold1?.1, coldRowIdx: w.coldRowIdx,
+                               coldWStride: coldW, coldRSStride: coldRS, coldIdxStride: coldIdx, table: moeTiles)
+        } else {
+            try s.ke.oqh2W1Fast(x: xRot, weight: w.w1.0, rscale: w.w1.1, rowIdx: w.rowIdx, indices: idx, scores: sco, out: h,
+                                inDim: L, outDim: I, packedRows: w.rows, topK: K, nTok: n, limit: lim,
+                                wStride: w.s1.0, rsStride: w.s1.1, idxStride: w.idxStride, table: table,
+                                hotSlots: w.hotSlots, coldWeight: w.cold1?.0, coldRscale: w.cold1?.1, coldRowIdx: w.coldRowIdx,
+                                coldWStride: coldW, coldRSStride: coldRS, coldIdxStride: coldIdx, halfMath: half, halfH: half)
+        }
+        try s.ke.oqhHadamard256(x: h, signs: signs2, out: h, rows: n * K, dim: I, scores: sco,
+                                indices: skipOtherWaves ? idx : nil, halfIO: half)
+        if tiled {
+            try s.ke.oqh2Tiles(w1: false, x: h, weight: w.w2.0, rscale: w.w2.1, rowIdx: nil, out: part, inDim: I, outDim: L,
+                               rows: L, topK: K, limit: 0, wStride: w.s2.0, rsStride: w.s2.1, idxStride: 0,
+                               hotSlots: w.hotSlots, coldWeight: w.cold2?.0, coldRscale: w.cold2?.1,
+                               coldWStride: coldW, coldRSStride: coldRS, table: moeTiles)
+        } else {
+            try s.ke.oqh2W2Fast(h: h, weight: w.w2.0, rscale: w.w2.1, indices: idx, scores: sco, part: part,
+                                inDim: I, outDim: L, topK: K, nTok: n, wStride: w.s2.0, rsStride: w.s2.1, table: table,
+                                hotSlots: w.hotSlots, coldWeight: w.cold2?.0, coldRscale: w.cold2?.1,
+                                coldWStride: coldW, coldRSStride: coldRS, halfMath: half, halfH: half)
+        }
+    }
+
     func encodeMoE(_ s: GPUSession, _ m: MoELayer, ffnIn: BufferRef, shortIn: BufferRef, out: BufferRef,
                    rows T: Int, isMTP: Bool = false, layerIdx: Int = -1, treeSplit: Int = 0) throws {
         let c = config
@@ -2735,7 +2782,7 @@ public final class MistralEngine: @unchecked Sendable {
                          s1: (Int, Int), s2: (Int, Int)) throws {
             if n >= Self.blockRows {
                 // Streamed experts are numbered by slab slot, which can exceed the number of experts.
-                try s.ke.moeExpertTiles(indices: idx, scores: sco, table: moeTiles, nSlots: n * K, experts: 1_024,
+                try s.ke.moeExpertTiles(indices: idx, scores: sco, table: moeTiles, nSlots: n * K, experts: Self.maxExpertSlots,
                                         latentDim: L, hiddenDim: I)
                 try s.ke.affine2Tiles(w1: true, x: x, weight: w1.0, scales: w1.1, biases: w1.2, out: h, inDim: L, outDim: I,
                                       topK: K, limit: lim, wStride: s1.0, sStride: s1.1, table: moeTiles)
@@ -2755,34 +2802,13 @@ public final class MistralEngine: @unchecked Sendable {
         }
 
         func oqh2Experts(n: Int, x: BufferRef, xRot: BufferRef, idx: BufferRef, sco: BufferRef, h: BufferRef, part: BufferRef,
-                         w1: (BufferRef, BufferRef), w2: (BufferRef, BufferRef), rowIdx: BufferRef?, packedRows: Int,
-                         signs1: BufferRef, signs2: BufferRef, s1: (Int, Int), s2: (Int, Int), idxStride: Int,
-                         hotSlots: Int? = nil, cw1: (BufferRef, BufferRef)? = nil, cw2: (BufferRef, BufferRef)? = nil,
-                         crowIdx: BufferRef? = nil, coldRec: Int = 0,
+                         weights: Oqh2Weights, signs1: BufferRef, signs2: BufferRef,
                          skipInputHadamard: Bool = false, passIndicesToHadamard: Bool = false) throws {
             if !skipInputHadamard {
                 try s.ke.oqhHadamard256(x: x, signs: signs1, out: xRot, rows: n, dim: L)
             }
-            var table: MoEGroupTable?
-            if fastMoEKernel && n > 1 {
-                try s.ke.moeExpertGroup(indices: idx, scores: sco, table: moeTable, nSlots: n * K, nTok: n)
-                table = moeTable
-            }
-            if rowIdx != nil {
-                try s.ke.zeroF32(out: h, count: fastHalfMath ? ((n * K * I + 1) / 2) : (n * K * I))
-            }
-            try s.ke.oqh2W1Fast(x: xRot, weight: w1.0, rscale: w1.1, rowIdx: rowIdx, indices: idx, scores: sco, out: h,
-                                inDim: L, outDim: I, packedRows: packedRows, topK: K, nTok: n, limit: lim,
-                                wStride: s1.0, rsStride: s1.1, idxStride: idxStride, table: table,
-                                hotSlots: hotSlots, coldWeight: cw1?.0, coldRscale: cw1?.1, coldRowIdx: crowIdx,
-                                coldWStride: coldRec / 4, coldRSStride: coldRec / 2,
-                                coldIdxStride: crowIdx != nil ? coldRec / 2 : 0, halfMath: fastHalfMath, halfH: fastHalfMath)
-            try s.ke.oqhHadamard256(x: h, signs: signs2, out: h, rows: n * K, dim: I, scores: sco,
-                                    indices: passIndicesToHadamard ? idx : nil, halfIO: fastHalfMath)
-            try s.ke.oqh2W2Fast(h: h, weight: w2.0, rscale: w2.1, indices: idx, scores: sco, part: part,
-                                inDim: I, outDim: L, topK: K, nTok: n, wStride: s2.0, rsStride: s2.1, table: table,
-                                hotSlots: hotSlots, coldWeight: cw2?.0, coldRscale: cw2?.1,
-                                coldWStride: coldRec / 4, coldRSStride: coldRec / 2, halfMath: fastHalfMath, halfH: fastHalfMath)
+            try encodeOqh2Experts(s, rows: n, xRot: xRot, idx: idx, sco: sco, h: h, part: part, weights: weights,
+                                  signs2: signs2, skipOtherWaves: passIndicesToHadamard)
         }
 
         func experts(rows: Range<Int>, indices: MTLBuffer,
@@ -2795,33 +2821,15 @@ public final class MistralEngine: @unchecked Sendable {
                 let part = ref(sc.moePart, floats: r0 * K * L)
                 switch m.experts {
                 case .oqh2(let w1, let w2, let sgn1, let sgn2, let s1, let s2):
-                    try oqh2Experts(n: n, x: x, xRot: xRot, idx: idx, sco: sco, h: h, part: part, w1: w1, w2: w2,
-                                    rowIdx: nil, packedRows: I, signs1: sgn1, signs2: sgn2, s1: s1, s2: s2, idxStride: 0,
+                    try oqh2Experts(n: n, x: x, xRot: xRot, idx: idx, sco: sco, h: h, part: part,
+                                    weights: Oqh2Weights(w1: w1, w2: w2, s1: s1, s2: s2, rows: I), signs1: sgn1, signs2: sgn2,
                                     skipInputHadamard: skipInputHadamard, passIndicesToHadamard: passIndicesToHadamard)
                 case .streamed(let st, let signs):
-                    let slab = st.slab, rec = slab.recordBytes, lay = slab.layout
-                    guard let (sgn1, sgn2) = signs,
-                          let w1w = slab.segmentRef("w1.weight"), let w1rs = slab.segmentRef("w1.rscale"),
-                          let w2w = slab.segmentRef("w2.weight"), let w2rs = slab.segmentRef("w2.rscale") else {
+                    guard let (sgn1, sgn2) = signs else {
                         throw SafetensorsError.missingTensor("packed oqh2 layer \(st.layerIdx) segments/signs")
                     }
-                    let rowIdx = slab.segmentRef("w1.row_idx")
-                    let packedRows = lay.packedHiddenDims ?? I
-                    let cs = st.sharedColdSlab
-                    let cw1: (BufferRef, BufferRef)? = cs.flatMap { c in
-                        guard let a = c.segmentRef("w1.weight", layout: lay), let b = c.segmentRef("w1.rscale", layout: lay) else { return nil }
-                        return (a, b)
-                    }
-                    let cw2: (BufferRef, BufferRef)? = cs.flatMap { c in
-                        guard let a = c.segmentRef("w2.weight", layout: lay), let b = c.segmentRef("w2.rscale", layout: lay) else { return nil }
-                        return (a, b)
-                    }
                     try oqh2Experts(n: n, x: x, xRot: xRot, idx: idx, sco: sco, h: h, part: part,
-                                    w1: (w1w, w1rs), w2: (w2w, w2rs), rowIdx: rowIdx, packedRows: packedRows,
-                                    signs1: sgn1, signs2: sgn2, s1: (rec / 4, rec / 2), s2: (rec / 4, rec / 2),
-                                    idxStride: rowIdx != nil ? rec / 2 : 0,
-                                    hotSlots: cs != nil ? st.hotSlots : nil, cw1: cw1, cw2: cw2,
-                                    crowIdx: cs?.segmentRef("w1.row_idx", layout: lay), coldRec: cs?.recordBytes ?? 0,
+                                    weights: try Oqh2Weights(st, hiddenDim: I), signs1: sgn1, signs2: sgn2,
                                     skipInputHadamard: skipInputHadamard, passIndicesToHadamard: passIndicesToHadamard)
                 default: break
                 }
@@ -3291,10 +3299,10 @@ public final class MistralEngine: @unchecked Sendable {
             Array(UnsafeBufferPointer(start: b.contents().assumingMemoryBound(to: Float.self), count: n))
         }
         let s = try makeSession()
-        try encodeForward(s, rows: T, capture: false) { stage, sess in
+        try encodeForward(s, rows: T, capture: false, hook: { stage, sess in
             try sess.sync()
             out.append((stage, stage == "embed" ? grab(self.scratch.h, T * D) : grab(self.scratch.streams, T * S * D)))
-        }
+        })
         try head.encode(s.ke, x: ref(scratch.hidden, floats: (T - 1) * D), out: ref(scratch.logits), rows: 1)
         try s.end()
         out.append(("hidden", grab(scratch.hidden, T * D)))
@@ -4204,8 +4212,21 @@ public final class MistralEngine: @unchecked Sendable {
             let chunk = prompt[i..<end].map { Int32($0) }
             let isLast = end == prompt.count
             writeTokens(chunk, to: scratch.tokens)
+            // A long chunk of streamed experts can take many seconds, so it reports progress and can be stopped halfway.
+            let slow = streamer != nil && chunk.count > Self.blockRows
+            let states = slow ? try recurrentStates() : []
             let s = try session()
-            try encodeForward(s, rows: chunk.count, capture: false, tokenStartPos: i)
+            do {
+                try encodeForward(s, rows: chunk.count, capture: false, tokenStartPos: i, goOn: { done in
+                    guard slow else { return true }
+                    if done > 0 { emit(.promptProgress(processed: i + chunk.count * done / self.layers.count, total: prompt.count)) }
+                    return cancel?() != true
+                })
+            } catch is PromptInterrupted {
+                try finishSession(s)
+                for (buffer, data) in states { data.withUnsafeBytes { _ = memcpy(buffer.contents(), $0.baseAddress!, data.count) } }
+                return stopReading(at: i)
+            }
             if isLast {
                 if pureGreedy { try encodeArgmax(s, x: ref(scratch.hidden, floats: (chunk.count - 1) * D), rows: 1) }
                 else { try sampleLast(s, row: chunk.count - 1) }
