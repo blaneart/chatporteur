@@ -1060,6 +1060,17 @@ public final class AppState {
         return selectedModel == .nano
     }
 
+    /// All running downloads from the download window together, or nil. Adapters show theirs in their own tab.
+    public var downloadProgress: DownloadProgress? {
+        let running = [(downloads.active != nil, downloads.progress), (flashVision.isActive, flashVision.progress), (voxtral.isActive, voxtral.progress)]
+            .filter(\.0).map { $0.1 ?? DownloadProgress(message: "Starting…", received: 0, total: 0) }
+        guard running.count > 1 else { return running.first }
+        return DownloadProgress(message: "\(running.count) downloads", received: running.reduce(0) { $0 + $1.received },
+                                total: running.reduce(0) { $0 + $1.total })
+    }
+
+    public var hasPausedDownload: Bool { !downloads.resumable.isEmpty || flashVision.canResume || voxtral.canResume }
+
     /// The Flash in use, or else the one this app downloaded.
     private var flashFolder: URL? {
         if selectedModel == .flash, Self.hasCheckpoint(at: modelPath) { return URL(fileURLWithPath: modelPath) }

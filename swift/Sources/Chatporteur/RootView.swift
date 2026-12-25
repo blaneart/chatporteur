@@ -107,6 +107,7 @@ struct StatusChromeRow: View {
             Spacer(minLength: 4)
             WorkspaceTabs()
             Spacer(minLength: 4)
+            DownloadsButton()
             ChromeButton(symbol: "slider.horizontal.3", help: "Toggle Inspector (⌘I)", active: state.isInspectorVisible) {
                 state.isInspectorVisible.toggle()
             }
@@ -114,6 +115,51 @@ struct StatusChromeRow: View {
         .padding(.leading, state.isSidebarVisible ? 12 : 80)
         .padding(.trailing, 12)
         .frame(height: Self.height)
+    }
+}
+
+/// Opens the download window. Shows how far a running download is, and a dot while one is paused.
+private struct DownloadsButton: View {
+    @Environment(AppState.self) private var state
+    @State private var hovering = false
+
+    var body: some View {
+        let progress = state.downloadProgress
+        Button { state.downloads.isPresented = true } label: {
+            HStack(spacing: 6) {
+                if let progress {
+                    ZStack {
+                        Circle().stroke(Theme.separator, lineWidth: 2.5)
+                        Circle().trim(from: 0, to: progress.fraction).rotation(.degrees(-90))
+                            .stroke(Theme.ember, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                    }
+                    .frame(width: 14, height: 14)
+                    Text(progress.fraction, format: .percent.precision(.fractionLength(0)).rounded(rule: .down))
+                        .font(.system(size: 11.5, weight: .medium)).monospacedDigit().foregroundStyle(Theme.ink)
+                } else {
+                    Image(systemName: "arrow.down.circle")
+                        .font(.system(size: 14, weight: .medium)).foregroundStyle(.secondary)
+                        .overlay(alignment: .topTrailing) {
+                            if state.hasPausedDownload { Circle().fill(Theme.ember).frame(width: 6, height: 6).offset(x: 2, y: -2) }
+                        }
+                }
+            }
+            .padding(.horizontal, progress == nil ? 0 : 9)
+            .frame(minWidth: 30).frame(height: 28)
+            .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(progress == nil ? Color.primary.opacity(hovering ? 0.07 : 0) : Theme.soft.opacity(hovering ? 1 : 0.7)))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .tip(tip(progress), edge: .bottom)
+        .accessibilityLabel(tip(progress))
+    }
+
+    private func tip(_ progress: DownloadProgress?) -> String {
+        guard let progress else { return state.hasPausedDownload ? "A download is paused. Click to resume it" : "Download models" }
+        guard progress.total > 0 else { return progress.message }
+        return progress.message + String(format: " · %.1f of %.1f GiB", Double(progress.received) / 1_073_741_824, Double(progress.total) / 1_073_741_824)
     }
 }
 

@@ -123,6 +123,34 @@ final class ModelDownloadTests: XCTestCase {
         XCTAssertEqual(try MistralModelConfig.load(path: folder.path).vision?.numHiddenLayers, 30)
     }
 
+    func testTheMainWindowShowsRunningDownloads() async throws {
+        let folder = root.appendingPathComponent("flash")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for name in ["config.json", "a.safetensors"] { try Data("{}".utf8).write(to: folder.appendingPathComponent(name)) }
+        let vision = FlashVisionDownload { url in
+            var installer = FlashVisionInstaller(folder: url)
+            installer.fetch = { file, _, progress in progress(file.size / 4); try await Task.sleep(for: .seconds(60)) }
+            return installer
+        }
+        let suite = "ModelDownloadTests.\(UUID().uuidString)"
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let s = AppState(store: ConversationStore(directory: root.appendingPathComponent("chats")), defaults: UserDefaults(suiteName: suite)!,
+                         sampleMemory: false, downloads: ModelDownloads(root: root.appendingPathComponent("models")), flashVision: vision)
+        s.selectModel(.flash)
+        s.modelPath = folder.path
+        XCTAssertNil(s.downloadProgress)
+        XCTAssertFalse(s.hasPausedDownload)
+        vision.start(parts: [CheckpointFile(FlashVisionInstaller.repository, revision: "r", "f", part: "p", from: 0, size: 100, of: 200, "")],
+                     availableBytes: 100 << 30)
+        XCTAssertEqual(s.downloadProgress?.fraction, 0, "it shows at once")
+        for _ in 0..<500 where s.downloadProgress?.fraction != 0.25 { try await Task.sleep(for: .milliseconds(2)) }
+        XCTAssertEqual(s.downloadProgress?.fraction, 0.25)
+        vision.pause()
+        for _ in 0..<500 where vision.isActive { try await Task.sleep(for: .milliseconds(2)) }
+        XCTAssertNil(s.downloadProgress)
+        XCTAssertTrue(s.hasPausedDownload)
+    }
+
     /// Downloads 3.2 GiB. Set CHATPORTEUR_VISION_DOWNLOAD to a folder with room for twice that.
     func testRealImageSupport() async throws {
         guard let path = ProcessInfo.processInfo.environment["CHATPORTEUR_VISION_DOWNLOAD"] else {
