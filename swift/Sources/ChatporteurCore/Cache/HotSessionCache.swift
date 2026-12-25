@@ -415,7 +415,7 @@ public final class HotSessionPool: @unchecked Sendable {
 
 // MARK: - `.m5session` files
 
-public enum SessionFileError: Error, CustomStringConvertible {
+public enum SessionFileError: Error, LocalizedError, CustomStringConvertible {
     case noLiveSession
     case badMagic
     case unsupportedVersion(UInt32)
@@ -431,6 +431,8 @@ public enum SessionFileError: Error, CustomStringConvertible {
         case .corrupt(let s): return ".m5session corrupt: \(s)"
         }
     }
+
+    public var errorDescription: String? { description }
 }
 
 /// Binary layout (little endian): magic `M5SESSN\0`, u32 version, u64 config checksum, u32 flags (bit 0 = MTP aligned),

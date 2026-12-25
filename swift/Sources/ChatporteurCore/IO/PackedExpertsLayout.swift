@@ -293,9 +293,10 @@ public struct PackProgress: Sendable, Equatable {
     }
 }
 
-public struct PackCancelled: Error, CustomStringConvertible {
+public struct PackCancelled: Error, LocalizedError, CustomStringConvertible {
     public init() {}
     public var description: String { "packing cancelled" }
+    public var errorDescription: String? { description }
 }
 
 public struct PackedSegment: Codable, Sendable, Equatable {
