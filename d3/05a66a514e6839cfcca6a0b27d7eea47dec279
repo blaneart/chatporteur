@@ -1,0 +1,29 @@
+swift/Sources/ChatporteurCLI/Quality.swift
+  s_309ded97497a52::t_0ba19a0976f9ed 48
+swift/Sources/ChatporteurCLI/main.swift
+  s_309ded97497a52::t_96dbde13e2761e 1102-1107,1135,1661
+swift/Sources/ChatporteurCore/Cache/LFRUExpertCache.swift
+  s_309ded97497a52::t_7732652835e16a 227-229,242,247,261-263
+swift/Sources/ChatporteurCore/IO/LayerSlotShares.swift
+  s_309ded97497a52::t_54c7ac388e388b 1-43
+swift/Sources/ChatporteurCore/Model/MistralEngine.swift
+  s_309ded97497a52::t_4a1e60aadca659 44-46,705,731-736,795-796
+swift/Tests/ChatporteurCoreTests/LayerSlotSharesTests.swift
+  s_309ded97497a52::t_87aaca31ff5a91 1-71
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d305a66a514e6839cfcca6a0b27d7eea47dec279",
+  "prompts": {},
+  "sessions": {
+    "s_309ded97497a52": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "33722a20-1ad7-46c6-a28e-57c6fb43fb51",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
