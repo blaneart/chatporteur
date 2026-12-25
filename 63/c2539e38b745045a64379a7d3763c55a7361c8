@@ -1,0 +1,65 @@
+README.md
+  s_abd0b958e2b533::t_290a225f3a386d 193
+docs/BENCHMARKS.md
+  s_abd0b958e2b533::t_2b68f82ad5ed3e 194
+scripts/stream_pack_flash_oqh2.py
+  s_abd0b958e2b533::t_548885c35afec4 208-213,219-221
+swift/Sources/Chatporteur/PromptComposerView.swift
+  s_abd0b958e2b533::t_54806bd674601f 243-244,256-263
+swift/Sources/ChatporteurAppCore/AppState.swift
+  s_abd0b958e2b533::t_4df9cfae736a3b 1878,1881
+swift/Sources/ChatporteurAppCore/Dictation/MemoryKeeper.swift
+  s_abd0b958e2b533::t_ad4797287cb2db 33-34
+swift/Sources/ChatporteurAppCore/Dictation/SpeechHost.swift
+  s_abd0b958e2b533::t_2fa8b43701fe6e 61-62
+swift/Sources/ChatporteurAppCore/Downloads/CheckpointTransfer.swift
+  s_abd0b958e2b533::t_1ec0416d2e690d 76-77
+swift/Sources/ChatporteurAppCore/MathRenderer.swift
+  s_abd0b958e2b533::t_f5798040c66932 28-29,174-177,180-181,184-189,200-202,273-275
+swift/Sources/ChatporteurCore/Cache/HotSessionCache.swift
+  s_abd0b958e2b533::t_7bd251e2bd4c78 466,474-477,483,487-488,491-493,498
+swift/Sources/ChatporteurCore/IO/SafetensorsReader.swift
+  s_abd0b958e2b533::t_68df16a9b9959a 204,207-210,217-218,237-242,249-269
+swift/Sources/ChatporteurCore/Model/LoRAAdapter.swift
+  s_abd0b958e2b533::t_86324b6ced19bc 78-83
+swift/Sources/ChatporteurCore/Model/MistralEngine.swift
+  s_abd0b958e2b533::t_7ce3e571f34364 1342
+swift/Sources/ChatporteurCore/Model/VisionImage.swift
+  s_abd0b958e2b533::t_c1d43a6a45c26a 283-291
+swift/Sources/ChatporteurCore/Server/LocalHTTPServer.swift
+  s_abd0b958e2b533::t_da447b82aaed69 23-24,28-29,33,92,95-98,175,604
+swift/Tests/ChatporteurAppTests/LocalHTTPServerTests.swift
+  s_abd0b958e2b533::t_29d508fc734f9e 281-295,435
+swift/Tests/ChatporteurAppTests/MathRendererTests.swift
+  s_abd0b958e2b533::t_89ebaddac77f88 50-59
+swift/Tests/ChatporteurAppTests/ModelDownloadTests.swift
+  s_abd0b958e2b533::t_c285f304d19474 44-52
+swift/Tests/ChatporteurAppTests/NVMeStreamingAppTests.swift
+  s_abd0b958e2b533::t_16482c1a2a203f 465-496
+swift/Tests/ChatporteurCoreTests/HotSessionTests.swift
+  s_abd0b958e2b533::t_368c88fde810eb 145-161
+swift/Tests/ChatporteurCoreTests/IOTests.swift
+  s_abd0b958e2b533::t_b76e732d8fe6bb 545-572
+swift/Tests/ChatporteurCoreTests/LoRATests.swift
+  s_abd0b958e2b533::t_cd4c3214d18c69 353-366
+swift/Tests/ChatporteurCoreTests/VisionTests.swift
+  s_abd0b958e2b533::t_35eb49782d0894 122-137
+tests/test_stream_pack_flash.py
+  s_abd0b958e2b533::t_a6931643e84b20 1,55-85
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "63c2539e38b745045a64379a7d3763c55a7361c8",
+  "prompts": {},
+  "sessions": {
+    "s_abd0b958e2b533": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f4701458-6e76-4a9e-9e81-2625333cce48",
+        "model": "unknown"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
