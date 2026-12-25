@@ -1,0 +1,19 @@
+docs/DESIGN.md
+  s_f708081cba24da::t_d611c4a6caa9cb 227
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "0b43d7471c031d2b6c24690013fc6f351bdd2114",
+  "prompts": {},
+  "sessions": {
+    "s_f708081cba24da": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "05b4dccd-8044-4f86-8b89-782620403077",
+        "model": "unknown"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
