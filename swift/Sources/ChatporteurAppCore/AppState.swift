@@ -2289,7 +2289,7 @@ public final class AppState {
                 let headroom = PackedExperts.headroomBytes(
                     forKVCacheBytes: cfg.kvCacheBytes(maxContext: maxContext, includeMTP: cfg.mtp != nil, maxRows: 32,
                                                       fp8: cfg.supportsFP8Cache),
-                    chunkBytes: readsLongChunks ? cfg.longChunkBytes(rows: EngineOptions().streamedPrefillChunkRows) : 0)
+                    chunkBytes: readsLongChunks ? cfg.streamedChunkBytes : 0)
                 if let m = manifest, !m.layers.isEmpty {
                     let sharedCold = m.layers.values.allSatisfy { $0.mode == "oqh2" }
                     let cold = sharedCold ? PackedExperts.sharedColdSlots(config: cfg)

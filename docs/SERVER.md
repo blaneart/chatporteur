@@ -176,8 +176,8 @@ HTTP 400 with `prompt is too long`.
 ### When something stops early
 
 - **You disconnect.** The request stops. Send the same prompt again and it continues
-  from the part it already read. Flash reads 1,024 tokens at a time and loses the ones it
-  hadn't finished, up to about 20 seconds of work.
+  from the part it already read. Flash reads up to 2,048 tokens together and loses the ones
+  it hadn't finished, up to about 40 seconds of work.
 - **The limit cuts off a tool call.** That call isn't sent, since it may be incomplete.
   Finished calls still are, and the reply ends with `length`, `max_tokens` or
   `incomplete`.

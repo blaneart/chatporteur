@@ -442,6 +442,23 @@ public struct MistralModelConfig: Codable, Sendable, Equatable {
         return max(0, rows - 32) * (floats + 9) * 4
     }
 
+    /// The second set of buffers for reading chunks of `rows` tokens in pairs (`EngineOptions.pairPromptChunks`). About
+    /// 0.2 MB per token on Flash.
+    public func chunkPairBytes(rows: Int) -> Int {
+        guard rows > 32 else { return 0 }   // single blocks aren't paired
+        let k = numExpertsPerTok
+        var floats = (numResidualStreams + 2) * hiddenSize                            // residual streams, layer output, hidden
+        floats += max(indexTopk ?? 1, mtp?.dsaTopK ?? 1)                              // selected context rows
+        floats += 3 * k + (k + 1) * moeLatentSize                                     // routes, expert inputs and outputs
+        return rows * (floats + 2) * 4                                                // and the token and image row numbers
+    }
+
+    /// Everything the default options add for reading long prompts on Flash.
+    public var streamedChunkBytes: Int {
+        let o = EngineOptions(), rows = o.streamedPrefillChunkRows
+        return longChunkBytes(rows: rows) + (o.pairPromptChunks ? chunkPairBytes(rows: rows) : 0)
+    }
+
     // MARK: Loading
 
     /// Parse a `config.json` (HF nested `text_config`, or flat) including quantization & vision metadata.

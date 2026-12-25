@@ -201,7 +201,7 @@ About three pages of text, 2,269 tokens for Nano and 2,345 for Flash:
 | | Time | Tokens per second |
 | --- | ---: | ---: |
 | Nano | **6.3 s** | 358 |
-| Flash | **52.5 s** | 45 |
+| Flash | **45.4 s** | 52 |
 
 **Flash is slow with long text**, because the experts have to come from the SSD. It used to be
 much slower. Reading more tokens at once means loading each expert fewer times. The same
@@ -212,9 +212,11 @@ prompt, one run each:
 | 32 (before) | 193.1 s | 804 GB |
 | 256 | 87.9 s | 360 GB |
 | 512 | 64.8 s | 250 GB |
-| 1,024 (now) | **52.5 s** | 181 GB |
+| 1,024 | 52.5 s | 181 GB |
+| 1,024, two at a time (now) | **45.4 s** | 138 GB |
 
-All four wrote the same 48 tokens afterwards. The longer chunks take 1.2 GB more memory. If you
+Every version wrote the same 48 tokens afterwards. The last two rows are from different builds: side
+by side, reading in pairs took 45.4 s instead of 54. All this takes 1.4 GB more memory. If you
 want to paste in a document, Nano is still the better choice.
 
 ### Images and dictation
