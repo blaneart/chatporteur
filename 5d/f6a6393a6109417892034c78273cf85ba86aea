@@ -1,0 +1,35 @@
+swift/Sources/ChatporteurAppCore/AppState.swift
+  s_f40056ed55e3d8::t_d9edda549565cf 389-394,1717-1728,2330
+swift/Sources/ChatporteurCore/Cache/HotSessionCache.swift
+  s_f40056ed55e3d8::t_505f032cbff5f0 418,434-435
+swift/Sources/ChatporteurCore/IO/PackValidation.swift
+  s_f40056ed55e3d8::t_0c17928d735f01 27-35
+swift/Sources/ChatporteurCore/IO/PackedExpertsLayout.swift
+  s_f40056ed55e3d8::t_1bf94c7b8e6899 296,299
+swift/Sources/ChatporteurCore/IO/SafetensorsReader.swift
+  s_f40056ed55e3d8::t_a728f04a522a48 5,19-20
+swift/Sources/ChatporteurCore/Model/TekkenTokenizer.swift
+  s_f40056ed55e3d8::t_ca8e942eaa75c3 3,6
+swift/Sources/ChatporteurCore/Server/APIProtocol.swift
+  s_f40056ed55e3d8::t_3a099dae49d9e6 7,11
+swift/Tests/ChatporteurAppTests/Fixtures.swift
+  s_f40056ed55e3d8::t_d34cdf07c36481 10-15
+swift/Tests/ChatporteurAppTests/HandPickedFolderTests.swift
+  s_f40056ed55e3d8::t_63faaa17511d1b 1-172
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5df6a6393a6109417892034c78273cf85ba86aea",
+  "prompts": {},
+  "sessions": {
+    "s_f40056ed55e3d8": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "e49874ab-8c62-402e-9915-be2e8afb5fc7",
+        "model": "unknown"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
