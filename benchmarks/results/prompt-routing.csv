@@ -1,5 +1,0 @@
-variant,passes,identical_to_flash,retained_flash_passes,median_first_text_s,median_completion_s,median_expert_bytes,warm_1,warm_2,warm_3,median_tok_s
-prior,26,25,22,1.8,2.02,4751511552,22.2,22.8,22.7,22.7
-seven,28,31,25,2.63,2.91,8159590400,22.1,19.2,19.0,19.2
-mass,27,31,25,2.72,3.21,8440002560,23.4,23.5,23.0,23.4
-ten,30,36,28,4.02,4.88,15351672832,27.4,24.9,24.8,24.9
