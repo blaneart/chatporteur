@@ -834,7 +834,7 @@ struct SamplingSection: View {
             Toggle(isOn: $state.loopBreaker) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Loop breaker").font(.system(size: 12))
-                    Text("Detects verbatim cycles & escapes [THINK] spirals (zero cost when idle)")
+                    Text("Ends text that repeats itself, and reasoning that goes in circles")
                         .font(.system(size: 10)).foregroundStyle(.tertiary)
                 }
             }

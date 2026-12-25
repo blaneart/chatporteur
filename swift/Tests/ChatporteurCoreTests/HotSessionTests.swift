@@ -8,14 +8,14 @@ final class HotSessionTests: XCTestCase {
     static let cfg = EngineTests.cfg
     static let store = EngineTests.store
 
-    func makeEngine(maxRows: Int = 32, slots: Int = 3, mtp: Bool = true,
+    func makeEngine(maxRows: Int = 32, slots: Int = 3, mtp: Bool = true, maxContext: Int = 512,
                     tokenizer: TekkenTokenizer? = nil,
                     checkpointMilestones: [Int] = [4_096, 16_384, 32_768],
                     kvPageRows: Int = 2_048,
                     diskCacheDir: String? = nil,
                     diskCacheMaxBytes: Int = 64 * 1024 * 1024) throws -> MistralEngine {
         var o = EngineOptions()
-        o.maxContext = 512
+        o.maxContext = maxContext
         o.maxBatchRows = maxRows
         o.lmHeadPasses = 4
         o.pinResidency = false

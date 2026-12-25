@@ -3992,14 +3992,23 @@ public final class MistralEngine: @unchecked Sendable {
         }
         func firstLoopTriggerIndex(in candidates: [Int]) -> Int? {
             guard o.loopBreaker, !candidates.isEmpty else { return nil }
-            let keepTail = min(generated.count, LoopDetector.window)
+            let keepTail = min(generated.count, max(LoopDetector.window, ReasoningLoopDetector.window))
             var buf = Array(generated.suffix(keepTail))
             buf.reserveCapacity(keepTail + candidates.count)
             for (j, tok) in candidates.enumerated() {
                 buf.append(tok)
-                if LoopDetector.detect(buf) != nil { return j }
+                if LoopDetector.detect(buf) != nil || isReasoningLoop(buf, count: generated.count + j + 1) { return j }
             }
             return nil
+        }
+        /// Whether the reasoning goes round the same few drafts. `tail` ends at token `count` of the reply.
+        func isReasoningLoop(_ tail: [Int], count: Int) -> Bool {
+            guard think.inThink, count % ReasoningLoopDetector.stride == 0, tail.count >= ReasoningLoopDetector.window,
+                  let tk = tokenizer, let close = tk.thinkEndId else { return false }
+            // Only this block's own reasoning counts, not the answer or an earlier block.
+            let recent = tail.suffix(ReasoningLoopDetector.window)
+            guard !recent.contains(where: { $0 == close || $0 == tk.thinkStartId }) else { return false }
+            return ReasoningLoopDetector.detect(recent) { tk.tokenBytes($0).contains { (48...57).contains($0) } }
         }
 
         // MTP bookkeeping: after every target pass the committed (hidden_j, next_j) pairs are fed to the MTP
@@ -4354,7 +4363,11 @@ public final class MistralEngine: @unchecked Sendable {
             var usedPLD = false, usedMTP = false, usedSelfSpec = false
             var needSelfSpecRestore = false
 
-            if o.loopBreaker && loopEscapeRemaining == 0 && !forceThinkClose, let hit = LoopDetector.detect(generated) {
+            if o.loopBreaker && !forceThinkClose && isReasoningLoop(generated, count: generated.count) {
+                // Different words came between the drafts and the next draft was the same, so a nudge won't help.
+                tel.loopBreaks += 1
+                forceThinkClose = true
+            } else if o.loopBreaker && loopEscapeRemaining == 0 && !forceThinkClose, let hit = LoopDetector.detect(generated) {
                 tel.loopBreaks += 1
                 loopConsecutiveBreaks += 1
                 tokensSinceLastLoop = 0
