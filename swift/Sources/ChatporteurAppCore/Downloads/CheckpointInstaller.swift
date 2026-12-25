@@ -29,6 +29,7 @@ public struct DownloadProgress: Sendable {
 struct CheckpointInstaller: Sendable {
     let model: ChatModel
     let root: URL
+    private static let flashLayers = 36
     private var fm: FileManager { FileManager.default }
     var destination: URL { root.appendingPathComponent(model.folder) }
     var stage: URL { root.appendingPathComponent(".\(model.folder)-\(model.revision).partial") }
@@ -37,7 +38,10 @@ struct CheckpointInstaller: Sendable {
     private let indexName = "model.safetensors.index.json"
 
     var hasPartial: Bool { fm.fileExists(atPath: stage.path) }
-    var installed: Bool { fm.fileExists(atPath: destination.appendingPathComponent(indexName).path) }
+    var installed: Bool { (try? validate(destination)) != nil }
+    var incompleteMessage: String {
+        "The folder \(model.folder) is incomplete. Restore its files or rename the folder in Finder to download a new copy. Then click Check Again."
+    }
 
     func checkSpace(available: Int) throws {
         let files = fm.enumerator(at: stage, includingPropertiesForKeys: [.fileSizeKey])
@@ -50,12 +54,12 @@ struct CheckpointInstaller: Sendable {
         }
     }
 
-    func install(files: [CheckpointFile], expectedLayers: Int = 36,
+    func install(files: [CheckpointFile], expectedLayers: Int = CheckpointInstaller.flashLayers,
                  availableBytes: Int? = nil,
                  progress: @escaping @Sendable (DownloadProgress) -> Void) async throws {
-        if installed { return }
-        guard !fm.fileExists(atPath: destination.path) else {
-            throw InstallError("A folder already exists at \(destination.path). Move it or select it with Browse.")
+        if fm.fileExists(atPath: destination.path) {
+            guard (try? validate(destination, expectedLayers: expectedLayers)) != nil else { throw InstallError(incompleteMessage) }
+            return
         }
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         let disk = try root.resourceValues(forKeys: [.volumeAvailableCapacityKey])
@@ -103,8 +107,8 @@ struct CheckpointInstaller: Sendable {
         }
         try Task.checkCancellation()
         progress(.init(message: "Checking model files", received: total, total: total))
-        if model == .flash { try finishFlash(expectedLayers: expectedLayers) }
-        try validate(payload)
+        if model == .flash { try finishFlash() }
+        try validate(payload, expectedLayers: expectedLayers)
         try fm.moveItem(at: payload, to: destination)
         try? fm.removeItem(at: stage)
     }
@@ -115,14 +119,8 @@ struct CheckpointInstaller: Sendable {
         return try JSONDecoder().decode(Index.self, from: data).weight_map
     }
 
-    private func finishFlash(expectedLayers: Int) throws {
+    private func finishFlash() throws {
         let manifest = try PackedManifest.load(directory: packed.path)
-        guard manifest.layers.count == expectedLayers else { throw InstallError("Missing packed Flash layers.") }
-        for layer in manifest.layers.values {
-            guard packed.appendingPathComponent(layer.file).byteCount == layer.fileBytes else {
-                throw InstallError("Incomplete packed file \(layer.file).")
-            }
-        }
         let source = try weightMap(in: stage)
         var map = [String: String]()
         var size = 0
@@ -141,12 +139,50 @@ struct CheckpointInstaller: Sendable {
             .write(to: payload.appendingPathComponent(indexName), options: .atomic)
     }
 
-    func validate(_ url: URL) throws {
+    /// Also used after installation. Read only the indexes and file metadata, never the weights.
+    func validate(_ url: URL, expectedLayers: Int = CheckpointInstaller.flashLayers) throws {
+        func bytes(_ name: String, in directory: URL) -> Int {
+            guard !name.contains("/"),
+                  let attributes = try? fm.attributesOfItem(atPath: directory.appendingPathComponent(name).path),
+                  attributes[.type] as? FileAttributeType == .typeRegular else { return 0 }
+            return attributes[.size] as? Int ?? 0
+        }
         let map = try weightMap(in: url)
-        guard !map.isEmpty, url.appendingPathComponent("config.json").byteCount > 0,
-              url.appendingPathComponent("tokenizer.json").byteCount > 0,
-              Set(map.values).allSatisfy({ url.appendingPathComponent($0).byteCount > 0 }) else {
+        guard !map.isEmpty, bytes("config.json", in: url) > 0, bytes("tokenizer.json", in: url) > 0 else {
             throw InstallError("The checkpoint is incomplete. Check your model folder.")
         }
+        for name in Set(map.values) {
+            let size = bytes(name, in: url)
+            // Nano keeps the original files. Flash replaces them with smaller resident shards.
+            let expected = model == .nano ? model.files.first(where: { $0.name == name })?.size : nil
+            guard name.hasSuffix(".safetensors"), size > 0, expected == nil || size == expected else {
+                throw InstallError("Incomplete checkpoint file \(name).")
+            }
+        }
+        // Flash's index only lists resident weights. The packed files are the only copy of the experts.
+        guard model == .flash else { return }
+        let directory = url.appendingPathComponent("packed_experts")
+        let manifest = try PackedManifest.load(directory: directory.path)
+        guard manifest.layers.count == expectedLayers,
+              Set(manifest.layers.values.map(\.file)).count == expectedLayers else {
+            throw InstallError("Missing packed Flash layers.")
+        }
+        for (index, layer) in manifest.layers {
+            guard index == String(layer.layerIdx), matchesSize(layer, bytes: bytes(layer.file, in: directory)) else {
+                throw InstallError("Incomplete packed file \(layer.file).")
+            }
+        }
+    }
+
+    /// Compare against the actual size without multiplying or adding unchecked numbers from a damaged manifest.
+    private func matchesSize(_ layer: PackedLayer, bytes: Int) -> Bool {
+        guard bytes > 0, layer.numExperts > 0 else { return false }
+        if layer.expertOffsets == nil && layer.expertBytes == nil {
+            return bytes.isMultiple(of: layer.numExperts) && bytes / layer.numExperts == layer.recordBytes
+        }
+        guard let offsets = layer.expertOffsets, let sizes = layer.expertBytes,
+              offsets.count == layer.numExperts, sizes.count == layer.numExperts,
+              let offset = offsets.last, let length = sizes.last, offset >= 0, length > 0 else { return false }
+        return bytes - offset == length
     }
 }

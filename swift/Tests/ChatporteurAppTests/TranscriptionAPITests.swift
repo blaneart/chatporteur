@@ -107,6 +107,11 @@ final class TranscriptionAPITests: XCTestCase {
         func finish() throws -> String { "." }
     }
 
+    private final class FakeWeights: SpeechModel {
+        let weightBytes = 1
+        func stream(delay: Int) throws -> any SpeechTranscriber { Scripted() }
+    }
+
     private func wav(seconds: Double) throws -> URL {
         let pcm = Data(count: Int(seconds * 16_000) * 2)
         func le<T: FixedWidthInteger>(_ v: T) -> Data { withUnsafeBytes(of: v.littleEndian) { Data($0) } }
@@ -133,5 +138,30 @@ final class TranscriptionAPITests: XCTestCase {
         try Data("not audio".utf8).write(to: note)
         XCTAssertThrowsError(try host.transcribe(file: note, isCancelled: { false }) { voxtral })
         XCTAssertThrowsError(try host.transcribe(file: wav(seconds: 1), isCancelled: { false }) { throw VoxtralError.checkpoint("gone") })
+    }
+
+    func testChatLoadEvictsIdleSpeechWeightsAndKeepsThemOutUntilAttached() async throws {
+        let host = SpeechHost(), file = try wav(seconds: 1)
+        weak var cached: FakeWeights?
+        func transcribe(cancelled: () -> Bool) throws -> String {
+            try host.transcribe(file: file, isCancelled: cancelled) {
+                try host.transcriber(model: dir) { _ in
+                    let model = FakeWeights()
+                    cached = model
+                    return model
+                }
+            }
+        }
+        XCTAssertEqual(try transcribe { false }, "w1.")
+        XCTAssertNotNil(cached, "a second recording can reuse the weights while chat is idle")
+        try await host.beginChatLoad()
+        XCTAssertNil(cached, "the chat model needs the memory before it starts loading")
+        var polls = 0
+        XCTAssertThrowsError(try transcribe { polls += 1; return polls > 1 }) {
+            XCTAssertTrue($0 is CancellationError)
+        }
+        XCTAssertNil(cached, "a recording waiting for the load must not allocate speech weights")
+        host.endChatLoad()
+        XCTAssertEqual(try transcribe { false }, "w1.")
     }
 }

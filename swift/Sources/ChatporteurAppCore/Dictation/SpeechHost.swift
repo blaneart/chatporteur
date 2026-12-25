@@ -1,6 +1,18 @@
 import ChatporteurCore
 import Foundation
 
+/// One set of speech weights, shared by the streams for individual recordings.
+protocol SpeechModel: AnyObject, Sendable {
+    var weightBytes: Int { get }
+    func stream(delay: Int) throws -> any SpeechTranscriber
+}
+
+extension VoxtralEngine: SpeechModel {
+    func stream(delay: Int) throws -> any SpeechTranscriber {
+        try VoxtralStream(engine: self, delayMilliseconds: delay)
+    }
+}
+
 /// Loads Voxtral, decides when it has to wait for the chat model and keeps the chat model in memory meanwhile.
 final class SpeechHost: @unchecked Sendable {
     /// Voxtral's weights, caches and scratch memory.
@@ -13,10 +25,13 @@ final class SpeechHost: @unchecked Sendable {
 
     /// Held while Voxtral loads. `lock` isn't, because the main thread takes it.
     private let loading = NSLock()
-    private let lock = NSLock()
+    private let lock = NSCondition()
+    private var loadingChat = false
     /// Recordings being transcribed now: a dictation, and audio from API clients.
     private var users = 0
-    private var loaded: (url: URL, engine: VoxtralEngine)?
+    /// Cancelling a dictation ends the recording even if its last GPU turn hasn't returned yet.
+    private var turns = 0
+    private var loaded: (url: URL, engine: any SpeechModel)?
     private weak var chat: MistralEngine?
     private let keeper = MemoryKeeper()
 
@@ -24,6 +39,28 @@ final class SpeechHost: @unchecked Sendable {
     func setChatEngine(_ engine: MistralEngine?) {
         lock.withLock { chat = engine }
         keeper.setEngine(engine)
+    }
+
+    var hasRecordings: Bool { lock.withLock { users > 0 } }
+
+    /// Wait for existing streams to finish, then release cached speech weights before allocating
+    /// the chat model. Recordings begun during the load wait on their worker queues.
+    func beginChatLoad() async throws {
+        while !lock.withLock({
+            guard !loadingChat, users == 0, turns == 0 else { return false }
+            loadingChat = true
+            return true
+        }) {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        unload()
+    }
+
+    func endChatLoad() {
+        lock.withLock {
+            loadingChat = false
+            lock.broadcast()
+        }
     }
 
     /// Call before the first `takeTurn` of a recording, and `ended` after its last.
@@ -53,27 +90,27 @@ final class SpeechHost: @unchecked Sendable {
     static func roomNeeded(allocated: Int, limit: Int) -> Int { max(0, allocated + voxtralBytes + (1 << 30) - limit) }
 
     /// The delay for dictation is half a second more than Mistral's advice for live use. It made about 10% fewer word errors.
-    func transcriber(model: URL, delay: Int = 960) throws -> any SpeechTranscriber {
+    func transcriber(model: URL, delay: Int = 960,
+                     load: (URL) throws -> any SpeechModel = { try VoxtralEngine(directory: $0.path) }) throws -> any SpeechTranscriber {
         let engine = try loading.withLock {
             if let engine = lock.withLock({ loaded?.url == model ? loaded?.engine : nil }) { return engine }
-            let engine = try VoxtralEngine(directory: model.path)
+            let engine = try load(model)
             // If the recording was cancelled meanwhile, nobody would unload it.
             lock.withLock { if users > 0 { loaded = (model, engine) } }
             return engine
         }
-        return try VoxtralStream(engine: engine, delayMilliseconds: delay)
+        return try engine.stream(delay: delay)
     }
 
     /// Transcribes an audio file in short turns, so that a chat or a dictation can get in between.
     /// Throws `CancellationError` soon after `isCancelled` turns true.
     func transcribe(file: URL, isCancelled: () -> Bool, make: () throws -> any SpeechTranscriber) throws -> String {
         started()
-        defer { ended() }
         var transcriber: (any SpeechTranscriber)?, text = ""
+        defer { transcriber = nil; ended() }
         func turn(_ samples: [Float]?) throws {
-            if isCancelled() { throw CancellationError() }
             var result = Result<String, any Error>.success("")
-            takeTurn {
+            try takeTurn(isCancelled: isCancelled) {
                 result = Result {
                     let t = try transcriber ?? make()
                     transcriber = t
@@ -90,10 +127,27 @@ final class SpeechHost: @unchecked Sendable {
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    func unload() { lock.withLock { loaded = nil } }
+    func unload() {
+        // Release potentially large Metal buffers outside the lock taken by the main thread.
+        let previous = lock.withLock { defer { loaded = nil }; return loaded }
+        withExtendedLifetime(previous) {}
+    }
 
     func takeTurn(_ body: () -> Void) {
-        let (engine, speech) = lock.withLock { (chat, loaded?.engine.weightBytes ?? 0) }
+        try? takeTurn(isCancelled: { false }, body)
+    }
+
+    private func takeTurn(isCancelled: () -> Bool, _ body: () -> Void) throws {
+        let (engine, speech) = try lock.withLock {
+            while loadingChat {
+                if isCancelled() { throw CancellationError() }
+                _ = lock.wait(until: Date(timeIntervalSinceNow: 0.1))
+            }
+            if isCancelled() { throw CancellationError() }
+            turns += 1
+            return (chat, loaded?.engine.weightBytes ?? 0)
+        }
+        defer { lock.withLock { turns -= 1 } }
         guard let engine else { return body() }
         let device = engine.context.device
         let allocated = device.currentAllocatedSize - speech, limit = Int(device.recommendedMaxWorkingSetSize)

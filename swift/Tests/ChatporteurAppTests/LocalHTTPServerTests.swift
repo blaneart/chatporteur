@@ -470,6 +470,79 @@ final class LocalHTTPServerTests: XCTestCase {
     }
 
     @MainActor
+    func testIdleServerFollowsModelSelectionAndFolderChanges() async throws {
+        let root = URL(fileURLWithPath: tmp)
+        let nano = root.appendingPathComponent("nano"), flash = root.appendingPathComponent("flash")
+        for folder in [nano, flash] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            for name in ["config.json", "model.safetensors"] {
+                try Data("{}".utf8).write(to: folder.appendingPathComponent(name))
+            }
+        }
+        let suite = "LocalHTTPServerTests.\(UUID().uuidString)", defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(flash.path, forKey: "flash.modelPath")
+        let s = AppState(store: ConversationStore(directory: root.appendingPathComponent("conv")),
+                         defaults: defaults, sampleMemory: false, downloads: ModelDownloads(root: root)) {
+            XCTFail("Listing models must not load a backend")
+            return MockBackend()
+        }
+        defer { s.shutdown() }
+        s.modelPath = nano.path
+        s.apiServerPort = 0
+        s.apiServerEnabled = true
+        s.loadLastUsedModel()
+        let base = try XCTUnwrap(s.apiBaseURL)
+        s.selectModel(.flash)
+        XCTAssertEqual(s.apiBaseURL, base)
+        let (status, data) = try await Self.get(base + "/v1/models")
+        XCTAssertEqual(status, 200)
+        let models = try XCTUnwrap(Self.jsonObject(data)["data"] as? [[String: Any]])
+        XCTAssertEqual(models.first?["id"] as? String, "flash")
+        XCTAssertEqual(s.loadState, .idle)
+
+        s.modelPath = root.appendingPathComponent("missing").path
+        XCTAssertNil(s.apiBaseURL, "an unavailable folder must not leave the old model advertised")
+        s.selectModel(.nano)
+        let restored = try XCTUnwrap(s.apiBaseURL)
+        let (_, restoredData) = try await Self.get(restored + "/v1/models")
+        let restoredModels = try XCTUnwrap(Self.jsonObject(restoredData)["data"] as? [[String: Any]])
+        XCTAssertEqual(restoredModels.first?["id"] as? String, "nano")
+        s.selectModel(.flash)
+        XCTAssertNil(s.apiBaseURL, "switching to an unavailable model should stop the listener")
+    }
+
+    @MainActor
+    func testMissingSavedAdapterFailsTheWaitingAPIRequest() async throws {
+        let root = URL(fileURLWithPath: tmp)
+        let tokenizer = try makeSyntheticTokenizer(in: tmp)
+        for name in ["config.json", "model.safetensors"] {
+            try Data("{}".utf8).write(to: root.appendingPathComponent(name))
+        }
+        let suite = "LocalHTTPServerTests.\(UUID().uuidString)", defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let adapter = try XCTUnwrap(LoRACatalog.builtIn.first { $0.model == .nano })
+        defaults.set(adapter.id, forKey: "lora.adapterID")
+        let s = AppState(store: ConversationStore(directory: root.appendingPathComponent("conv")),
+                         defaults: defaults, sampleMemory: false,
+                         adapters: AdapterDownloads(root: root.appendingPathComponent("offline"))) {
+            SyntheticEngineBackend(tokenizer: tokenizer)
+        }
+        defer { s.shutdown() }
+        s.modelPath = tmp
+        s.apiServerPort = 0
+        s.apiServerEnabled = true
+        s.loadLastUsedModel()
+        let endpoint = try XCTUnwrap(s.apiBaseURL) + "/v1/chat/completions"
+        let body = try Self.jsonData(["max_tokens": 1, "messages": [["role": "user", "content": "hello"]]])
+        let (first, _) = try await Self.post(endpoint, body: body)
+        XCTAssertEqual(first, 503, "the request was meant for the missing adapter")
+        XCTAssertTrue(s.errorBanner?.contains(adapter.name) == true)
+        let (next, _) = try await Self.post(endpoint, body: body)
+        XCTAssertEqual(next, 200, "later requests may use the base model")
+    }
+
+    @MainActor
     func testTheFirstRequestLoadsTheModel() async throws {
         let tok = try makeSyntheticTokenizer(in: tmp)
         for name in ["config.json", "model.safetensors"] { try Data("{}".utf8).write(to: URL(fileURLWithPath: tmp + "/" + name)) }

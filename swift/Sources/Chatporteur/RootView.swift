@@ -166,8 +166,11 @@ private struct DownloadsButton: View {
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
         .onChange(of: running?.name) { old, new in
-            // A download that failed or was paused leaves a part behind.
-            finished = new == nil && !state.hasPausedDownload && !state.downloads.isPresented ? old : nil
+            if new == nil, !state.downloads.isPresented, let old, state.readyDownloadNames.contains(old) {
+                finished = old
+            } else {
+                finished = nil
+            }
         }
         .onChange(of: state.downloads.isPresented) { if $1 { finished = nil } }
         .tip(tip, edge: .bottom)

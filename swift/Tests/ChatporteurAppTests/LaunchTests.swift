@@ -185,6 +185,29 @@ final class LaunchTests: XCTestCase {
         }
     }
 
+    func testSavedDownloadMissingTokenizerIsNeitherLoadedNorAdvertised() throws {
+        let folder = dir.appendingPathComponent("models").appendingPathComponent(ChatModel.nano.folder)
+        try writeCheckpoint(folder)
+        try Data(#"{"weight_map":{"a":"model.safetensors"}}"#.utf8)
+            .write(to: folder.appendingPathComponent("model.safetensors.index.json"))
+        let first = launch()
+        first.modelPath = folder.path
+        first.apiServerPort = 0
+        first.apiServerEnabled = true
+        first.shutdown()
+
+        let s = launch()
+        defer { s.shutdown() }
+        s.loadLastUsedModel()
+        XCTAssertEqual(s.loadState, .idle)
+        XCTAssertNil(s.apiBaseURL)
+        XCTAssertNotNil(s.downloads.incomplete[.nano])
+        s.apiServerEnabled = false
+        s.apiServerEnabled = true
+        XCTAssertNil(s.apiBaseURL, "even an explicit request to serve must check the saved download")
+        XCTAssertTrue(created.isEmpty)
+    }
+
     func testClosingTheWindowQuitsOnlyWithoutTheAPIServer() {
         let s = launch()
         XCTAssertTrue(s.quitsWithLastWindow)

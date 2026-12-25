@@ -3,7 +3,9 @@ import Observation
 
 @MainActor @Observable
 public final class ModelDownloads {
-    public var isPresented = false
+    public var isPresented = false {
+        didSet { if isPresented && !oldValue { refresh() } }
+    }
     public private(set) var active: ChatModel?
     public private(set) var progress: DownloadProgress?
     public private(set) var errors: [ChatModel: String] = [:]
@@ -22,13 +24,32 @@ public final class ModelDownloads {
         CheckpointInstaller(model: model, root: root)
     }
 
+    func isManagedFolder(_ path: String, for model: ChatModel) -> Bool {
+        !path.isEmpty && URL(fileURLWithPath: path).standardizedFileURL.path == installer(model).destination.standardizedFileURL.path
+    }
+
+    /// Views use these snapshots so progress updates never reparse checkpoint indexes or manifests.
+    public private(set) var installed: [ChatModel: URL] = [:]
+    public private(set) var incomplete: [ChatModel: String] = [:]
+
+    /// Recheck before adopting or loading a folder. Files may have changed since the sheet opened.
+    @discardableResult
     public func installedURL(_ model: ChatModel) -> URL? {
         let item = installer(model)
-        return item.installed ? item.destination : nil
+        let exists = FileManager.default.fileExists(atPath: item.destination.path)
+        let url = exists && item.installed ? item.destination : nil
+        let issue = exists && url == nil ? item.incompleteMessage : nil
+        if installed[model] != url { installed[model] = url }
+        if incomplete[model] != issue {
+            incomplete[model] = issue
+            errors[model] = nil
+        }
+        return url
     }
 
     public private(set) var resumable: Set<ChatModel> = []
-    private func refresh() {
+    public func refresh() {
+        for model in ChatModel.allCases { installedURL(model) }
         resumable = Set(ChatModel.allCases.filter { installer($0).hasPartial })
     }
 

@@ -87,7 +87,7 @@ private struct ModelDownloadCard: View {
                     .background(Theme.selection, in: Capsule())
             }
             Text(summary).fixedSize(horizontal: false, vertical: true)
-            if downloads.installedURL(model) == nil {
+            if downloads.installed[model] == nil {
                 Text("\(model.downloadGiB) GiB to download, \(model.downloadTime)\nNeeds \(needed) GiB free\(free.map { ". This Mac has \($0) GiB" } ?? "").")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 if let free, free < needed, downloads.active != model, !downloads.resumable.contains(model) {
@@ -103,7 +103,7 @@ private struct ModelDownloadCard: View {
                     .foregroundStyle(guidance.isWarning ? Color.orange : Color.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if let error = downloads.errors[model] {
+            if let error = downloads.incomplete[model] ?? downloads.errors[model] {
                 Label(error, systemImage: "exclamationmark.triangle")
                     .font(.callout).foregroundStyle(.red).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
@@ -133,10 +133,16 @@ private struct ModelDownloadCard: View {
         if downloads.active == model {
             if downloads.progress == nil { ProgressView().controlSize(.small) }
             Button(downloads.pausing ? "Pausing…" : "Pause") { downloads.pause() }.disabled(downloads.pausing)
-        } else if downloads.installedURL(model) != nil {
+        } else if downloads.installed[model] != nil {
             Label("Ready", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
             Button("Load Model") { state.loadDownloadedModel(model) }
                 .buttonStyle(.borderedProminent).disabled(!state.canSwitchModels)
+        } else if downloads.incomplete[model] != nil {
+            Button("Check Again") {
+                downloads.refresh()
+                state.flashVision.refresh()
+                free = downloads.freeGiB
+            }
         } else {
             let partial = downloads.resumable.contains(model)
             if partial {

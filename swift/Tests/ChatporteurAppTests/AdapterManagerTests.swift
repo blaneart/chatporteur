@@ -677,6 +677,57 @@ final class AdapterManagerTests: XCTestCase {
         XCTAssertNil(app.state.selectedConversation?.messages.last?.adapterID, "the base model wrote it")
     }
 
+    private func launch(defaults: UserDefaults, backend: ScriptedBackend = ScriptedBackend()) -> AppState {
+        AppState(store: ConversationStore(directory: root.appendingPathComponent("chats")), defaults: defaults,
+                 sampleMemory: false, adapters: makeDownloads(),
+                 diskSessionCacheDirectory: root.appendingPathComponent("sessions")) { backend }
+    }
+
+    func testAnAdapterMissingAtRelaunchHoldsTheFirstMessage() async throws {
+        let suite = root.lastPathComponent, defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let first = launch(defaults: defaults)
+        first.modelPath = root.path
+        let adapter = try importAdapter(into: first.adapters)
+        first.selectAdapter(adapter)
+        first.shutdown()
+        try FileManager.default.removeItem(at: try XCTUnwrap(first.adapters.installedURL(for: adapter)))
+
+        let backend = ScriptedBackend()
+        let app = launch(defaults: defaults, backend: backend)
+        defer { app.shutdown() }
+        XCTAssertFalse(app.adapters.installedIDs.contains(adapter.id))
+        XCTAssertEqual(app.activeAdapter?.id, adapter.id)
+        app.send("hi")
+        for _ in 0..<400 where !app.loadState.isReady { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(app.loadState.isReady)
+        XCTAssertTrue(backend.requests.isEmpty)
+        XCTAssertTrue(app.isQueueHeld)
+        XCTAssertEqual(app.queuedMessages.map(\.text), ["hi"])
+        XCTAssertTrue(app.errorBanner?.contains(adapter.name) == true)
+        XCTAssertNil(app.activeAdapter)
+        XCTAssertNil(launch(defaults: defaults).activeAdapter, "the failed adapter was cleared")
+    }
+
+    func testAnUnavailableAdapterCanBeUnequippedBeforeLoad() throws {
+        let suite = root.lastPathComponent, defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let first = launch(defaults: defaults)
+        let adapter = try importAdapter(into: first.adapters)
+        first.selectAdapter(adapter)
+        first.shutdown()
+        let folder = try XCTUnwrap(first.adapters.installedURL(for: adapter))
+        let offline = root.appendingPathComponent("offline")
+        try FileManager.default.moveItem(at: folder, to: offline)
+
+        let app = launch(defaults: defaults)
+        XCTAssertEqual(app.activeAdapter?.id, adapter.id)
+        app.selectAdapter(nil)
+        app.shutdown()
+        try FileManager.default.moveItem(at: offline, to: folder)
+        XCTAssertNil(launch(defaults: defaults).activeAdapter)
+    }
+
     func testCancellingWhileTheAdapterLoads() async throws {
         let downloads = makeDownloads()
         let adapter = try importAdapter(into: downloads)

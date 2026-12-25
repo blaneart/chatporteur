@@ -1075,9 +1075,18 @@ public final class AppState {
 
     public var hasPausedDownload: Bool { !downloads.resumable.isEmpty || flashVision.canResume || voxtral.canResume }
 
+    /// Only a confirmed installation earns a check mark. A download can fail before creating a partial file.
+    public var readyDownloadNames: Set<String> {
+        var names = Set(downloads.installed.keys.map(\.label))
+        if flashVision.isInstalled { names.insert("Images") }
+        if voxtral.isInstalled { names.insert("Dictation") }
+        return names
+    }
+
     /// The Flash in use, or else the one this app downloaded.
     private var flashFolder: URL? {
-        if selectedModel == .flash, Self.hasCheckpoint(at: modelPath) { return URL(fileURLWithPath: modelPath) }
+        if selectedModel == .flash, !downloads.isManagedFolder(modelPath, for: .flash),
+           Self.hasCheckpoint(at: modelPath) { return URL(fileURLWithPath: modelPath) }
         return downloads.installedURL(.flash)
     }
 
@@ -1682,6 +1691,8 @@ public final class AppState {
         adoptDownloadedModel()
         if !supportsVision { pendingAttachments = [] }
         persist()
+        // The idle listener must announce the restored folder, not the one we just left.
+        refreshIdleAPIServer()
         refreshPackedCacheStatus()
     }
 
@@ -1856,6 +1867,11 @@ public final class AppState {
             let b = self.makeBackend()
             self.backend = b
             do {
+                if self.speech.hasRecordings { self.loadState = .loading("Waiting for transcription to finish…") }
+                try await self.speech.beginChatLoad()
+                defer { self.speech.endChatLoad() }
+                try Task.checkCancellation()
+                self.loadState = .loading("Loading Metal engine…")
                 let info = try await b.load(cfg)
                 // Finish actor hops before publishing readiness and starting the shared API.
                 let engine = await b.loadedEngine()
@@ -1920,6 +1936,13 @@ public final class AppState {
         }
     }
 
+    /// Saved download paths must pass the same checks as the download window. A hand-picked
+    /// checkpoint can have a different layout, including weights without an index.
+    private func hasCheckpoint(for model: ChatModel, at path: String) -> Bool {
+        if downloads.isManagedFolder(path, for: model) { return downloads.installedURL(model) != nil }
+        return Self.hasCheckpoint(at: path)
+    }
+
     /// The folder has a configuration and all of its weight files. An interrupted deletion can leave some of them.
     nonisolated static func hasCheckpoint(at path: String) -> Bool {
         let fm = FileManager.default, dir = URL(fileURLWithPath: path)
@@ -1973,13 +1996,14 @@ public final class AppState {
         guard !nativeDemoMode, loadState == .idle, defaults.string(forKey: Key.selection) != nil else { return }
         let died = defaults.bool(forKey: Key.autoLoading)
         defaults.removeObject(forKey: Key.autoLoading)
-        if selectedModel == .flash, !Self.hasCheckpoint(at: modelPath) {
+        if !hasCheckpoint(for: selectedModel, at: modelPath) {
+            guard selectedModel == .flash else { return }
             // Nano's original keys have no prefix, see `modelKey`.
             let nano = defaults.string(forKey: Key.model) ?? BackendConfiguration.defaultModelPath
-            guard Self.hasCheckpoint(at: nano), nanoFitsResident || defaults.bool(forKey: Key.useNVMe) else { return }
+            guard hasCheckpoint(for: .nano, at: nano), nanoFitsResident || defaults.bool(forKey: Key.useNVMe) else { return }
             selectModel(.nano)
         }
-        guard Self.hasCheckpoint(at: modelPath), nvmeLoadBlocker == nil else { return }
+        guard nvmeLoadBlocker == nil else { return }
         servesOnDemand = true
         syncAPIServer()
         guard loadsModelAtLaunch, !died else { return }
@@ -1999,8 +2023,7 @@ public final class AppState {
         preparation.cancel()
         loadTask?.cancel()
         loadTask = nil
-        let wasActive = backend != nil
-        if wasActive {
+        if backend != nil {
             servesOnDemand = false
             stopAPIServer()
         }
@@ -2012,7 +2035,6 @@ public final class AppState {
         activeLoRASummary = nil
         isApplyingAdapter = false
         streamingMetrics = nil
-        if !wasActive { syncAPIServer() }   // the server may now stand for another model
         let prev = pendingUnload
         let t = Task { await prev?.value; await b?.unload() }
         pendingUnload = t
@@ -2051,6 +2073,10 @@ public final class AppState {
         liveAPIOptions.update(optimizations: optimizations, speculative: speculativeEnabled,
                               effort: reasoningEffort.core, maxTokens: customMaxTokens ?? 4_096,
                               repetitionPenalty: repetitionPenalty, loopBreaker: loopBreaker)
+    }
+
+    private func refreshIdleAPIServer() {
+        if apiServerEnabled, servesOnDemand, loadState == .idle { syncAPIServer() }
     }
 
     private func syncAPIServer() {
@@ -2128,7 +2154,8 @@ public final class AppState {
     }
 
     private var canServeOnDemand: Bool {
-        servesOnDemand && !loadState.isReady && !nativeDemoMode && nvmeLoadBlocker == nil && Self.hasCheckpoint(at: modelPath)
+        servesOnDemand && !loadState.isReady && !nativeDemoMode && nvmeLoadBlocker == nil
+            && hasCheckpoint(for: selectedModel, at: modelPath)
     }
 
     /// How API clients know the model.
@@ -2389,6 +2416,7 @@ public final class AppState {
         let flag = PackCancelFlag()
         packCancel = flag
         packState = .packing(completed: 0, total: 0, layer: -1, bytesWritten: 0)
+        refreshIdleAPIServer()
         errorBanner = nil
         let t = Task { [weak self] in
             let result: Result<PackedManifest, Error> = await Task.detached(priority: .utility) {
@@ -2413,6 +2441,7 @@ public final class AppState {
                     self.packState = .failed(e.localizedDescription)
                 }
             }
+            self.refreshIdleAPIServer()
             await self.refreshPackedCacheStatus().value
         }
         packTask = t
@@ -2471,13 +2500,15 @@ public final class AppState {
             errorBanner = "Could not finish removing the expert cache. " + error.localizedDescription
         }
         if packState != .idle { packState = .idle }
+        refreshIdleAPIServer()
         return refreshPackedCacheStatus()
     }
 
     private func runtimeChanged(_ changed: Bool, offload: Bool) {
         persist()
-        guard changed, !restoring, offload, loadedConfiguration != nil || backend != nil else { return }
-        unload()
+        guard changed, !restoring, offload else { return }
+        if loadedConfiguration != nil || backend != nil { unload() }
+        else { refreshIdleAPIServer() }
     }
 
     /// Synchronous teardown for app termination (releases the embedded HTTP listener socket immediately).
@@ -2559,8 +2590,10 @@ public final class AppState {
         ramBudgetGB = min(savedRam, gpuSafeBudgetGiB)
         let savedCtx = d.object(forKey: modelKey(Key.maxContext)) as? Int ?? defaultContext(for: selectedModel)
         maxContext = max(1024, savedCtx)
+        // An adapter's drive may be offline. Let load() check the files so that waiting
+        // messages and API requests never silently go to the base model.
         selectedAdapterID = d.string(forKey: modelKey(Key.adapterID)).flatMap { id in
-            adapters.installedIDs.contains(id) ? id : nil
+            adapters.adapter(id: id)?.model == selectedModel ? id : nil
         }
         let savedScale = d.object(forKey: modelKey(Key.adapterScale)) as? Double ?? 1.0
         adapterScale = min(max(savedScale, 0.0), 1.5)

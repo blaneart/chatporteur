@@ -16,12 +16,12 @@ extension AppState {
     /// model's own status.
     public var setupStage: SetupStage? {
         guard !nativeDemoMode else { return nil }
-        if awaitsFirstLoad, downloads.installedURL(selectedModel)?.path == modelPath { return .downloaded(selectedModel) }
-        guard needsModelFolder else { return nil }
+        if awaitsFirstLoad, downloads.installed[selectedModel]?.path == modelPath { return .downloaded(selectedModel) }
+        guard needsModelFolder || (awaitsFirstLoad && downloads.isManagedFolder(modelPath, for: selectedModel)) else { return nil }
         if let model = downloads.active { return .downloading(model) }
-        if let model = ChatModel.allCases.first(where: { downloads.installedURL($0) != nil }) { return .downloaded(model) }
+        if let model = ChatModel.allCases.first(where: { downloads.installed[$0] != nil }) { return .downloaded(model) }
         for model in ChatModel.allCases {
-            if let error = downloads.errors[model] { return .failed(model, error) }
+            if let error = downloads.incomplete[model] ?? downloads.errors[model] { return .failed(model, error) }
         }
         if let model = ChatModel.allCases.first(where: downloads.resumable.contains) { return .paused(model) }
         return .chooseModel

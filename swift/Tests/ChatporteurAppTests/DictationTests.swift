@@ -123,6 +123,29 @@ final class DictationTests: XCTestCase {
         XCTAssertNil(s.dictationStatus)
     }
 
+    func testChatLoadWaitsForDictationAndCanBeCancelled() async throws {
+        let s = app()
+        defer { s.shutdown() }
+        try await listen(s)
+        mic.speak(1)
+        try await until("the first word is there") { s.composerText == "w1" }
+        for cancel in [true, false] {
+            s.load()
+            try await until("the load waits for the microphone") {
+                s.loadState == .loading("Waiting for transcription to finish…")
+            }
+            if cancel {
+                s.cancelLoad()
+                try await until("only the load is cancelled") { s.loadState == .idle }
+                XCTAssertTrue(mic.isRecording)
+            } else {
+                s.toggleDictation()
+                try await until("the chat model loads after dictation") { s.loadState.isReady }
+                XCTAssertEqual(s.composerText, "w1.")
+            }
+        }
+    }
+
     func testSendingEndsTheDictationAndIncludesTheLastWords() async throws {
         let s = app()
         s.load()
