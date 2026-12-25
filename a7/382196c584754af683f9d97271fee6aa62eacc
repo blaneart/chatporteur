@@ -1,0 +1,29 @@
+NOTICE
+  s_abd0b958e2b533::t_cc5a4ba6599f87 1-9
+README.md
+  s_abd0b958e2b533::t_c4472dde30a5ab 99,187-196,209
+docs/DESIGN.md
+  s_abd0b958e2b533::t_ca7de9ecdaa7bb 224-226
+swift/Scripts/build_app.sh
+  s_abd0b958e2b533::t_d27264a280c592 38
+swift/Sources/ChatporteurCore/Metal/FP8CacheShaders.metal
+  s_abd0b958e2b533::t_7fb9a856110931 5-7
+swift/Sources/ChatporteurCore/Metal/MistralShaders.metal
+  s_abd0b958e2b533::t_61490985f22a48 5646-5648,6834
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a7382196c584754af683f9d97271fee6aa62eacc",
+  "prompts": {},
+  "sessions": {
+    "s_abd0b958e2b533": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f4701458-6e76-4a9e-9e81-2625333cce48",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
