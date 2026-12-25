@@ -1,0 +1,31 @@
+docs/BENCHMARKS.md
+  s_abd0b958e2b533::t_c9a68f995c8458 9-10,15,40-41,48,50,100,104,106,108,114,130,140-141,144,226,243-244,260,267,308
+docs/DESIGN.md
+  s_abd0b958e2b533::t_3612b2a98f2f3d 14,31,76,86,203,217,221,228
+docs/SERVER.md
+  s_abd0b958e2b533::t_050bd65fe3a2f9 141,191,207
+swift/Sources/Chatporteur/InfoButton.swift
+  s_abd0b958e2b533::t_417b935f4b99c2 59
+swift/Sources/ChatporteurAppCore/MathRenderer.swift
+  s_abd0b958e2b533::t_c21eddecbf88c8 5,209
+swift/Sources/ChatporteurCore/IO/RDAdvice.swift
+  s_abd0b958e2b533::t_c0f31cf0b1e0a6 14
+swift/Sources/ChatporteurCore/Model/MistralEngine.swift
+  s_abd0b958e2b533::t_ebd3b6b9d1cd45 3394,3681,4974
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "567111b891538076d24183920283b8bfd8e3b97b",
+  "prompts": {},
+  "sessions": {
+    "s_abd0b958e2b533": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f4701458-6e76-4a9e-9e81-2625333cce48",
+        "model": "unknown"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
