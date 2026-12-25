@@ -1,0 +1,23 @@
+swift/Sources/Chatporteur/InfoButton.swift
+  s_abd0b958e2b533::t_3177d44e2b8c4a 18,31
+swift/Sources/Chatporteur/Popup.swift
+  s_abd0b958e2b533::t_7af1ed15e4559c 1-172
+swift/Sources/Chatporteur/PromptComposerView.swift
+  s_abd0b958e2b533::t_5845373e99b4ba 436,439,566
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "58aa2fcc1b8d09c099afe5d8fac7a373496e70a1",
+  "prompts": {},
+  "sessions": {
+    "s_abd0b958e2b533": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f4701458-6e76-4a9e-9e81-2625333cce48",
+        "model": "unknown"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
