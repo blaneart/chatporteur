@@ -1,0 +1,21 @@
+swift/Sources/ChatporteurCore/Model/PixtralVisionEncoder.swift
+  s_77f40ceb51df10::t_981cffc38b7ffa 114-116,120-133,146,153-160
+swift/Tests/ChatporteurCoreTests/VisionTests.swift
+  s_77f40ceb51df10::t_6b50d169229a7d 515-550
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "62f243bf20c6d29995a29656116ae371ed97d78d",
+  "prompts": {},
+  "sessions": {
+    "s_77f40ceb51df10": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ec9f1a6c-0dfb-45e4-8025-e05ca6a58388",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
