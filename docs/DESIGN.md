@@ -224,7 +224,6 @@ I haven't compared speed or quality with any of these.
 - [oMLX](https://github.com/jundot/omlx): the tiled attention kernels and the fast 4-bit
   kernels are adapted from its code, under Apache-2.0 (see [NOTICE](../NOTICE)). It also
   informed how experts are kept in memory.
-- [Yukon’s MLX.fast](https://yukon.org/mlxfast) is behind the n-gram drafting, and
-  `loop-engine` behind the early routing and cache design.
+- [Yukon’s MLX.fast](https://yukon.org/mlxfast) is behind the n-gram drafting.
 - [voxtral.c](https://github.com/antirez/voxtral.c) documents how Voxtral runs. My engine
   follows its padding and decoding schedule.
