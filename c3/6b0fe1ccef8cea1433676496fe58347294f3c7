@@ -1,0 +1,27 @@
+README.md
+  s_abd0b958e2b533::t_8458eb59313717 161-162,170-173
+swift/Sources/ChatporteurCore/IO/FlashShardPacker.swift
+  s_abd0b958e2b533::t_a093131b3fd470 54
+swift/Sources/ChatporteurCore/IO/FlashVisionConverter.swift
+  s_abd0b958e2b533::t_d7dc1b23722143 4-5
+swift/Tests/ChatporteurAppTests/ModelDownloadTests.swift
+  s_abd0b958e2b533::t_8e7295ecf0fbb1 134
+swift/Tests/ChatporteurCoreTests/FlashVisionConverterTests.swift
+  s_abd0b958e2b533::t_f3ce96950d86cb 63
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c36b0fe1ccef8cea1433676496fe58347294f3c7",
+  "prompts": {},
+  "sessions": {
+    "s_abd0b958e2b533": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f4701458-6e76-4a9e-9e81-2625333cce48",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
