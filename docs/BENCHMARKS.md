@@ -65,9 +65,9 @@ earlier builds, which also ran Flash Turbo, so their numbers differ a little.
 
 | | Math | JSON | Code | Format | History | Passed |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| [Nano](../benchmarks/results/nano.jsonl) | 5 | 7 | 10 | 6 | 8 | **36/50** |
-| [Flash](../benchmarks/results/flash.jsonl) | 4 | 7 | 7 | 5 | 7 | **30/50** |
-| [Flash Turbo](../benchmarks/results/turbo.jsonl) | 4 | 7 | 7 | 5 | 7 | **30/50** |
+| [Nano](https://github.com/blaneart/chatporteur/blob/dev/benchmarks/results/nano.jsonl) | 5 | 7 | 10 | 6 | 8 | **36/50** |
+| [Flash](https://github.com/blaneart/chatporteur/blob/dev/benchmarks/results/flash.jsonl) | 4 | 7 | 7 | 5 | 7 | **30/50** |
+| [Flash Turbo](https://github.com/blaneart/chatporteur/blob/dev/benchmarks/results/turbo.jsonl) | 4 | 7 | 7 | 5 | 7 | **30/50** |
 
 | Median | First text | Finished | Read from SSD |
 | --- | ---: | ---: | ---: |
@@ -89,9 +89,9 @@ At most, Nano used 34.80 GiB of GPU memory and Flash 31.05 GiB.
 
 | | Math | Code | Facts | Passed | Total time | Read from SSD |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| [Nano](../benchmarks/results/nano-longform.jsonl) | 4/5 | 4/4 | 3/3 | **11/12** | 56 s | 0 GB |
-| [Flash](../benchmarks/results/flash-longform.jsonl) | 5/5 | 3/4 | 1/3 | **9/12** | 611 s | 2,417 GB |
-| [Flash Turbo](../benchmarks/results/turbo-longform.jsonl) | 5/5 | 3/4 | 1/3 | **9/12** | 559 s | 2,227 GB |
+| [Nano](https://github.com/blaneart/chatporteur/blob/dev/benchmarks/results/nano-longform.jsonl) | 4/5 | 4/4 | 3/3 | **11/12** | 56 s | 0 GB |
+| [Flash](https://github.com/blaneart/chatporteur/blob/dev/benchmarks/results/flash-longform.jsonl) | 5/5 | 3/4 | 1/3 | **9/12** | 611 s | 2,417 GB |
+| [Flash Turbo](https://github.com/blaneart/chatporteur/blob/dev/benchmarks/results/turbo-longform.jsonl) | 5/5 | 3/4 | 1/3 | **9/12** | 559 s | 2,227 GB |
 
 Nano's one miss ran out of tokens before it answered. Flash got two facts wrong: it said
 hafnium is element 71 and misdated the Treaty of Tordesillas.
@@ -132,8 +132,8 @@ the same tokens every time.
 
 That wasn't true of older versions, which only used experts that were already in memory.
 The last one was much faster, but it passed just 4 of the 12 long prompts. It also added
-12 + 17 + 6 and got 33 on a fresh start. The raw results for all three are still in
-[results](../benchmarks/results/), as `resident`, `prior` and `previous`.
+12 + 17 + 6 and got 33 on a fresh start. The raw results for all three are in
+[the archive](https://github.com/blaneart/chatporteur/tree/dev/benchmarks/results), as `resident`, `prior` and `previous`.
 
 ### How much does 2-bit cost Nano?
 
@@ -268,9 +268,12 @@ You can grade our saved answers without any model. You only need Python 3.11 or 
 macOS for the long answers:
 
 ```bash
-python3 benchmarks/quality.py --score benchmarks/results
-python3 benchmarks/quality.py --score benchmarks/results --longform --mode nano --mode flash --mode turbo
+python3 benchmarks/quality.py --score benchmarks/results/final --mode nano --mode flash
+python3 benchmarks/quality.py --score benchmarks/results/final --longform --mode nano --mode flash
 ```
+
+The results from earlier builds, Turbo included, are on the
+[`dev` branch](https://github.com/blaneart/chatporteur/tree/dev/benchmarks/results), an archive that no longer changes.
 
 For the rest, [set up a model](../README.md#try-it), unload it in the app and build the CLI:
 
@@ -325,7 +328,8 @@ swift/.build/release/chatporteur-swift compare models/nemochonk-nano-oq2e --ref 
 ```
 
 The [texts](../benchmarks/compare_texts.jsonl) and the
-[script that builds them](../benchmarks/compare_texts.py) are in the repository.
+[script that builds them](../benchmarks/compare_texts.py) are in the repository. The 4-bit Nano
+comes from [another script](https://github.com/blaneart/chatporteur/blob/dev/scripts/pack_native_nano.py) in the archive.
 
 ## Share your results
 
