@@ -1339,6 +1339,7 @@ public final class MistralEngine: @unchecked Sendable {
     /// Pass `nil` to return to the untouched base model. Waits for a running generation, so call it off the main thread.
     public func setLoRA(_ adapter: LoadedLoRAAdapter?, scale: Float = 1.0) throws {
         lockEngine(); defer { generationLock.unlock() }
+        guard !isReleased else { throw MetalError.unsupported("engine unloaded") }
         let oldKey = currentLoRAKey
         if let adapter {
             let needed = scratchRows * max(1, adapter.maxRank) * 4

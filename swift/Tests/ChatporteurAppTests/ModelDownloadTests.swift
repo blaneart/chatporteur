@@ -41,6 +41,15 @@ final class ModelDownloadTests: XCTestCase {
         }
     }
 
+    func testADamagedFileIsReplaced() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [FixtureProtocol.self]
+        let target = root.appendingPathComponent("full")
+        try Data("ab".utf8).write(to: target)
+        try await CheckpointTransfer.fetch(.init(.nano, "full", 6, digest), to: target, configuration: config) { _ in }
+        XCTAssertEqual(try Data(contentsOf: target), Data("abcdef".utf8))
+    }
+
     func testBadRangeAndDigestDoNotPublish() async throws {
         for name in ["invalid", "corrupt"] {
             let config = URLSessionConfiguration.ephemeral

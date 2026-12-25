@@ -240,7 +240,8 @@ struct PromptComposerView: View {
             if pasteMonitor == nil {
                 pasteMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [state] event in
                     let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
-                    if mods == .command, event.charactersIgnoringModifiers?.lowercased() == "v" {
+                    if mods == .command, event.charactersIgnoringModifiers?.lowercased() == "v",
+                       Self.composerTakesPaste(in: event.window, text: state.composerText) {
                         if ImageAttachmentActions.pasteImageIfPresent(into: state) { return nil }
                     }
                     return event
@@ -250,6 +251,14 @@ struct PromptComposerView: View {
         .onDisappear {
             if let m = pasteMonitor { NSEvent.removeMonitor(m); pasteMonitor = nil }
         }
+    }
+
+    /// Whether ⌘V belongs to the message box, and not to a sheet or another text field. Text fields type into a shared
+    /// field editor. The system prompt has a text view of its own, like the message box, so its text tells them apart.
+    static func composerTakesPaste(in window: NSWindow?, text: String) -> Bool {
+        guard let window, window.sheetParent == nil, window.attachedSheet == nil else { return false }
+        guard let editor = window.firstResponder as? NSTextView else { return true }
+        return !editor.isFieldEditor && editor.string == text
     }
 
     private var attachButton: some View {

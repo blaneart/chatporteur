@@ -58,6 +58,8 @@ final class SpeechHost: @unchecked Sendable {
             body()
         } else {
             engine.withExclusiveGPU {
+                // Cancelled while it waited for a reply. `protectWholeModel` may have run already, so don't make room again.
+                guard keeper.isDictating else { return }
                 engine.makeRoom(bytes: Self.roomNeeded(allocated: allocated, limit: limit))
                 // Bring back what macOS moved out before Voxtral starts. Otherwise both models fight over the memory for up to a minute.
                 engine.keepInMemory()

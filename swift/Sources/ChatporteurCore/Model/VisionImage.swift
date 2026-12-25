@@ -280,6 +280,15 @@ public enum ImageFetcher {
             let v4 = (UInt32(b[12]) << 24) | (UInt32(b[13]) << 16) | (UInt32(b[14]) << 8) | UInt32(b[15])
             return isPublicIPv4(v4)
         }
+        // Networks without IPv4 reach it through these, so judge the IPv4 address inside: NAT64 64:ff9b::/96 and 6to4 2002::/16.
+        if b[0..<12].elementsEqual([0x00, 0x64, 0xFF, 0x9B, 0, 0, 0, 0, 0, 0, 0, 0]) {
+            return isPublicIPv4(b[12..<16].reduce(0) { $0 << 8 | UInt32($1) })
+        }
+        if b[0] == 0x20 && b[1] == 0x02 { return isPublicIPv4(b[2..<6].reduce(0) { $0 << 8 | UInt32($1) }) }
+        if b[0..<12].allSatisfy({ $0 == 0 }) { return false }                              // ::/96 deprecated IPv4-compatible
+        if b[0..<6].elementsEqual([0x00, 0x64, 0xFF, 0x9B, 0x00, 0x01]) { return false }   // 64:ff9b:1::/48 local NAT64
+        if b[0..<8].elementsEqual([0x01, 0, 0, 0, 0, 0, 0, 0]) { return false }            // 100::/64 discard-only
+        if b[0..<4].elementsEqual([0x20, 0x01, 0, 0]) { return false }                     // 2001::/32 Teredo
         if (b[0] & 0xFE) == 0xFC { return false }                                          // fc00::/7 ULA
         if b[0] == 0xFE && (b[1] & 0xC0) == 0x80 { return false }                          // fe80::/10 link-local
         if b[0] == 0xFE && (b[1] & 0xC0) == 0xC0 { return false }                          // fec0::/10 deprecated site-local

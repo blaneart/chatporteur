@@ -191,7 +191,7 @@ Median over the 50 short prompts, with reasoning off and the model loaded:
 
 | | First text | Finished |
 | --- | ---: | ---: |
-| Nano | 0.21 s | 0.26 s |
+| Nano | 0.22 s | 0.30 s |
 | Flash | 3.08 s | 3.89 s |
 
 ### Reading

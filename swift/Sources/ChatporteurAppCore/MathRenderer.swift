@@ -25,7 +25,8 @@ public enum MathRenderer {
     /// Render a LaTeX math expression (without delimiters).
     public static func render(_ latex: String) -> AttributedString {
         var p = TeXParser(Array(latex))
-        return p.sequence(MathStyle(), untilBrace: false)
+        let out = p.sequence(MathStyle(), untilBrace: false)
+        return p.isTooDeep ? AttributedString(latex) : out
     }
 
     /// Splits `s` into Markdown with math spans replaced by private-use placeholders, plus the
@@ -170,9 +171,21 @@ public enum MathRenderer {
 // MARK: - Tiny recursive-descent TeX parser
 
 struct TeXParser {
+    /// A formula with deeper groups is shown as its source. A reply that repeats `\frac{` forever would otherwise overflow
+    /// the stack.
+    static let maxNesting = 64
+
     let c: [Character]
     var i = 0
+    private var nesting = 0
+    private(set) var isTooDeep = false
     init(_ c: [Character]) { self.c = c }
+
+    private mutating func giveUp() -> AttributedString {
+        isTooDeep = true
+        i = c.count
+        return AttributedString()
+    }
 
     func atom(_ s: String, _ st: MathStyle, italic: Bool = false) -> AttributedString {
         var a = AttributedString(s)
@@ -184,6 +197,9 @@ struct TeXParser {
 
     /// Parse until end of input (or the matching `}` when `untilBrace`).
     mutating func sequence(_ st: MathStyle, untilBrace: Bool) -> AttributedString {
+        guard nesting < Self.maxNesting else { return giveUp() }
+        nesting += 1
+        defer { nesting -= 1 }
         var out = AttributedString()
         var pendingSpace = false
         while i < c.count {
@@ -254,6 +270,9 @@ struct TeXParser {
     }
 
     mutating func command(_ st: MathStyle) -> AttributedString {
+        guard nesting < Self.maxNesting else { return giveUp() }
+        nesting += 1
+        defer { nesting -= 1 }
         i += 1                                                       // past the backslash
         guard i < c.count else { return atom("\\", st) }
         let ch = c[i]

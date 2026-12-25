@@ -47,4 +47,14 @@ final class MathRendererTests: XCTestCase {
         XCTAssertEqual(plain(MarkdownParser.inline("use `$x$` literally")), "use $x$ literally")
         XCTAssertEqual(plain(MarkdownParser.inline("snake_case_name and a_b")), "snake_case_name and a_b")
     }
+
+    /// A reply stuck in a loop can open groups without end. Every way to nest once overflowed the main thread's stack.
+    func testEndlessNestingDoesNotOverflowTheStack() {
+        for opening in ["{", #"\frac{"#, #"\hat"#, "^{", #"\sqrt["#, #"\not"#] {
+            let source = String(repeating: opening, count: 20_000) + " x"
+            XCTAssertEqual(plain(MathRenderer.render(source)), source, opening)
+        }
+        let deep = String(repeating: "{", count: 30) + "x" + String(repeating: "}", count: 30) + #"\alpha"#
+        XCTAssertEqual(plain(MathRenderer.render(deep)), "xα")
+    }
 }

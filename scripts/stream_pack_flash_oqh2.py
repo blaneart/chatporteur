@@ -205,13 +205,20 @@ def hf_download_file(repo_id: str, filename: str, dest: Path, token: Optional[st
         headers["Range"] = f"bytes={existing}-"
     req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=120) as resp:
-        mode = "ab" if existing > 0 and resp.status == 206 else "wb"
-        with open(tmp, mode) as f:
+        resumed = existing > 0 and resp.status == 206
+        sent = resp.headers.get("Content-Range") or ""
+        if resumed and not sent.startswith(f"bytes {existing}-"):
+            raise IOError(f"{filename}: asked for bytes {existing}-, got {sent!r}")
+        length = resp.headers.get("Content-Length")
+        with open(tmp, "ab" if resumed else "wb") as f:
             while True:
                 chunk = resp.read(8 * 1024 * 1024)
                 if not chunk:
                     break
                 f.write(chunk)
+    # A dropped connection ends the loop without an error. Keep the part, so that the next run resumes it.
+    if length is not None and tmp.stat().st_size != (existing if resumed else 0) + int(length):
+        raise IOError(f"{filename}: the connection closed early, run the script again to resume")
     os.replace(tmp, dest)
     return dest
 

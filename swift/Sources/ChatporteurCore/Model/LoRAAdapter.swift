@@ -75,8 +75,12 @@ public struct LoRAConfig: Codable, Sendable, Equatable {
     }
 
     public func effectiveScale(for moduleKey: String, actualRank: Int) -> Float {
-        let rank = rankPattern.first(where: { moduleKey.hasSuffix($0.key) || moduleKey.contains($0.key) })?.value ?? actualRank
-        let alpha = alphaPattern.first(where: { moduleKey.hasSuffix($0.key) || moduleKey.contains($0.key) })?.value ?? loraAlpha
+        /// The most specific pattern. A dictionary's order changes with every launch, so the first match would too.
+        func match<T>(_ patterns: [String: T]) -> T? {
+            patterns.filter { moduleKey.contains($0.key) }.max { ($0.key.count, $0.key) < ($1.key.count, $1.key) }?.value
+        }
+        let rank = match(rankPattern) ?? actualRank
+        let alpha = match(alphaPattern) ?? loraAlpha
         let denom = useRSLoRA ? Float(max(1, rank)).squareRoot() : Float(max(1, rank))
         return alpha / denom
     }

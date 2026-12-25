@@ -30,6 +30,8 @@ final class MemoryKeeper: @unchecked Sendable {
 
     func setEngine(_ engine: MistralEngine?) { lock.withLock { self.engine = engine } }
 
+    var isDictating: Bool { lock.withLock { dictating } }
+
     func setDictating(_ on: Bool) {
         lock.withLock {
             if dictating && !on { dictationEnded = ProcessInfo.processInfo.systemUptime }
