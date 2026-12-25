@@ -357,7 +357,7 @@ struct AssistantTurnView: View {
                 }
             }
             if !message.reasoning.isEmpty {
-                ReasoningDrawer(text: message.reasoning, isActive: reasoningActive,
+                ReasoningDrawer(id: message.id, text: message.reasoning, isActive: reasoningActive,
                                 seconds: metrics?.reasoningSeconds,
                                 autoCollapse: state.autoCollapseReasoning)
             }
@@ -443,18 +443,34 @@ struct PromptProgressView: View {
 /// Reasoning trace: full text (never truncated) in a bounded, bottom-following scroll area while it streams.
 /// Stays open after the answer starts unless `autoCollapse` is on; a header click always overrides.
 struct ReasoningDrawer: View {
+    /// What the user chose, and the last measured height, so that a trace comes back at the size it had.
+    struct Layout: Equatable {
+        /// nil = follow the auto policy.
+        var userExpanded: Bool?
+        var fullHeight = false
+        var contentHeight: CGFloat = 0
+    }
+    /// By message, until the app quits. The transcript drops rows that scroll out of sight, and their `@State` with them.
+    private static var layouts: [UUID: Layout] = [:]
+
+    let id: UUID
     let text: String
     let isActive: Bool
     let seconds: Double?
     let autoCollapse: Bool
-    /// Manual open / closed choice (nil = follow the auto policy).
-    @State private var userExpanded: Bool?
-    @State private var fullHeight = false
-    @State private var contentHeight: CGFloat = 0
+    @State private var layout: Layout
+
+    init(id: UUID, text: String, isActive: Bool, seconds: Double?, autoCollapse: Bool) {
+        self.id = id; self.text = text; self.isActive = isActive; self.seconds = seconds; self.autoCollapse = autoCollapse
+        _layout = State(initialValue: Self.layouts[id] ?? Layout())
+    }
+
+    private var fullHeight: Bool { layout.fullHeight }
+    private var contentHeight: CGFloat { layout.contentHeight }
 
     static let maxCollapsedHeight: CGFloat = 260
 
-    private var showsBody: Bool { userExpanded ?? (autoCollapse ? isActive : true) }
+    private var showsBody: Bool { layout.userExpanded ?? (autoCollapse ? isActive : true) }
 
     /// Paragraph chunks: a lazy stack only lays out the visible part of very long traces while tokens stream.
     private var paragraphs: [String] { text.components(separatedBy: "\n\n") }
@@ -471,7 +487,7 @@ struct ReasoningDrawer: View {
                             ScrollView {
                                 traceText
                                     .id("reasoning-end")
-                                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
+                                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { layout.contentHeight = $0 }
                             }
                             .scrollIndicators(.automatic)
                             .scrollBounceBehavior(.basedOnSize)
@@ -503,12 +519,13 @@ struct ReasoningDrawer: View {
         }
         .background(RoundedRectangle(cornerRadius: 8).fill(Theme.rail))
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.separator))
+        .onChange(of: layout) { Self.layouts[id] = $1 }
     }
 
     private var header: some View {
         HStack(spacing: 8) {
             Button {
-                withAnimation(.smooth(duration: 0.22)) { userExpanded = !showsBody }
+                withAnimation(.smooth(duration: 0.22)) { layout.userExpanded = !showsBody }
             } label: {
                 HStack(spacing: 8) {
                     if isActive {
@@ -530,7 +547,7 @@ struct ReasoningDrawer: View {
             if showsBody && !isActive {
                 if contentHeight > Self.maxCollapsedHeight {
                     Button {
-                        fullHeight.toggle()
+                        layout.fullHeight.toggle()
                     } label: {
                         Image(systemName: fullHeight ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
                             .font(.system(size: 10.5, weight: .semibold)).foregroundStyle(.secondary)
