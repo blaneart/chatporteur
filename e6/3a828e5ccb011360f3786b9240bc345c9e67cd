@@ -1,0 +1,19 @@
+docs/SERVER.md
+  s_abd0b958e2b533::t_2b3dc07149f9d4 123
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e63a828e5ccb011360f3786b9240bc345c9e67cd",
+  "prompts": {},
+  "sessions": {
+    "s_abd0b958e2b533": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f4701458-6e76-4a9e-9e81-2625333cce48",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
