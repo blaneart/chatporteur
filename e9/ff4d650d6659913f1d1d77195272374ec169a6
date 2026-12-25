@@ -1,0 +1,37 @@
+docs/BENCHMARKS.md
+  s_fcee7f747d010a::t_691479bccfaf73 204,215-216,218-219
+docs/DESIGN.md
+  s_fcee7f747d010a::t_d35eb311cd8fe5 91-94
+swift/Sources/ChatporteurAppCore/AppState.swift
+  s_fcee7f747d010a::t_56079dc9ed4497 2292
+swift/Sources/ChatporteurCLI/Quality.swift
+  s_fcee7f747d010a::t_894de8f580d301 42
+swift/Sources/ChatporteurCLI/main.swift
+  s_fcee7f747d010a::t_9142e65bbe16d4 1126,1651
+swift/Sources/ChatporteurCore/Model/MistralEngine.swift
+  s_fcee7f747d010a::t_a4af1b3089951e 27-30,425,741-742
+swift/Sources/ChatporteurCore/Model/MistralModelConfig.swift
+  s_fcee7f747d010a::t_3687972327474d 445-461
+swift/Tests/ChatporteurAppTests/NVMeStreamingAppTests.swift
+  s_fcee7f747d010a::t_d3a46a7ab362e9 147
+swift/Tests/ChatporteurCoreTests/FlashPromptChunkTests.swift
+  s_fcee7f747d010a::t_36d84c16019f12 124-140
+docs/SERVER.md
+  s_fcee7f747d010a::t_91155d7778200a 179-180
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e9ff4d650d6659913f1d1d77195272374ec169a6",
+  "prompts": {},
+  "sessions": {
+    "s_fcee7f747d010a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "63f487cc-bcd2-4425-9fd1-3e1ff676ef90",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
