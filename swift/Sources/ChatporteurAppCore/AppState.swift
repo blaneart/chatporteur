@@ -1875,8 +1875,10 @@ public final class AppState {
                 }
                 self.loadedConfiguration = nil
                 self.attachedEngine = nil
+                self.loadTask = nil   // before the wait: another load can start during it, and has to stay cancellable
                 await b.unload()
                 if self.backend === b { self.backend = nil }
+                return
             }
             self.loadTask = nil
         }

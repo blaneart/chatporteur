@@ -278,6 +278,21 @@ final class LocalHTTPServerTests: XCTestCase {
         XCTAssertNil(rBadHost.headers["access-control-allow-origin"])
     }
 
+    /// Browsers open spare connections and never use them. Each one held a server thread for good.
+    func testSilentConnectionsAreClosed() throws {
+        let server = try LocalHTTPServer(config: LocalServerConfig(port: 0, receiveTimeout: 0.2))
+        server.start()
+        defer { server.stop() }
+        let began = Date()
+        XCTAssertEqual(try Self.rawHTTP(port: server.boundPort, request: "GET /health HTTP/1.1\r\nHost: local").status, 0)
+        XCTAssertGreaterThan(Date().timeIntervalSince(began), 0.15)
+        XCTAssertLessThan(Date().timeIntervalSince(began), 5)
+        let bad = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2x\r\n\r\n"
+        XCTAssertEqual(try Self.rawHTTP(port: server.boundPort, request: bad).status, 400)
+        let good = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        XCTAssertEqual(try Self.rawHTTP(port: server.boundPort, request: good).status, 200)
+    }
+
     func testEphemeralStartEndpointsAndCleanStop() async throws {
         let tok = try makeSyntheticTokenizer(in: tmp)
         let engine = try makeTinyEngine(tokenizer: tok)
@@ -417,6 +432,7 @@ final class LocalHTTPServerTests: XCTestCase {
         let engine = try makeTinyEngine()
         engine.releaseResources()
         XCTAssertThrowsError(try engine.generateTokens(prompt: [1, 2, 3], options: GenerationOptions(maxTokens: 2)))
+        XCTAssertThrowsError(try engine.setLoRA(nil), "an adapter that was still loading must not reach it")
     }
 
     func testActiveRequestsAreCountedWhileTheModelAnswers() async throws {

@@ -898,12 +898,6 @@ struct OptimizationsSection: View {
             OptimizationToggle(title: "Eagle-2 Tree MTP",
                                subtitle: "Verify MTP #2 candidate alongside main chain (100% exact greedy)",
                                isOn: $state.treeMTP)
-            if state.temperature > 0 || !state.speculativeEnabled {
-                Divider().padding(.vertical, 2)
-                Text("Speculative drafting (draft head, PLD, adaptive MTP) runs only with greedy speculative decoding.")
-                    .font(.system(size: 10)).foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
         }
     }
 }

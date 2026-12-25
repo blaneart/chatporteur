@@ -142,6 +142,23 @@ final class HotSessionTests: XCTestCase {
         XCTAssertThrowsError(try SessionFile.decode(bad, checksum: 42)) { XCTAssertTrue("\($0)".contains("not a .m5session")) }
     }
 
+    /// Sizes in a damaged file must end in an error, not in an arithmetic overflow.
+    func testDamagedSessionSizesAreRejected() throws {
+        let s = SessionSnapshot(kind: .session, tokens: [5, 6, 7], mediaSpans: [MediaSpan(position: 1, count: 1, digest: 9)],
+                                mtpPosition: 2, mtpAligned: true, blobs: [Data([1, 2, 3, 4])])
+        let d = SessionFile.encode(s, checksum: 42)
+        XCTAssertEqual(try SessionFile.decode(d, checksum: 42).mediaSpans, s.mediaSpans)
+        // After magic, version, checksum and flags: tokens, MTP position, blobs, media spans, one span, one blob size.
+        for field in [0, 1, 2, 3, 4, 5, 7] {
+            for value in [UInt64.max, UInt64(Int.max)] {
+                var bad = d
+                let at = 24 + field * 8
+                bad.replaceSubrange(at..<at + 8, with: withUnsafeBytes(of: value.littleEndian) { Data($0) })
+                XCTAssertThrowsError(try SessionFile.decode(bad, checksum: 42), "field \(field)")
+            }
+        }
+    }
+
     // MARK: engine parity
 
     /// Same committed tokens -> the MTP layer's KV rows (and position) equal the cold engine's: every row j was fed

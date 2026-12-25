@@ -73,6 +73,8 @@ final class CheckpointTransfer: NSObject, URLSessionDataDelegate, @unchecked Sen
             try fm.removeItem(at: partial)
             throw InstallError("Verification failed for \(file.name). Resume to download this file again.")
         }
+        // A damaged file from before. The new one has just been verified.
+        if fm.fileExists(atPath: destination.path) { try fm.removeItem(at: destination) }
         try fm.moveItem(at: partial, to: destination)
     }
 

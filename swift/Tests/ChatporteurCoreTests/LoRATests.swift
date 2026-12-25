@@ -350,4 +350,18 @@ final class LoRATests: XCTestCase {
         XCTAssertEqual(try reply(engine, to: prompt).tokens, try reply(makeChatEngine(a, scale: 0.5), to: prompt).tokens,
                        "the next one has the new strength")
     }
+
+    func testTheMostSpecificPatternSetsTheScale() {
+        let config = LoRAConfig(r: 8, loraAlpha: 8, rankPattern: ["q_proj": 4, "layers.3.self_attn.q_proj": 2],
+                                alphaPattern: ["q_proj": 16, "layers.3.self_attn.q_proj": 32])
+        for _ in 0..<20 {
+            // A new dictionary each time, because the order depends on the instance.
+            var c = config
+            c.rankPattern = Dictionary(uniqueKeysWithValues: config.rankPattern.shuffled())
+            c.alphaPattern = Dictionary(uniqueKeysWithValues: config.alphaPattern.shuffled())
+            XCTAssertEqual(c.effectiveScale(for: "model.layers.3.self_attn.q_proj", actualRank: 8), 16)
+            XCTAssertEqual(c.effectiveScale(for: "model.layers.4.self_attn.q_proj", actualRank: 8), 4)
+            XCTAssertEqual(c.effectiveScale(for: "model.layers.4.self_attn.v_proj", actualRank: 8), 1)
+        }
+    }
 }

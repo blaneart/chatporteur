@@ -462,4 +462,36 @@ final class NVMeStreamingAppTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: cache.path), ["manifest.json"])
         await s.unload().value
     }
+
+    /// A failed load clears its memory before it ends. A load started meanwhile must stay cancellable.
+    @MainActor
+    func testALoadStartedWhileAFailedOneEndsCanBeCancelled() async throws {
+        final class FailingBackend: InferenceBackend, @unchecked Sendable {
+            let fails: Bool
+            init(fails: Bool) { self.fails = fails }
+            func load(_ config: BackendConfiguration) async throws -> BackendInfo {
+                if fails { throw ScriptedError() }
+                try await Task.sleep(for: .seconds(60))
+                throw ScriptedError()
+            }
+            func unload() async { if fails { try? await Task.sleep(for: .milliseconds(100)) } }
+            func stream(_ request: InferenceRequest) async -> AsyncThrowingStream<InferenceEvent, Error> { .init { $0.finish() } }
+        }
+        var created = 0
+        let s = AppState(store: ConversationStore(directory: URL(fileURLWithPath: tmp + "/conv")),
+                         defaults: UserDefaults(suiteName: "NVMeStreamingAppTests.\(UUID().uuidString)")!, sampleMemory: false) {
+            created += 1
+            return FailingBackend(fails: created == 1)
+        }
+        s.nativeDemoMode = true
+        s.load()
+        for _ in 0..<500 { if case .failed = s.loadState { break }; try await Task.sleep(for: .milliseconds(1)) }
+        guard case .failed = s.loadState else { return XCTFail("the first load fails") }
+        s.load()
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertTrue(s.loadState.isLoading)
+        s.cancelLoad()
+        for _ in 0..<500 where s.loadState != .idle { try await Task.sleep(for: .milliseconds(2)) }
+        XCTAssertEqual(s.loadState, .idle)
+    }
 }

@@ -119,6 +119,22 @@ final class VisionTests: XCTestCase {
         }
     }
 
+    func testIPv6AddressesThatLeadToPrivateIPv4AreRejected() {
+        func isPublic(_ address: String) -> Bool {
+            var a = in6_addr()
+            XCTAssertEqual(inet_pton(AF_INET6, address, &a), 1, address)
+            return ImageFetcher.isPublicIPv6(withUnsafeBytes(of: a) { Array($0) })
+        }
+        for bad in ["::", "::1", "::10.0.0.1", "::ffff:127.0.0.1", "64:ff9b::192.168.1.1", "64:ff9b::7f00:1", "64:ff9b:1::1",
+                    "2002:a00:1::1", "2002:7f00:1::", "2001::1", "100::1", "fd00::1", "fe80::1", "ff02::1", "2001:db8::1"] {
+            XCTAssertFalse(isPublic(bad), bad)
+        }
+        // On a network without IPv4, every IPv4-only site has a 64:ff9b:: address.
+        for good in ["64:ff9b::8.8.8.8", "2002:808:808::1", "2606:4700::6810:85e5", "2001:4860:4860::8888", "::ffff:8.8.8.8"] {
+            XCTAssertTrue(isPublic(good), good)
+        }
+    }
+
     func testHugeDimensionsAreRejectedBeforeDecoding() throws {
         // An all-black 30000x30000 1-bit PNG is ~100 KB and would decode to 3.6 GB.
         func blank(_ w: UInt32, _ h: UInt32) throws -> Data {

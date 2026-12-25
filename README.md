@@ -190,6 +190,7 @@ python3 scripts/download_flash_vision.py --out models/nemochonk-flash-oqh2
 Chatporteur is an independent project under [Apache-2.0](LICENSE). The models have
 their own licenses: [Nano](https://huggingface.co/dsif2012/NemoChonk-Nano-95B-A7B-Preview-oQ2e-mtp/blob/main/LICENSE.md)
 and [Flash](https://huggingface.co/MrKingLollipop/NemoChonk-Flash-422B-A24B-MLX-oQh2/blob/main/LICENSE.md).
+[Voxtral](https://huggingface.co/mistralai/Voxtral-Mini-4B-Realtime-2602), for dictation, is under Apache-2.0.
 
 ## Thanks
 

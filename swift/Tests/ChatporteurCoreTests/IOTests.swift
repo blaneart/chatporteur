@@ -542,6 +542,34 @@ final class IOTests: XCTestCase {
         XCTAssertEqual(small.residentExpertsByHeat(), [])
         XCTAssertEqual(small.warmFraction, 0)
     }
+
+    func testHeadersThatDoNotMatchTheFileAreRejected() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        func write(_ name: String, _ tensor: String, shape: [Int], offsets: [Int]) throws -> String {
+            let entry: [String: Any] = ["dtype": "BF16", "shape": shape, "data_offsets": offsets]
+            let header = try JSONSerialization.data(withJSONObject: [tensor: entry])
+            var d = withUnsafeBytes(of: UInt64(header.count).littleEndian) { Data($0) }
+            d += header + Data(count: 16)
+            let url = dir.appendingPathComponent(name)
+            try d.write(to: url)
+            return url.path
+        }
+        XCTAssertNoThrow(try SafetensorsReader(path: write("a.safetensors", "w", shape: [2, 4], offsets: [0, 16])))
+        for (shape, offsets) in [([2, 5], [0, 16]), ([1 << 40, 1 << 40], [0, 16]), ([-2, -4], [0, 16]), ([2, 4], [-16, 0]),
+                                 ([2, 4], [16, 0]), ([2, 8], [0, 32])] {
+            XCTAssertThrowsError(try SafetensorsReader(path: write("a.safetensors", "w", shape: shape, offsets: offsets)), "\(shape) \(offsets)")
+        }
+        // The optional vision file is left out instead, so that text still works.
+        _ = try write("a.safetensors", "w", shape: [2, 4], offsets: [0, 16])
+        let vision = "vision_tower.ln_pre.weight"
+        _ = try write("vision.safetensors", vision, shape: [2, 4], offsets: [-16, 0])
+        try Data(#"{"weight_map":{"w":"a.safetensors"}}"#.utf8).write(to: dir.appendingPathComponent("model.safetensors.index.json"))
+        XCTAssertNil(try SafetensorsReader(path: dir.path).visionInfo(vision))
+        _ = try write("vision.safetensors", vision, shape: [2, 4], offsets: [0, 16])
+        XCTAssertNotNil(try SafetensorsReader(path: dir.path).visionInfo(vision))
+    }
 }
 
 extension Array where Element == [UInt8] {

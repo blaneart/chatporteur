@@ -201,34 +201,21 @@ public final class SafetensorsReader: TensorSource, @unchecked Sendable {
                     if let m = value as? [String: String] { meta.merge(m) { a, _ in a } }
                     continue
                 }
-                guard let d = value as? [String: Any], let dt = d["dtype"] as? String,
-                      let shape = d["shape"] as? [Int], let offs = d["data_offsets"] as? [Int], offs.count == 2,
-                      offs[0] >= 0, offs[0] <= offs[1], offs[1] <= shard.fileLength - shard.dataStart else {
-                    throw SafetensorsError.badHeader("\(shardName): bad entry \(rawName)")
-                }
-                guard let dtype = TensorDType(rawValue: dt) else { throw SafetensorsError.dtype("\(rawName): \(dt)") }
+                let info = try Self.tensorInfo(rawName, value, in: shard, named: shardName)
                 if skipVision && Self.visionPrefixes.contains(where: { rawName.hasPrefix($0) }) {
                     skippedTensorCount += 1
-                    skippedBytes += offs[1] - offs[0]
-                    let vInfo = TensorInfo(name: rawName, dtype: dtype, shape: shape, shard: shardName,
-                                           fileOffset: shard.dataStart + offs[0], byteCount: offs[1] - offs[0])
-                    if vInfo.fileOffset + vInfo.byteCount <= shard.fileLength {
-                        visionTensors[rawName] = vInfo
-                        visionShardPaths[shardName] = file
-                        fileStamps[file] = shard.stamp
-                    }
+                    skippedBytes += info.byteCount
+                    visionTensors[rawName] = info
+                    visionShardPaths[shardName] = file
+                    fileStamps[file] = shard.stamp
                     continue
                 }
                 var name = rawName
                 if stripLanguagePrefix && name.hasPrefix("language_model.") {
                     name.removeFirst("language_model.".count)
                 }
-                let info = TensorInfo(name: name, dtype: dtype, shape: shape, shard: shardName,
-                                      fileOffset: shard.dataStart + offs[0], byteCount: offs[1] - offs[0])
-                guard info.fileOffset + info.byteCount <= shard.fileLength else {
-                    throw SafetensorsError.badHeader("\(rawName) exceeds \(shardName)")
-                }
-                tensors[name] = info
+                tensors[name] = TensorInfo(name: name, dtype: info.dtype, shape: info.shape, shard: shardName,
+                                           fileOffset: info.fileOffset, byteCount: info.byteCount)
                 used = true
             }
             if used {
@@ -247,22 +234,37 @@ public final class SafetensorsReader: TensorSource, @unchecked Sendable {
                 for (rawName, value) in header {
                     if rawName == "__metadata__" { continue }
                     guard Self.visionPrefixes.contains(where: { rawName.hasPrefix($0) }),
-                          let d = value as? [String: Any], let dt = d["dtype"] as? String,
-                          let shape = d["shape"] as? [Int], let offs = d["data_offsets"] as? [Int], offs.count == 2,
-                          let dtype = TensorDType(rawValue: dt) else { continue }
-                    let vInfo = TensorInfo(name: rawName, dtype: dtype, shape: shape, shard: shardName,
-                                           fileOffset: shard.dataStart + offs[0], byteCount: offs[1] - offs[0])
-                    if vInfo.fileOffset + vInfo.byteCount <= shard.fileLength {
-                        skippedTensorCount += 1
-                        skippedBytes += vInfo.byteCount
-                        visionTensors[rawName] = vInfo
-                        visionShardPaths[shardName] = sidecar
-                        fileStamps[sidecar] = shard.stamp
-                    }
+                          let info = try? Self.tensorInfo(rawName, value, in: shard, named: shardName) else { continue }
+                    skippedTensorCount += 1
+                    skippedBytes += info.byteCount
+                    visionTensors[rawName] = info
+                    visionShardPaths[shardName] = sidecar
+                    fileStamps[sidecar] = shard.stamp
                 }
             }
         }
         metadata = meta
+    }
+
+    /// A header entry whose bytes lie inside the file and match its shape, so nothing reads past them later.
+    private static func tensorInfo(_ name: String, _ value: Any, in shard: MappedShard, named shardName: String) throws -> TensorInfo {
+        guard let d = value as? [String: Any], let dt = d["dtype"] as? String,
+              let shape = d["shape"] as? [Int], let offs = d["data_offsets"] as? [Int], offs.count == 2,
+              offs[0] >= 0, offs[0] <= offs[1], offs[1] <= shard.fileLength - shard.dataStart else {
+            throw SafetensorsError.badHeader("\(shardName): bad entry \(name)")
+        }
+        guard let dtype = TensorDType(rawValue: dt) else { throw SafetensorsError.dtype("\(name): \(dt)") }
+        var bytes = dtype.byteSize
+        for n in shape {
+            let (product, overflow) = bytes.multipliedReportingOverflow(by: n)
+            guard n >= 0, !overflow else { throw SafetensorsError.badHeader("\(shardName): bad shape of \(name)") }
+            bytes = product
+        }
+        guard bytes == offs[1] - offs[0] else {
+            throw SafetensorsError.badHeader("\(shardName): \(name) has \(offs[1] - offs[0]) bytes, its shape needs \(bytes)")
+        }
+        return TensorInfo(name: name, dtype: dtype, shape: shape, shard: shardName,
+                          fileOffset: shard.dataStart + offs[0], byteCount: bytes)
     }
 
     public var tensorNames: [String] { tensors.keys.sorted() }

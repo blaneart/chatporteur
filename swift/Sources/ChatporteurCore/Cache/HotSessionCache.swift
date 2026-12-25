@@ -463,7 +463,7 @@ enum SessionFile {
     static func decode(_ d: Data, checksum: UInt64) throws -> SessionSnapshot {
         var off = 0
         func take(_ n: Int) throws -> Data {
-            guard n >= 0, off + n <= d.count else { throw SessionFileError.corrupt("truncated at byte \(off)") }
+            guard n >= 0, n <= d.count - off else { throw SessionFileError.corrupt("truncated at byte \(off)") }
             defer { off += n }
             return d.subdata(in: (d.startIndex + off)..<(d.startIndex + off + n))
         }
@@ -471,26 +471,31 @@ enum SessionFile {
             let b = try take(MemoryLayout<T>.size)
             return T(littleEndian: b.withUnsafeBytes { $0.loadUnaligned(as: T.self) })
         }
+        func size() throws -> Int {
+            guard let n = Int(exactly: try get(UInt64.self)) else { throw SessionFileError.corrupt("size at byte \(off - 8)") }
+            return n
+        }
         guard d.count >= magic.count, Array(try take(magic.count)) == magic else { throw SessionFileError.badMagic }
         let v = try get(UInt32.self)
         guard v == version || v == versionWithMedia else { throw SessionFileError.unsupportedVersion(v) }
         guard try get(UInt64.self) == checksum else { throw SessionFileError.configMismatch }
         let flags = try get(UInt32.self)
-        let nTok = Int(try get(UInt64.self)), mtpPos = Int(try get(UInt64.self)), nBlobs = Int(try get(UInt64.self))
+        let nTok = try size(), mtpPos = try size(), nBlobs = try size()
         guard nTok > 0, nTok < 1 << 28, mtpPos <= nTok, nBlobs < 1 << 16 else { throw SessionFileError.corrupt("header") }
         var mediaSpans: [MediaSpan] = []
         if v == versionWithMedia {
-            let nMedia = Int(try get(UInt64.self))
-            guard nMedia >= 0, nMedia < 1 << 16 else { throw SessionFileError.corrupt("media header") }
+            let nMedia = try size()
+            guard nMedia < 1 << 16 else { throw SessionFileError.corrupt("media header") }
             mediaSpans.reserveCapacity(nMedia)
             for _ in 0..<nMedia {
-                let pos = Int(try get(UInt64.self))
-                let cnt = Int(try get(UInt64.self))
+                let pos = try size()
+                let cnt = try size()
+                guard pos < 1 << 28, cnt < 1 << 28 else { throw SessionFileError.corrupt("media span") }
                 let dig = try get(UInt64.self)
                 mediaSpans.append(MediaSpan(position: pos, count: cnt, digest: dig))
             }
         }
-        let lens = try (0..<nBlobs).map { _ in Int(try get(UInt64.self)) }
+        let lens = try (0..<nBlobs).map { _ in try size() }
         let tokens = try (0..<nTok).map { _ in Int(try get(Int32.self)) }
         let blobs = try lens.map { try take($0) }
         guard off == d.count else { throw SessionFileError.corrupt("\(d.count - off) trailing bytes") }

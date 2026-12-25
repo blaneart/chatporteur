@@ -20,14 +20,17 @@ public struct LocalServerConfig: Sendable, Equatable {
     public var logToStderr: Bool
     /// Seconds without output before a streaming response sends a ping, so clients don't time out during a long prompt.
     public var pingInterval: Double
+    /// Seconds a client may stay silent while it sends its request. A connection that never sends one holds a thread.
+    public var receiveTimeout: Double
 
     public init(host: String = "127.0.0.1", port: Int = 8766, autoPickPort: Bool = false, useMTP: Bool = true,
                 usePrefixCache: Bool = true, defaultEffort: ReasoningEffort = .high, defaultMaxTokens: Int = 4096,
-                forceGreedy: Bool = false, logToStderr: Bool = false, pingInterval: Double = 10) {
+                forceGreedy: Bool = false, logToStderr: Bool = false, pingInterval: Double = 10,
+                receiveTimeout: Double = 30) {
         self.host = host; self.port = port; self.autoPickPort = autoPickPort; self.useMTP = useMTP
         self.usePrefixCache = usePrefixCache; self.defaultEffort = defaultEffort
         self.defaultMaxTokens = defaultMaxTokens; self.forceGreedy = forceGreedy; self.logToStderr = logToStderr
-        self.pingInterval = pingInterval
+        self.pingInterval = pingInterval; self.receiveTimeout = receiveTimeout
     }
 }
 
@@ -86,9 +89,13 @@ private final class HTTPConnection: @unchecked Sendable {
 
     var isClosed: Bool { lock.lock(); defer { lock.unlock() }; return _closed }
 
-    init(fd: Int32) {
+    init(fd: Int32, receiveTimeout: Double) {
         self.fd = fd
         var one: Int32 = 1
+        // A read that times out fails with EAGAIN, which ends the connection.
+        var timeout = timeval(tv_sec: Int(receiveTimeout),
+                              tv_usec: Int32(receiveTimeout.truncatingRemainder(dividingBy: 1) * 1_000_000))
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
     }
@@ -165,7 +172,7 @@ private final class HTTPConnection: @unchecked Sendable {
         if headers["transfer-encoding"]?.lowercased().contains("chunked") == true {
             throw HTTPReadError.malformed("chunked request bodies are not supported; send Content-Length")
         }
-        let length = Int(headers["content-length"] ?? "0") ?? 0
+        guard let length = Int(headers["content-length"] ?? "0") else { throw HTTPReadError.malformed("bad Content-Length") }
         guard length >= 0 && length <= maxBody else { throw HTTPReadError.tooLarge }
         while body.count < length {
             let n = Darwin.read(fd, &chunk, min(chunk.count, length - body.count))
@@ -594,7 +601,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
                 log("accept(): \(String(cString: strerror(errno)))")
                 continue
             }
-            let conn = HTTPConnection(fd: c)
+            let conn = HTTPConnection(fd: c, receiveTimeout: config.receiveTimeout)
             let key = ObjectIdentifier(conn)
             let stillStopped: Bool = stateLock.withLock {
                 if _stopped { return true }
