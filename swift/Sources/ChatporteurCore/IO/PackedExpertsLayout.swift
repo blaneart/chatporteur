@@ -137,8 +137,9 @@ public enum PackedExperts {
     public static let defaultHeadroomBytes = 2 << 30
 
     /// Headroom reserving at least `defaultHeadroomBytes` (2 GiB) and at least `kvCacheBytes + 1 GiB` for scratch/Metal heap.
-    public static func headroomBytes(forKVCacheBytes kvCacheBytes: Int) -> Int {
-        max(defaultHeadroomBytes, kvCacheBytes + (1 << 30))
+    /// `chunkBytes` is `MistralModelConfig.longChunkBytes`, which that GiB doesn't cover.
+    public static func headroomBytes(forKVCacheBytes kvCacheBytes: Int, chunkBytes: Int = 0) -> Int {
+        max(defaultHeadroomBytes, kvCacheBytes + chunkBytes + (1 << 30))
     }
 
     /// Smart default cold staging slots per streamed layer:

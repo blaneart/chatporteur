@@ -629,8 +629,8 @@ public final class LocalHTTPServer: @unchecked Sendable {
         needed()
         while !c.clientGone() {
             let (e, gaveUp) = stateLock.withLock { (_engine.map { ($0, _modelName) }, _stopped || _engineMisses != misses) }
+            if gaveUp { return nil }   // first: a model can be attached right after the requests waiting for it were failed
             if let e { return e }
-            if gaveUp { return nil }
             Thread.sleep(forTimeInterval: 0.05)
         }
         return nil

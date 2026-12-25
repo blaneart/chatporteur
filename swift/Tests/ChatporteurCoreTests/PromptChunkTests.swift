@@ -30,6 +30,15 @@ final class PromptChunkTests: XCTestCase {
         return e
     }
 
+    /// The memory plan for streamed experts relies on this formula.
+    func testLongChunkBytesMatchTheBuffers() throws {
+        func allocated(_ chunk: Int) throws -> Int {
+            Mirror(reflecting: try makeEngine(chunk: chunk).scratch).children.reduce(0) { $0 + (($1.value as? MTLBuffer)?.length ?? 0) }
+        }
+        XCTAssertEqual(try allocated(256) - allocated(128), Self.cfg.longChunkBytes(rows: 256) - Self.cfg.longChunkBytes(rows: 128))
+        XCTAssertEqual(Self.cfg.longChunkBytes(rows: 32), 0)
+    }
+
     private func tokens(_ n: Int, seed: UInt64 = 1) -> [Int] {
         var r = SplitMix64(seed: seed)
         return (0..<n).map { _ in Int(r.next() % 512) }

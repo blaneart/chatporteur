@@ -67,7 +67,8 @@ def test_flash_stops_without_a_required_file(tmp_path, monkeypatch, missing):
     for name in ("HF_XET_CACHE", "HF_XET_HIGH_PERFORMANCE", "HF_HUB_CACHE", "HF_HUB_DISABLE_PROGRESS_BARS"):
         monkeypatch.setenv(name, "")  # main() sets these; this puts them back afterwards
     monkeypatch.setattr(sys, "argv", ["pack", "--out", str(tmp_path)])
-    with pytest.raises(RuntimeError, match=missing):
+    advice = "Copy Nano's" if missing == "tokenizer.json" else "same command again"
+    with pytest.raises(RuntimeError, match=f"{missing}.*{advice}"):
         pack.main()
     assert fetched[-1] == missing, "no weights are downloaded"
     assert (tmp_path / ".hf_staging" / "source.json").exists(), "the same command can continue"

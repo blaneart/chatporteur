@@ -1827,8 +1827,10 @@ public final class AppState {
                 self.attachedEngine = engine
                 self.adapterWasUpdated = false
                 var adapterFailed = false
-                if let adapter = self.activeAdapter, let url = self.adapters.installedURL(for: adapter) {
+                if let adapter = self.activeAdapter {
                     do {
+                        // An imported folder can be moved, or its disk ejected.
+                        guard let url = self.adapters.installedURL(for: adapter) else { throw CocoaError(.fileNoSuchFile) }
                         let summary = try await b.applyLoRA(path: url.path, scale: Float(self.adapterScale))
                         guard await self.continuesLoad(of: b) else { return }
                         self.activeLoRASummary = summary
@@ -1854,6 +1856,7 @@ public final class AppState {
                 if limitMoved { self.diskLimitEdits += 1 }
                 if limitMoved || self.diskSessionCacheEnabled != cfg.diskSessionCacheEnabled { self.syncDiskSessionCache() }
                 self.refreshDiskSessionCacheUsage()
+                if adapterFailed { self.apiServer?.engineUnavailable() }   // API requests that waited were meant for it too
                 self.syncAPIServer()
                 self.applyUpdatedAdapter()   // if it was updated while the model read the old files
                 if adapterFailed {
@@ -2282,9 +2285,11 @@ public final class AppState {
             let streamed = packedLayers.isEmpty ? scope.layers(from: moeLayers) : packedLayers
             let E = cfg.nRoutedExperts
             if let nonStreamed = try? PackedExperts.nonStreamedBytes(in: modelPath, streamedLayers: streamed) {
-                let headroom = PackedExperts.headroomBytes(forKVCacheBytes: cfg.kvCacheBytes(
-                    maxContext: maxContext, includeMTP: cfg.mtp != nil, maxRows: 32,
-                    fp8: cfg.supportsFP8Cache))
+                let readsLongChunks = manifest.map { !$0.layers.isEmpty && $0.layers.values.allSatisfy { $0.mode == "oqh2" } } ?? false
+                let headroom = PackedExperts.headroomBytes(
+                    forKVCacheBytes: cfg.kvCacheBytes(maxContext: maxContext, includeMTP: cfg.mtp != nil, maxRows: 32,
+                                                      fp8: cfg.supportsFP8Cache),
+                    chunkBytes: readsLongChunks ? cfg.longChunkBytes(rows: EngineOptions().streamedPrefillChunkRows) : 0)
                 if let m = manifest, !m.layers.isEmpty {
                     let sharedCold = m.layers.values.allSatisfy { $0.mode == "oqh2" }
                     let cold = sharedCold ? PackedExperts.sharedColdSlots(config: cfg)

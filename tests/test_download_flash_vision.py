@@ -35,6 +35,23 @@ def test_ranges_are_read_and_resumed(monkeypatch):
     assert vision.RangeStream(URL, 20, 60).read_exact(40) == FILE[20:60]
 
 
+def test_failed_reconnects_are_retried(monkeypatch):
+    opens = 0
+
+    def respond(start, end):
+        nonlocal opens
+        opens += 1
+        if opens in (2, 3):  # the network is gone for a while after the first response ends early
+            raise vision.urllib.error.URLError("no network")
+        return Response(FILE[start:start + 10] if opens == 1 else FILE[start:end + 1], 206, f"bytes {start}-{end}/256")
+
+    serve(monkeypatch, respond)
+    out = io.BytesIO()
+    vision.RangeStream(URL, 20, 60).stream_to_file(out, 40)
+    assert out.getvalue() == FILE[20:60]
+    assert opens == 4
+
+
 @pytest.mark.parametrize("respond", [
     lambda start, end: Response(FILE, 200),
     lambda start, end: Response(FILE[:end - start + 1], 200),

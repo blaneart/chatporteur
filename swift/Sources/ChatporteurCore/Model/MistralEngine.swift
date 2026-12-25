@@ -717,7 +717,7 @@ public final class MistralEngine: @unchecked Sendable {
             let willLoadMTP = options.loadMTP && config.mtp != nil && w.has("mtp.eagle_linear.weight")
             let kvBytes = config.kvCacheBytes(maxContext: maxCtx, includeMTP: willLoadMTP, maxRows: maxRows,
                                               fp8: usesFP8Cache)
-            let headroom = PackedExperts.headroomBytes(forKVCacheBytes: kvBytes)
+            let headroom = PackedExperts.headroomBytes(forKVCacheBytes: kvBytes, chunkBytes: config.longChunkBytes(rows: scratchRows))
             guard let plan = PackedExperts.feasiblePerLayerHotSlots(
                 ramBudgetGB: budget, config: config, manifest: st.manifest,
                 nonStreamedBytes: nonStreamed, coldSlots: coldSlots,

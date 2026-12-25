@@ -94,6 +94,29 @@ final class APIRequestHandlingTests: XCTestCase {
         XCTAssertEqual(run([], ["a", "b"]).text, ["a", "b"])
     }
 
+    /// The app does this when the model has loaded but the adapter for those requests has not.
+    func testFailedWaitingRequestsDontGetAModelAttachedRightAfter() async throws {
+        let waiting = try LocalHTTPServer(config: LocalServerConfig(port: 0))
+        defer { waiting.stop() }
+        let e = engine!
+        waiting.onEngineNeeded = { [weak waiting] in
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) {
+                waiting?.engineUnavailable()
+                waiting?.attach(e, name: "tiny")
+            }
+        }
+        waiting.start()
+        func status() async throws -> Int {
+            var r = URLRequest(url: URL(string: "http://127.0.0.1:\(waiting.boundPort)\(chatPath)")!)
+            r.httpMethod = "POST"
+            r.httpBody = try JSONSerialization.data(withJSONObject: body())
+            return (try await URLSession.shared.data(for: r).1 as! HTTPURLResponse).statusCode
+        }
+        let first = try await status(), second = try await status()
+        XCTAssertEqual(first, 503)
+        XCTAssertEqual(second, 200, "later requests use the model")
+    }
+
     func testStreamedUsageFollowsStreamOptions() async throws {
         func chunks(_ extra: [String: Any]) async throws -> [[String: Any]] {
             let text = try await post(chatPath, body("hi", extra.merging(["stream": true]) { $1 })).text

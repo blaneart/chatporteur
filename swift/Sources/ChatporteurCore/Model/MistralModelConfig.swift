@@ -427,6 +427,21 @@ public struct MistralModelConfig: Codable, Sendable, Equatable {
         return max(0, maxContext) * (rowBytes + max(0, maxRows) * 4)
     }
 
+    /// Activation buffers `MistralEngine` allocates to read prompts `rows` tokens at a time, beyond those for 32 rows.
+    /// About 1.2 MB per token on Flash. `PromptChunkTests` compares it with what the engine allocates.
+    public func longChunkBytes(rows: Int) -> Int {
+        let D = hiddenSize, k = numExpertsPerTok
+        var floats = (numResidualStreams + 15) * D                                    // residual streams, layer and MTP activations
+        floats += 2 * gdpConvDim + 3 * gdpOutDim + gdpDecayBetaDim                    // recurrent layers
+        floats += mqaQKVSize + numAttentionHeads * vHeadDim                           // attention
+        floats += max(indexNHeads * indexHeadDim, (mtp?.dsaHeads ?? 1) * (mtp?.dsaHeadDim ?? 1))
+        floats += max(8, indexNHeads, mtp?.dsaHeads ?? 8) + max(indexTopk ?? 1, mtp?.dsaTopK ?? 1)
+        floats += max(intermediateSize, 1) + moeIntermediateSize * nSharedExperts     // dense and shared experts
+        floats += nRoutedExperts + 4 * moeLatentSize                                  // routed experts
+        floats += k * (moeIntermediateSize + moeLatentSize + 8)
+        return max(0, rows - 32) * (floats + 9) * 4
+    }
+
     // MARK: Loading
 
     /// Parse a `config.json` (HF nested `text_config`, or flat) including quantization & vision metadata.
