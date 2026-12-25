@@ -50,7 +50,7 @@ final class CheckpointTransfer: NSObject, URLSessionDataDelegate, @unchecked Sen
             let delegate = CheckpointTransfer(file: file, output: output, offset: offset, progress: progress)
             var request = URLRequest(url: file.url, cachePolicy: .reloadIgnoringLocalCacheData)
             request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-            if offset > 0 { request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range") }
+            if let range = file.range(after: offset) { request.setValue(range, forHTTPHeaderField: "Range") }
             configuration.urlCache = nil
             let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
             defer { session.finishTasksAndInvalidate() }
@@ -96,12 +96,12 @@ final class CheckpointTransfer: NSObject, URLSessionDataDelegate, @unchecked Sen
                 throw InstallError("Expected an HTTPS response from Hugging Face.")
             }
             switch http.statusCode {
-            case 200:
+            case 200 where file.wholeSize == nil:
                 // A server can ignore Range. Never append a full response to a partial file.
                 try output.truncate(atOffset: 0)
                 offset = 0
             case 206:
-                guard http.value(forHTTPHeaderField: "Content-Range") == "bytes \(offset)-\(file.size - 1)/\(file.size)" else {
+                guard http.value(forHTTPHeaderField: "Content-Range") == file.contentRange(after: offset) else {
                     throw InstallError("Unexpected resume range for \(file.name). Try again.")
                 }
             default:

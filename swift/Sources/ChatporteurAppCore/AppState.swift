@@ -344,6 +344,7 @@ public final class AppState {
     public let downloads: ModelDownloads
     public let adapters: AdapterDownloads
     public let voxtral: VoxtralDownload
+    public let flashVision: FlashVisionDownload
     public let dictation: Dictation
     public var activeTab: WorkspaceTab = .chat {
         didSet { if activeTab != .chat { composerDidDisappear() } }
@@ -643,6 +644,7 @@ public final class AppState {
     public init(store: ConversationStore = ConversationStore(), defaults: UserDefaults = .standard,
                 sampleMemory: Bool = true, downloads: ModelDownloads? = nil,
                 adapters: AdapterDownloads? = nil, voxtral: VoxtralDownload? = nil,
+                flashVision: FlashVisionDownload? = nil,
                 dictation: Dictation? = nil,
                 systemMemoryGiB: Double = MemorySampler.systemTotalGiB,
                 gpuSafeBudgetGiB: Double = MemorySampler.gpuSafeBudgetGiB,
@@ -656,13 +658,18 @@ public final class AppState {
         self.downloads = downloads ?? ModelDownloads()
         self.adapters = adapters ?? AdapterDownloads()
         self.voxtral = voxtral ?? VoxtralDownload(root: self.downloads.root)
+        self.flashVision = flashVision ?? FlashVisionDownload()
         let speech = speech
         self.dictation = dictation ?? Dictation(source: Microphone()) { try speech.transcriber(model: $0) }
         self.store = store
         self.defaults = defaults
         self.makeBackend = backendFactory
         restoreSettings()
-        self.downloads.onInstalled = { [weak self] _ in self?.adoptDownloadedModel() }
+        self.flashVision.folder = { [weak self] in self?.flashFolder }
+        self.downloads.onInstalled = { [weak self] _ in
+            self?.adoptDownloadedModel()
+            self?.flashVision.refresh()
+        }
         self.dictation.onText = { [weak self] in self?.appendDictated($0) }
         self.dictation.onEnd = { [weak self] in self?.dictationEnded($0) }
         syncLiveAPIOptions()
@@ -1048,15 +1055,29 @@ public final class AppState {
     public var supportsVision: Bool {
         if let info = loadState.info { return info.supportsVision }
         if nativeDemoMode { return false }
+        _ = flashVision.isInstalled   // views have to look at the folder again once its download has finished
         if !modelPath.isEmpty { return MistralModelConfig.directorySupportsVision(modelPath) }
         return selectedModel == .nano
     }
 
+    /// The Flash in use, or else the one this app downloaded.
+    private var flashFolder: URL? {
+        if selectedModel == .flash, Self.hasCheckpoint(at: modelPath) { return URL(fileURLWithPath: modelPath) }
+        return downloads.installedURL(.flash)
+    }
+
+    /// Flash was loaded before its image support was installed.
+    public var needsReloadForVision: Bool {
+        selectedModel == .flash && loadState.info?.supportsVision == false && !nativeDemoMode
+            && MistralModelConfig.directorySupportsVision(modelPath)
+    }
+
     public var visionUnavailableMessage: String {
+        if needsReloadForVision { return "Reload Flash to use images." }
         if selectedModel == .flash {
-            return "Flash vision weights aren't installed yet (run scripts/download_flash_vision.py) — or switch to Nano 95B."
+            return "Flash can't read images yet. Add image support in the download window, or switch to Nano."
         }
-        return "The selected model does not have vision weights. Switch to Nano 95B or install Flash vision weights."
+        return "The selected model can't read images. Switch to Nano, or add image support to Flash."
     }
 
     /// Nothing is loaded, but the settings are complete, so a message or an API request can load the model.
@@ -2439,6 +2460,7 @@ public final class AppState {
         downloads.pause()
         adapters.cancelDownload()
         voxtral.pause()
+        flashVision.pause()
         dictation.cancel()
         generationTask?.cancel()
         preparation.cancel()

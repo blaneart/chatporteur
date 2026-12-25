@@ -194,6 +194,8 @@ final class VisionAppTests: XCTestCase {
         XCTAssertTrue(state.pendingAttachments.isEmpty)
         XCTAssertFalse(state.supportsVision)
         XCTAssertFalse(state.addPendingImage(data: png, mimeType: "image/png", displayName: "blocked.png"))
+        XCTAssertEqual(state.errorBanner, "Flash can't read images yet. Add image support in the download window, or switch to Nano.")
+        XCTAssertFalse(state.needsReloadForVision, "nothing is loaded")
 
         // Adding sidecar vision files to the Flash folder enables vision immediately
         try Data("{\"vision_config\":{\"hidden_size\":2048}}".utf8)

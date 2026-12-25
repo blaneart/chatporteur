@@ -25,12 +25,17 @@ struct RootView: View {
                         TranscriptView()
                     }
                     if let err = state.errorBanner {
-                        let offerNano = state.activeTab == .chat && state.selectedModel != .nano
+                        let offerVision = err == state.visionUnavailableMessage && state.selectedModel == .flash
+                        let offerNano = !offerVision && state.activeTab == .chat && state.selectedModel != .nano
                             && state.canSwitchModels && err.localizedCaseInsensitiveContains("nano")
-                        ErrorBanner(message: err, actionTitle: offerNano ? "Switch to Nano" : nil, action: offerNano ? {
-                            state.selectModel(.nano)
+                        let title = offerVision ? (state.needsReloadForVision ? "Reload Model" : "Add Image Support")
+                            : offerNano ? "Switch to Nano" : nil
+                        ErrorBanner(message: err, actionTitle: title, action: title == nil ? nil : {
+                            if state.needsReloadForVision && offerVision { state.load() }
+                            else if offerVision { state.downloads.isPresented = true }
+                            else { state.selectModel(.nano) }
                             state.errorBanner = nil
-                        } : nil) {
+                        }) {
                             state.errorBanner = nil
                         }
                     }

@@ -70,7 +70,8 @@ weights alone take about 11.6 GiB.
 Flash is slow. With reasoning on, it can think for minutes before it answers, and it needs
 about a minute to read three pages of text.
 
-Flash needs an [extra download](#use-the-terminal) before it can read images.
+Flash can read images after another 3.2 GiB download: in **Chat → Download Models…**, click
+**Download** next to **Images for Flash**.
 
 **Don't delete the `packed_experts/` folder.** It's the only copy of Flash's experts.
 
