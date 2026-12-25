@@ -138,7 +138,7 @@ assumes 1M tokens and lets the conversation outgrow the model.
 
 ## Use Codex
 
-We tested Codex CLI 0.172.0 with Nano. Add this to `~/.codex/config.toml`, with your port:
+I tested Codex CLI 0.172.0 with Nano. Add this to `~/.codex/config.toml`, with your port:
 
 ```toml
 model = "nemochonk-nano-oq2e"
@@ -188,7 +188,7 @@ To leave your usual Codex setup alone, put the file in another folder and run
 `serve` defaults to 131,072 tokens for Nano in memory, and 32,768 when experts stream
 from the SSD. `--max-context` goes up to 1,048,576, but memory usually runs out first.
 Nano needs about 1 GiB for 128k tokens and 7.7 GiB for 1M, on top of the weights. If the
-window doesn't fit, the server says how much does and uses that. We estimate about
+window doesn't fit, the server says how much does and uses that. I estimate about
 270,000 tokens on a 48 GB Mac.
 
 Long prompts take a while: 270,000 tokens is around 13 minutes of reading. Streaming
@@ -204,7 +204,7 @@ HTTP 400 with `prompt is too long`.
   Finished calls still are, and the reply ends with `length`, `max_tokens` or
   `incomplete`.
 
-### What we do for coding agents
+### What the server does for coding agents
 
 - Tools marked `defer_loading` stay out of the prompt until they're needed, so the part
   before them stays cached. Anthropic's hosted tool search can't run here, so requests

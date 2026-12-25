@@ -11,7 +11,7 @@ the SSD. Everything below follows from those two facts.
 
 ## Where the time goes
 
-Writing a token is mostly a matter of reading weights. Here's our estimate of what Nano
+Writing a token is mostly a matter of reading weights. Here's my estimate of what Nano
 reads for each one:
 
 | Part of the model | GB per token |
@@ -28,7 +28,7 @@ own copy:
 swift/.build/release/chatporteur-swift inspect models/nemochonk-nano-oq2e
 ```
 
-We go after it in three ways:
+The engine goes after it in three ways:
 
 - **Skip most of the output head.** A small, rough copy of the head scores every token
   first. A Cauchy–Schwarz bound then shows which ones can't possibly win, and only the
@@ -73,7 +73,7 @@ shared weights and the prediction head, stays in memory.
 
 **The cache.** The [expert cache](../swift/Sources/ChatporteurCore/Cache/LFRUExpertCache.swift)
 keeps the experts that are used most, and recent use counts for more. Every expert read
-from the SSD goes in and replaces the one with the lowest score. We used to make new
+from the SSD goes in and replaces the one with the lowest score. I used to make new
 experts earn their place, but most were thrown away and then read again a moment later.
 Changing that made replies [up to 51% faster](BENCHMARKS.md#expert-cache-policy). In
 standard Flash the cache only affects speed, never which experts are used.
@@ -83,7 +83,7 @@ does double duty. Flash drafts up to four tokens using only the experts already 
 That shows which experts the full check will probably need, and the
 [prefetcher](../swift/Sources/ChatporteurCore/Cache/SelfSpecPrefetcher.swift) starts reading
 them while the draft is still running. The full model then checks the draft with all ten
-experts. In our test, 97.4% of the experts it predicted were there in time.
+experts. In my test, 97.4% of the experts it predicted were there in time.
 
 **Long prompts.** Each layer handles a whole chunk before the next one starts, and reads
 every expert the chunk needs from the SSD just once. With 32 tokens at a time, a
@@ -200,7 +200,7 @@ CHATPORTEUR_REAL_MODEL_TESTS=1 swift test --package-path swift --filter RealChec
 
 ## Related runtimes
 
-We haven't compared speed or quality with any of these.
+I haven't compared speed or quality with any of these.
 
 - [TurboFieldfare](https://github.com/drumih/turbo-fieldfare) streams Gemma's experts from
   the SSD, also in Swift and Metal.
@@ -214,16 +214,16 @@ We haven't compared speed or quality with any of these.
 
 - [Mistral AI](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) made the
   models. [dsif2012](https://huggingface.co/dsif2012/NemoChonk-Nano-95B-A7B-Preview-oQ2e-mtp)
-  published the Nano version we use, and
+  published the Nano version I use, and
   [MrKingLollipop](https://huggingface.co/MrKingLollipop/NemoChonk-Flash-422B-A24B-MLX-oQh2)
   the Flash one.
 - [TurboFieldfare](https://github.com/drumih/turbo-fieldfare) inspired the direct SSD reads,
-  the live inspector and how we present the project.
+  the live inspector and how I present the project.
 - [Colibrì](https://github.com/JustVugg/colibri) informed the expert cache and the ARM64
   argmax.
 - [oMLX](https://github.com/jundot/omlx) informed the Metal kernels and how experts are kept
   in memory.
 - [Yukon’s MLX.fast](https://yukon.org/mlxfast) is behind the n-gram drafting, and
   `loop-engine` behind the early routing and cache design.
-- [voxtral.c](https://github.com/antirez/voxtral.c) documents how Voxtral runs. Our engine
+- [voxtral.c](https://github.com/antirez/voxtral.c) documents how Voxtral runs. My engine
   follows its padding and decoding schedule.

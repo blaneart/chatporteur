@@ -11,7 +11,7 @@ public enum RDAdvice {
         return withUnsafeMutablePointer(to: &ra) { fcntl(fd, F_RDADVISE, UnsafeMutableRawPointer($0)) } != -1
     }
 
-    /// `fcntl(F_NOCACHE, 1)`: bypass the unified buffer cache (data goes straight into our slab).
+    /// `fcntl(F_NOCACHE, 1)`: bypass the unified buffer cache (data goes straight into the slab).
     @discardableResult
     public static func setNoCache(fd: Int32, _ enabled: Bool = true) -> Bool {
         fcntl(fd, F_NOCACHE, enabled ? 1 : 0) != -1
