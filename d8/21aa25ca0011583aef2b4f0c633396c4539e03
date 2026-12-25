@@ -1,0 +1,19 @@
+swift/Sources/ChatporteurAppCore/Downloads/CheckpointInstaller.swift
+  s_1a564ae78d8434::t_1167a9b1f0b7ba 32,41-44,57,60-62,110-111,122,142-149,151,154-186
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d821aa25ca0011583aef2b4f0c633396c4539e03",
+  "prompts": {},
+  "sessions": {
+    "s_1a564ae78d8434": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2ace6-5a61-73c1-a9c7-41a48bc434d7",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
