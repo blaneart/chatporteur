@@ -2,6 +2,9 @@
 // Compiled into the same library as MistralShaders.metal and appended after it, so SDPAParams,
 // SDPASplitParams, IndexerParams and mf_block_sum_256 come from there.
 //
+// The attention and indexer kernels are adapted from oMLX (https://github.com/jundot/omlx), Copyright 2025 oMLX contributors,
+// licensed under the Apache License, Version 2.0. Modified for Chatporteur, which adds the FP8 rows. See NOTICE.
+//
 // Row format, as in Mistral's reference code (github.com/mistral/Mistral5-NemoChonk-Preview, Apache-2.0:
 // mistral_large5/nvidia/sparse_mqa_fp8_cache.py and indexer.py):
 //   K/V row      528 bytes = K e4m3 (256) | V e4m3 (256) | 4 FP32 scales (K0, K1, V0, V1)

@@ -5643,7 +5643,9 @@ kernel void lm_head_score_tokens_q4(device const float* x [[buffer(0)]],
 }
 
 // ---------------------------------------------------------------------------------------------
-// 11. Metal 3 non-NAX (M1-M4) prefill & MXFP4 fast kernels (inspired by oMLX PR #6729)
+// 11. Metal 3 non-NAX (M1-M4) prefill & MXFP4 fast kernels
+//     Parts of 11a to 11d are adapted from oMLX (https://github.com/jundot/omlx, PR #6729),
+//     Copyright 2025 oMLX contributors, licensed under the Apache License, Version 2.0. Modified for Chatporteur. See NOTICE.
 //     All FP32 simdgroup_matrix<float, 8, 8> accumulation — zero BF16 truncation, exact parity.
 // ---------------------------------------------------------------------------------------------
 
@@ -6829,7 +6831,7 @@ inline void affine2_tile_impl(device const float* x, device const uint* weight, 
 MF_MOE_TILE_KERNEL(affine2_w1_tiles, true)
 MF_MOE_TILE_KERNEL(affine2_w2_tiles, false)
 
-// ---- 11d. Vectorized MXFP4 MoE kernels (oMLX PR #6729: bit-twiddled E2M1 -> half4, uint4 loads,
+// ---- 11d. Vectorized MXFP4 MoE kernels (adapted from oMLX PR #6729, see the head of this section: bit-twiddled E2M1 -> half4, uint4 loads,
 //           bank-conflict-free TG-cached x for W1, and 5-simdgroup fused weighted sum for W2).
 
 inline void mf_acc8_fp4_f4(uint word, float4 lo, float4 hi, thread float4& s) {

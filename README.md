@@ -96,7 +96,7 @@ reloading the model, and **Strength** sets how much they change the replies.
 
 | Adapter | Model | What it's for | License |
 | --- | --- | --- | --- |
-| [Breadchonk Reasoning](https://huggingface.co/chleba/breadchonk-nano-95b-lora) | Nano | Reasoning | Apache-2.0 |
+| [Breadchonk Reasoning](https://huggingface.co/chleba/breadchonk-nano-95b-lora) | Nano | Reasoning | [Mistral 5 ecosystem](https://huggingface.co/chleba/breadchonk-nano-95b-lora/blob/main/LICENSE.md) |
 | [Medical Lab Insight](https://huggingface.co/kantesti/insight-2-95b) | Nano | Explaining lab reports | [Mistral 5 ecosystem](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md) |
 | [Uncensored](https://huggingface.co/spellbreak/NemoChonk-Nano-95B-A7B-Preview-uncensored) | Nano | Fewer refusals | [Mistral 5 ecosystem](https://huggingface.co/spellbreak/NemoChonk-Nano-95B-A7B-Preview-uncensored/blob/main/LICENSE.md) |
 | [Medical Lab Insight](https://huggingface.co/kantesti/insight-2-422b) | Flash | Explaining lab reports | [Mistral 5 ecosystem](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview/blob/main/LICENSE.md) |
@@ -184,10 +184,16 @@ which use the older Python scripts.
 
 ## License
 
-Chatporteur is an independent project under [Apache-2.0](LICENSE). The models have
-their own licenses: [Nano](https://huggingface.co/dsif2012/NemoChonk-Nano-95B-A7B-Preview-oQ2e-mtp/blob/main/LICENSE.md)
-and [Flash](https://huggingface.co/MrKingLollipop/NemoChonk-Flash-422B-A24B-MLX-oQh2/blob/main/LICENSE.md).
-[Voxtral](https://huggingface.co/mistralai/Voxtral-Mini-4B-Realtime-2602), for dictation, is under Apache-2.0.
+Chatporteur is an independent project under [Apache-2.0](LICENSE). Some of its Metal kernels
+are adapted from oMLX, see [NOTICE](NOTICE).
+
+The models have their own licenses. [Nano](https://huggingface.co/dsif2012/NemoChonk-Nano-95B-A7B-Preview-oQ2e-mtp/blob/main/LICENSE.md)
+and [Flash](https://huggingface.co/MrKingLollipop/NemoChonk-Flash-422B-A24B-MLX-oQh2/blob/main/LICENSE.md)
+use Mistral's. It's free for most people, but a business needs a separate agreement with
+Mistral if it gives others access to the models as a service, or makes more than $1 billion
+a year. The license has the exact terms.
+[Voxtral](https://huggingface.co/mistralai/Voxtral-Mini-4B-Realtime-2602), for dictation, is
+under Apache-2.0.
 
 ## Thanks
 
@@ -200,4 +206,4 @@ Thanks also to [Mistral AI](https://huggingface.co/mistralai) for the models,
 [MrKingLollipop](https://huggingface.co/MrKingLollipop/NemoChonk-Flash-422B-A24B-MLX-oQh2)
 for the quantized versions, and [Colibrì](https://github.com/JustVugg/colibri),
 [oMLX](https://github.com/jundot/omlx) and [Yukon’s MLX.fast](https://yukon.org/mlxfast)
-for ideas I built on. The [full credits](docs/DESIGN.md#credits) say who inspired what.
+for ideas I built on, and oMLX for code too. The [full credits](docs/DESIGN.md#credits) say who inspired what.
