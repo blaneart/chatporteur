@@ -1,0 +1,19 @@
+swift/Sources/Chatporteur/RootView.swift
+  s_abd0b958e2b533::t_21181573d0e049 121-122,126,141-143,152,155,160-164,169-170,172
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "de1057510a40dec8ad8ff9b7d04d5911ae6a5f0e",
+  "prompts": {},
+  "sessions": {
+    "s_abd0b958e2b533": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f4701458-6e76-4a9e-9e81-2625333cce48",
+        "model": "unknown"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
