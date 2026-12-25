@@ -1,0 +1,47 @@
+README.md
+  s_2581051660cd11::t_22980d8245dfd2 68-69
+benchmarks/public.py
+  s_2581051660cd11::t_9419806d75e2e1 1-313
+benchmarks/results/final/flash-longform.jsonl
+  s_2581051660cd11::t_60dc5b48ce34a9 1-12
+benchmarks/results/final/flash-transfer.jsonl
+  s_2581051660cd11::t_3334c8c15d9b7a 1-20
+benchmarks/results/final/flash-validation.jsonl
+  s_2581051660cd11::t_f999e64fbaa50b 1-20
+benchmarks/results/final/flash.jsonl
+  s_2581051660cd11::t_b4f25379af90f2 1-50
+benchmarks/results/final/nano-longform.jsonl
+  s_2581051660cd11::t_4ebbfee40e0059 1-12
+benchmarks/results/final/nano-transfer.jsonl
+  s_2581051660cd11::t_de57b32551b656 1-20
+benchmarks/results/final/nano-validation.jsonl
+  s_2581051660cd11::t_bf68e18075327b 1-20
+benchmarks/results/final/nano.jsonl
+  s_2581051660cd11::t_a0142f177aec48 1-50
+benchmarks/results/final/public/flash.jsonl
+  s_2581051660cd11::t_836ebef5775d13 1-100
+benchmarks/results/final/public/nano.jsonl
+  s_2581051660cd11::t_a92035972c0014 1-100
+benchmarks/results/final/speed.txt
+  s_2581051660cd11::t_227ee9a9eff4fd 1-87
+docs/BENCHMARKS.md
+  s_2581051660cd11::t_a9eaaf97aaeb49 9-12,16-57,173-174,178-192,194-210,217,246-247,277-291,296
+swift/Sources/ChatporteurCLI/Quality.swift
+  s_2581051660cd11::t_6c13d98ba27782 13-14,42,62
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b2bc50293d9b5e49e585fe46a60cbe28ab23c1f9",
+  "prompts": {},
+  "sessions": {
+    "s_2581051660cd11": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "e90fa7fd-14bd-4fd1-a721-813cbe762774",
+        "model": "unknown"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
