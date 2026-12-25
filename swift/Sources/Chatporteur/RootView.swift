@@ -118,10 +118,12 @@ struct StatusChromeRow: View {
     }
 }
 
-/// Opens the download window. Shows how far a running download is, and a dot while one is paused.
+/// Opens the download window. Shows how far a running download is, a dot while one is paused, and "Ready" after the last one
+/// has finished until the window has been opened.
 private struct DownloadsButton: View {
     @Environment(AppState.self) private var state
     @State private var hovering = false
+    @State private var isFinished = false
 
     var body: some View {
         let progress = state.downloadProgress
@@ -136,6 +138,9 @@ private struct DownloadsButton: View {
                     .frame(width: 14, height: 14)
                     Text(progress.fraction, format: .percent.precision(.fractionLength(0)).rounded(rule: .down))
                         .font(.system(size: 11.5, weight: .medium)).monospacedDigit().foregroundStyle(Theme.ink)
+                } else if isFinished {
+                    Image(systemName: "checkmark.circle.fill").font(.system(size: 14)).foregroundStyle(.green)
+                    Text("Ready").font(.system(size: 11.5, weight: .medium)).foregroundStyle(Theme.ink)
                 } else {
                     Image(systemName: "arrow.down.circle")
                         .font(.system(size: 14, weight: .medium)).foregroundStyle(.secondary)
@@ -144,19 +149,27 @@ private struct DownloadsButton: View {
                         }
                 }
             }
-            .padding(.horizontal, progress == nil ? 0 : 9)
+            .padding(.horizontal, isPlain ? 0 : 9)
             .frame(minWidth: 30).frame(height: 28)
             .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(progress == nil ? Color.primary.opacity(hovering ? 0.07 : 0) : Theme.soft.opacity(hovering ? 1 : 0.7)))
+                .fill(isPlain ? Color.primary.opacity(hovering ? 0.07 : 0) : Theme.soft.opacity(hovering ? 1 : 0.7)))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
+        .onChange(of: progress == nil) { _, ended in
+            // A download that failed or was paused leaves a part behind.
+            isFinished = ended && !state.hasPausedDownload && !state.downloads.isPresented
+        }
+        .onChange(of: state.downloads.isPresented) { if $1 { isFinished = false } }
         .tip(tip(progress), edge: .bottom)
         .accessibilityLabel(tip(progress))
     }
 
+    private var isPlain: Bool { state.downloadProgress == nil && !isFinished }
+
     private func tip(_ progress: DownloadProgress?) -> String {
+        if progress == nil, isFinished { return "The download has finished. Click to open the download window" }
         guard let progress else { return state.hasPausedDownload ? "A download is paused. Click to resume it" : "Download models" }
         guard progress.total > 0 else { return progress.message }
         return progress.message + String(format: " · %.1f of %.1f GiB", Double(progress.received) / 1_073_741_824, Double(progress.total) / 1_073_741_824)
