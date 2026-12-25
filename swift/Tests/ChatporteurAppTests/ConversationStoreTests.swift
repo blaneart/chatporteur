@@ -85,6 +85,29 @@ final class ConversationStoreTests: XCTestCase {
         XCTAssertThrowsError(try store.load(id: a.id))
     }
 
+    @MainActor
+    func testAChatThatCannotBeDeletedStaysWithItsImages() throws {
+        let store = ConversationStore(directory: dir)
+        var rec = try store.create()
+        let image = try store.saveAttachment(data: Data([1]), mimeType: "image/png", width: 1, height: 1)
+        rec.append(ChatMessage(role: .user, content: "look", attachments: [image]))
+        try store.save(rec)
+        let state = AppState(store: store, defaults: UserDefaults(suiteName: "delete.tests.\(UUID().uuidString)")!, sampleMemory: false)
+
+        let fm = FileManager.default
+        try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: dir.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path) }
+        state.delete(rec.id)
+        XCTAssertEqual(state.conversations.map(\.id), [rec.id])
+        XCTAssertNotNil(state.errorBanner)
+        XCTAssertEqual(store.loadAttachmentData(for: image), Data([1]))
+
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        state.delete(rec.id)
+        XCTAssertTrue(state.conversations.isEmpty)
+        XCTAssertNil(store.loadAttachmentData(for: image))
+    }
+
     func testCorruptFilesAreSkippedAndSortedByRecency() throws {
         let store = ConversationStore(directory: dir)
         let old = try store.create(title: "old", now: Date(timeIntervalSince1970: 1000))

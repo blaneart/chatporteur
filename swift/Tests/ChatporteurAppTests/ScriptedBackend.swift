@@ -75,6 +75,8 @@ final class ScriptedApp {
     private let dir: URL
     private(set) var backends: [ScriptedBackend] = []
     var backend: ScriptedBackend { backends.last! }
+    /// Called with each new backend before the app uses it.
+    var onNewBackend: (ScriptedBackend) -> Void = { _ in }
 
     init(supportsVision: Bool = false, engine: MistralEngine? = nil, adapters: AdapterDownloads? = nil) {
         dir = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
@@ -88,6 +90,7 @@ final class ScriptedApp {
             let b = ScriptedBackend(supportsVision: supportsVision)
             b.engine = engine
             box.app?.backends.append(b)
+            box.app?.onNewBackend(b)
             return b
         }
         box.app = self

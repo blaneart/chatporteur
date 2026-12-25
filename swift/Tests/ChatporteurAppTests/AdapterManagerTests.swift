@@ -637,6 +637,50 @@ final class AdapterManagerTests: XCTestCase {
         XCTAssertNotNil(app.state.activeLoRASummary)
     }
 
+    func testAnAdapterThatFailsAtLoadHoldsTheQueue() async throws {
+        let downloads = makeDownloads()
+        let adapter = try importAdapter(into: downloads)
+        let app = ScriptedApp(adapters: downloads)
+        defer { app.close() }
+        app.state.selectAdapter(adapter)
+        XCTAssertEqual(app.state.activeAdapter?.id, adapter.id)
+        app.onNewBackend = { $0.applyLoRAError = ScriptedError() }
+
+        app.state.send("hi")   // loads the model
+        try await app.until("the model is loaded") { app.state.loadState.isReady }
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertTrue(app.backend.requests.isEmpty, "the message was meant for the adapter")
+        XCTAssertEqual(app.state.queuedMessages.map(\.text), ["hi"])
+        XCTAssertTrue(app.state.isQueueHeld)
+        XCTAssertTrue(app.state.errorBanner?.contains(adapter.name) == true)
+        XCTAssertNil(app.state.activeAdapter)
+        app.state.sendQueuedNow()
+        _ = try await app.reply(1)
+    }
+
+    func testCancellingWhileTheAdapterLoads() async throws {
+        let downloads = makeDownloads()
+        let adapter = try importAdapter(into: downloads)
+        let app = ScriptedApp(adapters: downloads)
+        defer { app.close() }
+        app.state.selectAdapter(adapter)
+        for error in [nil, ScriptedError()] {
+            app.onNewBackend = { $0.holdsLoRA = true; $0.applyLoRAError = error }
+            let before = app.backends.count
+            app.state.load()
+            try await app.until("the load begins") { app.backends.count > before }
+            try await Task.sleep(for: .milliseconds(30))
+            XCTAssertTrue(app.state.loadState.isLoading, "it waits for the adapter")
+            app.state.cancelLoad()
+            app.backend.holdsLoRA = false
+            try await app.until("the load is cancelled") { app.state.loadState == .idle }
+            try await Task.sleep(for: .milliseconds(30))
+            XCTAssertEqual(app.state.loadState, .idle)
+            XCTAssertNil(app.state.activeLoRASummary)
+            XCTAssertEqual(app.state.activeAdapter?.id, adapter.id, "the selection stays for the next load")
+        }
+    }
+
     func testMessagesSentWhileEquippingWaitForTheAdapter() async throws {
         let downloads = makeDownloads()
         let adapter = try importAdapter(into: downloads)

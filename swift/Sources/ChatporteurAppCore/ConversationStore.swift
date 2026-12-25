@@ -322,16 +322,12 @@ public final class ConversationStore: Sendable {
                                displayName: displayName)
     }
 
+    /// The images go last: if the conversation can't be deleted, it keeps them.
     public func delete(id: UUID) throws {
-        if let rec = try? load(id: id) {
-            for msg in rec.messages {
-                for a in msg.attachments {
-                    try? FileManager.default.removeItem(at: attachmentURL(for: a))
-                }
-            }
-        }
+        let images = (try? load(id: id))?.messages.flatMap(\.attachments) ?? []
         let u = url(for: id)
         if FileManager.default.fileExists(atPath: u.path) { try FileManager.default.removeItem(at: u) }
+        for a in images { try? FileManager.default.removeItem(at: attachmentURL(for: a)) }
     }
 
     public func search(_ query: String) -> [ConversationRecord] {

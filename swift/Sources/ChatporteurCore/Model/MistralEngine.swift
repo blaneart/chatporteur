@@ -3253,6 +3253,7 @@ public final class MistralEngine: @unchecked Sendable {
     /// Run the trunk over `tokens` (appended to the current state) and return greedy argmax per row.
     public func forwardArgmax(_ tokens: [Int]) throws -> [Int] {
         invalidateLive()
+        try reserveContext(rows: position + tokens.count)   // a chunk can be longer than `contextMargin`
         var out: [Int] = []
         var i = 0
         while i < tokens.count {
@@ -3337,6 +3338,7 @@ public final class MistralEngine: @unchecked Sendable {
         allowPartialResidentDraft = false
         reset()
         defer { reset(); allowZeroSyncResident = false; expertBlockBias = 0.0; routerMaxK = 0 }
+        try reserveContext(rows: tokens.count)   // a scored block can be longer than `contextMargin`
         let D = config.hiddenSize, V = config.vocabSize
         promptExpertFloor = o.promptExpertFloor
         defer { promptExpertFloor = 0 }

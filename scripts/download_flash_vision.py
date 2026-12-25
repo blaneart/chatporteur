@@ -14,6 +14,7 @@ import argparse
 import array
 import json
 import os
+import re
 import struct
 import sys
 import time
@@ -42,11 +43,20 @@ def make_headers(byte_range: Optional[Tuple[int, int]] = None, token: Optional[s
     return headers
 
 
+def check_range(resp, start: int, end_inclusive: int) -> None:
+    """A server may ignore `Range` and send the file from its first byte, which would pass every size check."""
+    sent = resp.headers.get("Content-Range") or ""
+    m = re.match(r"bytes (\d+)-(\d+)/", sent, re.IGNORECASE)
+    if resp.status != 206 or not m or int(m[1]) != start or int(m[2]) > end_inclusive:
+        raise IOError(f"asked for bytes {start}-{end_inclusive}, got HTTP {resp.status} with Content-Range {sent!r}")
+
+
 def fetch_bytes(url: str, start: int, end_inclusive: int, token: Optional[str] = None, retries: int = 5) -> bytes:
     for attempt in range(retries):
         try:
             req = urllib.request.Request(url, headers=make_headers((start, end_inclusive), token))
             with urllib.request.urlopen(req, timeout=60) as resp:
+                check_range(resp, start, end_inclusive)
                 data = resp.read()
                 expected = end_inclusive - start + 1
                 if len(data) != expected:
@@ -156,6 +166,7 @@ class RangeStream:
             headers=make_headers((self.pos, self.abs_end - 1), self.token),
         )
         self.resp = urllib.request.urlopen(req, timeout=60)
+        check_range(self.resp, self.pos, self.abs_end - 1)
 
     def read_exact(self, n: int, progress_cb=None) -> bytes:
         buf = bytearray()

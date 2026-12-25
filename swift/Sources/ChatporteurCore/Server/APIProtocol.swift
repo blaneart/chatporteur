@@ -57,6 +57,8 @@ public struct ParsedChatRequest: Sendable, Equatable {
     public var loopBreaker: Bool = true
     public var reasoningEffort: ReasoningEffort
     public var stream: Bool
+    /// OpenAI's `stream_options.include_usage`: send the usage in a chunk of its own, after the one that ends the reply.
+    public var streamsUsage: Bool = false
     /// OpenAI-only `speculative` extension (the app's MLX-server field): false = plain serial decode.
     public var speculative: Bool = true
     /// `[AVAILABLE_TOOLS]` payload: `tools | tojson` of OpenAI/Mistral `{"type": "function", "function": {...}}` tools.
@@ -795,6 +797,7 @@ public enum OpenAIAPI {
                                   temperature: JSONText.float(j["temperature"]) ?? 0, topP: JSONText.float(j["top_p"]) ?? 1,
                                   reasoningEffort: effort, stream: j["stream"] as? Bool ?? false)
         r.readExtensions(j)
+        r.streamsUsage = (j["stream_options"] as? [String: Any])?["include_usage"] as? Bool ?? false
         if let s = j["speculative"] as? Bool { r.speculative = s }
         r.stopSequences = try JSONText.stops(j["stop"], field: "stop")
         if let choice = try toolChoice(j["tool_choice"]) {
@@ -877,6 +880,11 @@ public enum OpenAIAPI {
         if let t = toolCall { delta["tool_calls"] = [toolCallObject(t.call, index: t.index)] }
         return ["id": id, "object": "chat.completion.chunk", "created": created, "model": model,
                 "choices": [["index": 0, "delta": delta, "finish_reason": finishReason ?? NSNull()] as [String: Any]]]
+    }
+
+    /// The last chunk of a stream with `include_usage`. It has no choices.
+    public static func usageChunk(id: String, model: String, created: Int, telemetry t: TelemetrySnapshot) -> [String: Any] {
+        ["id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [Any](), "usage": usage(t)]
     }
 
     public static func completion(id: String, model: String, created: Int, content: String, reasoning: String,
