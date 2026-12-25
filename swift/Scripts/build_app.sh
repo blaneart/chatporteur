@@ -35,7 +35,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/Chatporteur"
 cp "$ICON_WORK/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
-cp "$REPO_DIR/LICENSE" "$APP/Contents/Resources/LICENSE"
+cp "$REPO_DIR/LICENSE" "$REPO_DIR/NOTICE" "$APP/Contents/Resources/"
 # SwiftPM resource bundles (none today, but keep packaging future-proof)
 for b in "$BIN_DIR"/*.bundle; do [[ -e "$b" ]] && cp -R "$b" "$APP/Contents/Resources/"; done
 printf 'APPL????' > "$APP/Contents/PkgInfo"

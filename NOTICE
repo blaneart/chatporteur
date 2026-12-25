@@ -1,0 +1,9 @@
+Chatporteur
+Copyright 2026 Artem Blanar
+
+This product includes code adapted from oMLX (https://github.com/jundot/omlx),
+Copyright 2025 oMLX contributors, licensed under the Apache License, Version 2.0:
+the tiled sparse attention and indexer kernels and the vectorized MXFP4 kernels in
+swift/Sources/ChatporteurCore/Metal/MistralShaders.metal and
+swift/Sources/ChatporteurCore/Metal/FP8CacheShaders.metal.
+Both files are modified for Chatporteur.
