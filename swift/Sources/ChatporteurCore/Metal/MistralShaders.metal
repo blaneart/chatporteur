@@ -8460,6 +8460,126 @@ kernel void oqh2_w2_fast_f32_sg(device const float* h [[buffer(0)]],
     }
 }
 
+// ---- 12b. oQh2 experts for prompt chunks: the tiles of `moe_expert_tiles`, for 2-bit rotated weights.
+//      Like `affine2_tile_mma`, it adds in one order for every tile size, so a slot's result doesn't depend on how many
+//      other tokens of the chunk use its expert. Streamed experts are numbered by slab slot, cold ones after the hot ones.
+
+// 16 output rows x up to 8 * MT slots in one SIMD group. See `affine2_tile_mma` for the lane layout.
+// W1 with `pruned` writes only the rows an expert still has, so the caller clears `out` first.
+template <bool W1, uint MT>
+inline void oqh2_tile_mma(device const float* x, device const uint* we, device const bfloat* rse, device const ushort* ridx,
+                          device const uint* slots, uint count, device float* out, constant OqhMoEParams& p,
+                          uint lane, uint row0) {
+    constexpr float DEAD_EPS = 3.0517578125e-5f;
+    const uint qid = lane >> 2;
+    const uint fm = (qid & 4u) + ((lane >> 1) & 3u);
+    const uint fn = ((qid & 2u) << 1) + ((lane & 1u) << 1);
+    const uint n_u32 = p.in_dim >> 4;
+    const uint row[2] = { row0 + fm, row0 + 8u + fm };
+    bool row_ok[2], live[2];
+    uint dst[2];
+    float rs[2];
+    #pragma unroll
+    for (uint t = 0; t < 2u; ++t) {
+        row_ok[t] = row[t] < p.packed_rows;
+        dst[t] = (W1 && row_ok[t] && p.pruned != 0u) ? uint(ridx[row[t]]) : row[t];
+        rs[t] = row_ok[t] ? float(rse[row[t]]) : 0.0f;
+        row_ok[t] = row_ok[t] && dst[t] < p.out_dim;   // 0xFFFF pads the rows of pruned experts
+        live[t] = row_ok[t] && (!W1 || fabs(rs[t]) >= DEAD_EPS);
+    }
+
+    uint slot[MT][2];
+    uint src[MT][2];
+    bool ok[MT][2];
+    simdgroup_matrix<float, 8, 8> C[MT][2];
+    #pragma unroll
+    for (uint m = 0; m < MT; ++m) {
+        #pragma unroll
+        for (uint j = 0; j < 2u; ++j) {
+            ok[m][j] = m * 8u + fn + j < count;
+            slot[m][j] = slots[ok[m][j] ? m * 8u + fn + j : 0u];
+            src[m][j] = (W1 ? slot[m][j] / p.top_k : slot[m][j]) * p.in_dim + 16u * fm;
+            C[m][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+    if (simd_any(live[0] || live[1])) {
+        for (uint k = 0; k < p.in_dim; k += 128u) {
+            uint lo[2], hi[2];
+            #pragma unroll
+            for (uint t = 0; t < 2u; ++t) {
+                const device uint* wp = we + ulong(live[t] ? row[t] : 0u) * n_u32 + ((k + 16u * fn) >> 4);
+                lo[t] = wp[0]; hi[t] = wp[1];
+            }
+            #pragma unroll
+            for (uint g = 0; g < 4u; ++g) {
+                float4 xv[MT][2];
+                #pragma unroll
+                for (uint m = 0; m < MT; ++m) {
+                    #pragma unroll
+                    for (uint j = 0; j < 2u; ++j)
+                        xv[m][j] = ok[m][j] ? *(const device float4*)(x + src[m][j] + k + 4u * g) : float4(0.0f);
+                }
+                #pragma unroll
+                for (uint i = 0; i < 4u; ++i) {
+                    const uint sh = 8u * g + 2u * i;
+                    #pragma unroll
+                    for (uint t = 0; t < 2u; ++t) {
+                        const float2 w = float2(float((lo[t] >> sh) & 3u), float((hi[t] >> sh) & 3u)) - 1.5f;
+                        #pragma unroll
+                        for (uint m = 0; m < MT; ++m) mf_mma_f32(C[m][t], w, float2(xv[m][0][i], xv[m][1][i]));
+                    }
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (uint m = 0; m < MT; ++m) {
+        #pragma unroll
+        for (uint j = 0; j < 2u; ++j) {
+            if (!ok[m][j]) continue;
+            device float* o = out + ulong(slot[m][j]) * p.out_dim;
+            #pragma unroll
+            for (uint t = 0; t < 2u; ++t) {
+                if (!row_ok[t]) continue;
+                float v = live[t] ? rs[t] * C[m][t].thread_elements()[j] : 0.0f;
+                if (W1) v = mf_clamped_relu2(v, p.limit);
+                o[dst[t]] = v;
+            }
+        }
+    }
+}
+
+// Indirect grid: (packed_rows + 15) / 16 x tiles, 32 threads. Requires in_dim % 128 == 0.
+#define MF_OQH2_TILE_KERNEL(NAME, W1)                                                                          \
+    kernel void NAME(device const float* x [[buffer(0)]],                                                      \
+                     device const uint* weight [[buffer(1)]],                                                  \
+                     device const bfloat* rscale [[buffer(2)]],                                                \
+                     device const ushort* row_idx [[buffer(3)]],                                               \
+                     device const uint4* tiles [[buffer(4)]],                                                  \
+                     device const uint* slots [[buffer(5)]],                                                   \
+                     device float* out [[buffer(6)]],                                                          \
+                     constant OqhMoEParams& p [[buffer(7)]],                                                   \
+                     device const uint* cold_weight [[buffer(8)]],                                             \
+                     device const bfloat* cold_rscale [[buffer(9)]],                                           \
+                     device const ushort* cold_row_idx [[buffer(10)]],                                         \
+                     uint lane [[thread_index_in_simdgroup]],                                                  \
+                     uint2 tgp [[threadgroup_position_in_grid]]) {                                             \
+        const uint4 tile = tiles[tgp.y];                                                                       \
+        const uint row0 = tgp.x * 16u, count = tile.z;                                                         \
+        const bool cold = tile.x >= p.hot_slots;                                                               \
+        const ulong e = cold ? tile.x - p.hot_slots : tile.x;                                                  \
+        const device uint* we = cold ? cold_weight + e * p.cold_w_stride : weight + e * p.w_stride;            \
+        const device bfloat* rse = cold ? cold_rscale + e * p.cold_rs_stride : rscale + e * p.rs_stride;       \
+        const device ushort* ri = cold ? cold_row_idx + e * p.cold_idx_stride : row_idx + e * p.idx_stride;    \
+        const device uint* s = slots + tile.y;                                                                 \
+        if (count <= 8u) oqh2_tile_mma<W1, 1>(x, we, rse, ri, s, count, out, p, lane, row0);                   \
+        else if (count <= 16u) oqh2_tile_mma<W1, 2>(x, we, rse, ri, s, count, out, p, lane, row0);             \
+        else oqh2_tile_mma<W1, 3>(x, we, rse, ri, s, count, out, p, lane, row0);                               \
+    }
+
+MF_OQH2_TILE_KERNEL(oqh2_w1_tiles, true)
+MF_OQH2_TILE_KERNEL(oqh2_w2_tiles, false)
+
 // ---------------------------------------------------------------------------------------------
 // 14. Mathematically Certified Exact Verify lm_head (100% Provably Bit-Exact Greedy Argmax)
 //     - 8-bit Nano: 4-bit MSE-refit of mean-centered (w_v - mu) + per-row rounded-up L2 err_eff

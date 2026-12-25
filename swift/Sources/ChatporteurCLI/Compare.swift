@@ -475,7 +475,7 @@ private struct Scorer {
         eo.loadMTP = false
         eo.sessionSlots = 0
         let promptRows = flagValue(args, "--prompt-rows").flatMap(Int.init) ?? eo.prefillChunkRows
-        eo.prefillChunkRows = promptRows
+        eo.prefillChunkRows = promptRows; eo.streamedPrefillChunkRows = promptRows
         eo.maxBatchRows = max(eo.maxBatchRows, promptRows)
         let packed = (directory as NSString).appendingPathComponent("packed_experts")
         if PackedExperts.hasPack(in: packed) {

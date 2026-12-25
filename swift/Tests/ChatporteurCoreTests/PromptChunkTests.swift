@@ -35,18 +35,18 @@ final class PromptChunkTests: XCTestCase {
         return (0..<n).map { _ in Int(r.next() % 512) }
     }
 
-    private func floats(_ b: MTLBuffer, _ n: Int) -> [Float] { TS.read(BufferRef(b), n) }
+    static func floats(_ b: MTLBuffer, _ n: Int) -> [Float] { TS.read(BufferRef(b), n) }
 
     /// The first `n` rows as floats. FP8 rows are widened byte by byte, because their words aren't meaningful floats.
-    private func cacheRows(_ b: ContextRowBuffer, _ n: Int) -> [Float] {
+    static func cacheRows(_ b: ContextRowBuffer, _ n: Int) -> [Float] {
         guard b.rowBytes == FP8Cache.kvRowBytes || b.rowBytes == FP8Cache.indexerRowBytes else { return floats(b.buffer, n * b.rowBytes / 4) }
         let p = b.buffer.contents().bindMemory(to: UInt8.self, capacity: n * b.rowBytes)
         return (0..<n * b.rowBytes).map { Float(p[$0]) }
     }
 
     /// Everything the next token reads: caches, recurrent states and the last hidden row.
-    private func state(_ e: MistralEngine, lastRow: Int) -> [(name: String, values: [Float])] {
-        let c = Self.cfg, n = e.position, D = c.hiddenSize
+    static func state(_ e: MistralEngine, lastRow: Int) -> [(name: String, values: [Float])] {
+        let n = e.position, D = e.config.hiddenSize
         var out = [("hidden", Array(floats(e.scratch.hidden, (lastRow + 1) * D).suffix(D)))]
         for (i, l) in e.layers.enumerated() {
             if let g = l.gdp {
@@ -60,7 +60,7 @@ final class PromptChunkTests: XCTestCase {
         return out
     }
 
-    private func assertSameState(_ a: MistralEngine, _ b: MistralEngine, lastRows: (Int, Int), _ what: String) {
+    static func assertSameState(_ a: MistralEngine, _ b: MistralEngine, lastRows: (Int, Int), _ what: String) {
         for (x, y) in zip(state(a, lastRow: lastRows.0), state(b, lastRow: lastRows.1)) {
             XCTAssertTrue(x.values.allSatisfy(\.isFinite), "\(what) \(x.name)")
             XCTAssertTrue(x.values.elementsEqual(y.values) { $0.bitPattern == $1.bitPattern }, "\(what) \(x.name)")
@@ -68,7 +68,7 @@ final class PromptChunkTests: XCTestCase {
     }
 
     /// Row of the last token in the engine's buffers after reading `n` tokens from an empty state.
-    private func lastRow(_ e: MistralEngine, _ n: Int) -> Int {
+    static func lastRow(_ e: MistralEngine, _ n: Int) -> Int {
         var i = 0
         while true {
             let end = e.chunkEnd(from: i, limit: n, chunk: e.chunkRows)
@@ -101,7 +101,7 @@ final class PromptChunkTests: XCTestCase {
                 short.reset(); long.reset()
                 let a = try short.forwardArgmax(ids), b = try long.forwardArgmax(ids)
                 XCTAssertEqual(a, b, "chunk \(chunk), \(n) tokens")
-                assertSameState(long, short, lastRows: (lastRow(long, n), lastRow(short, n)), "chunk \(chunk), \(n) tokens")
+                Self.assertSameState(long, short, lastRows: (Self.lastRow(long, n), Self.lastRow(short, n)), "chunk \(chunk), \(n) tokens")
             }
         }
     }
@@ -119,7 +119,7 @@ final class PromptChunkTests: XCTestCase {
                 }
                 let a = try short.forwardArgmax(Array(ids[start...])), b = try long.forwardArgmax(Array(ids[start...]))
                 XCTAssertEqual(a, b, "chunk \(chunk) from \(start)")
-                assertSameState(long, short, lastRows: (lastRow(long, chunk), lastRow(short, chunk)), "chunk \(chunk) from \(start)")
+                Self.assertSameState(long, short, lastRows: (Self.lastRow(long, chunk), Self.lastRow(short, chunk)), "chunk \(chunk) from \(start)")
             }
         }
     }

@@ -1122,6 +1122,7 @@ func generate(_ dir: String, _ args: [String]) throws {
     else if eo.packedExpertsDirectory != nil && flagValue(args, "--hot-slots") == nil { eo.ramBudgetGB = 32 }
     if let hs = flagValue(args, "--hot-slots").flatMap(Int.init) { eo.hotSlots = hs; eo.ramBudgetGB = nil }
     if let cs = flagValue(args, "--cold-slots").flatMap(Int.init) { eo.coldSlots = cs }
+    if let rows = flagValue(args, "--prompt-rows").flatMap(Int.init) { eo.prefillChunkRows = rows; eo.streamedPrefillChunkRows = rows }
     if args.contains("--allow-os-cache") { eo.noCacheStreaming = false }
     if args.contains("--no-shared-cold") { eo.sharedColdSlab = false }
     if let eb = flagValue(args, "--early-boost").flatMap(Double.init) { eo.earlyLayerBoost = eb }
@@ -1381,6 +1382,7 @@ func evalFlash(_ dir: String, _ args: [String]) throws {
     if let b = flagValue(args, "--draft-vocab").flatMap(Int.init) { eo.fastDraftHeadVocabLimit = b }
     if let mc = flagValue(args, "--max-context").flatMap(Int.init) { eo.maxContext = mc }
     if let cs = flagValue(args, "--cold-slots").flatMap(Int.init) { eo.coldSlots = cs }
+    if let rows = flagValue(args, "--prompt-rows").flatMap(Int.init) { eo.prefillChunkRows = rows; eo.streamedPrefillChunkRows = rows }
     if args.contains("--allow-os-cache") { eo.noCacheStreaming = false }
     if args.contains("--no-shared-cold") { eo.sharedColdSlab = false }
     if let eb = flagValue(args, "--early-boost").flatMap(Double.init) { eo.earlyLayerBoost = eb }
@@ -1641,9 +1643,10 @@ usage: chatporteur-swift <command>
            [--modes baseline,mtp,opt | --baseline | --mtp-only] [--repeat N] [--warmup] [--diag-draft-head]
            [--no-mtp] [--no-fast-draft-head] [--no-fast-moe] [--no-pld] [--no-adaptive-mtp] [--no-low-latency]
            [--min-continue-prob P] [--draft-bits 2|4] [--draft-passes N] [--draft-cands C] [--history-rows N]
-           [--flash-turbo | --prompt-expert-floor N]
+           [--flash-turbo | --prompt-expert-floor N] [--prompt-rows N]
            [--no-prefix-cache] [--turn2 TEXT [--turn2-keep-reasoning]]
       --flash-turbo: approximate Flash routing. Reply tokens use fewer experts, chosen by router rank and not by cache.
+      --prompt-rows: prompt tokens read at once, up to 1024 (default 256, or 1024 for Flash).
       --prompt-expert-floor: experiment with retaining additional available experts during prompt processing.
       modes: baseline = serial greedy, everything off; mtp = MTP only (old Swift path); opt = MTP + all 6 zero-loss
       optimizations (minus --no-* flags). Prints token parity of every mode vs the first.

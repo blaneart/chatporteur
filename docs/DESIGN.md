@@ -38,7 +38,8 @@ We go after it in three ways:
   That's what speculative decoding is for.
 - **Read prompts in long chunks.** Nano reads 256 tokens at a time. The more tokens in a
   chunk, the more of them share an expert. The kernels always add in the same order, so
-  the result is identical to shorter chunks, bit for bit.
+  the result is identical to shorter chunks, bit for bit. Flash reads 1,024 at a time, for
+  [another reason](#streaming-flash-from-the-ssd).
 
 The kernels are in [MistralShaders.metal](../swift/Sources/ChatporteurCore/Metal/MistralShaders.metal).
 
@@ -83,6 +84,12 @@ That shows which experts the full check will probably need, and the
 [prefetcher](../swift/Sources/ChatporteurCore/Cache/SelfSpecPrefetcher.swift) starts reading
 them while the draft is still running. The full model then checks the draft with all ten
 experts. In our test, 97.4% of the experts it predicted were there in time.
+
+**Long prompts.** Each layer handles a whole chunk before the next one starts, and reads
+every expert the chunk needs from the SSD just once. With 32 tokens at a time, a
+2,345-token prompt read 804 GB, although all the experts together are only 94 GB. With
+1,024 at a time, it reads 181 GB. A chunk that long takes about 20 seconds, so the engine
+checks for Stop between layers. If you stop halfway, it goes back to where the chunk began.
 
 **The budget.** You choose how much memory streaming may use. The planner first sets aside
 room for the shared weights, the conversation and working memory, and gives the rest to

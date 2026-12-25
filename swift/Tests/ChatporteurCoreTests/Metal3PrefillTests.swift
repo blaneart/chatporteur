@@ -352,6 +352,51 @@ final class Metal3PrefillTests: XCTestCase {
         }
     }
 
+    /// Hot and staged experts, dead rows, and pruned experts with padded rows, against the kernels for one slot at a time.
+    func testOqh2ExpertTilesMatchPerSlotKernels() throws {
+        let E = 40, hot = 25, L = 256, I = 512, K = 10, limit: Float = 16
+        var r = SplitMix64(seed: 77)
+        func words(_ n: Int) -> BufferRef { TS.bufU32((0..<n).map { _ in UInt32(truncatingIfNeeded: r.next()) }) }
+        func scales(_ n: Int, dead: Bool) -> [UInt16] {
+            (0..<n).map { _ in BF16.fromFloat(dead && r.uniform() < 0.3 ? 1e-8 : 0.005 + 0.02 * r.uniform()) }
+        }
+        for pruned in [false, true] {
+            let R = pruned ? 304 : I   // not a multiple of 64, like Flash's pruned layers
+            let w1 = words(E * R * L / 16), rs1 = TS.bufU16(scales(E * R, dead: true))
+            let w2 = words(E * L * I / 16), rs2 = TS.bufU16(scales(E * L, dead: false))
+            var kept: [UInt16] = []
+            for e in 0..<E { kept += (0..<R).map { $0 < R - e ? UInt16($0 * 5 / 3) : 0xFFFF } }
+            let rowIdx = pruned ? TS.bufU16(kept) : nil
+            func cold(_ b: BufferRef, _ bytesPerExpert: Int) -> BufferRef { b.advanced(byBytes: hot * bytesPerExpert) }
+            for T in [1, 33, 130, 512] {
+                var (ids, scores) = routes(rows: T, topK: K, experts: E, seed: UInt64(T))
+                if T == 33 { ids[7] = -1; scores[7] = 0 }
+                let x = TS.buf(TS.randn(T * L, amp: 0.8, seed: UInt64(40 + T))), idx = TS.bufI32(ids), sco = TS.buf(scores)
+                let h = TS.zeros(T * K * I), hRef = TS.zeros(T * K * I), part = TS.zeros(T * K * L), partRef = TS.zeros(T * K * L)
+                let table = MoETileTable.carve(try ctx.makeBuffer(length: MoETileTable.byteCount(maxSlots: T * K)), maxSlots: T * K)
+                try ctx.run { e in
+                    try e.moeExpertTiles(indices: idx, scores: sco, table: table, nSlots: T * K, experts: E, latentDim: L, hiddenDim: R)
+                    try e.oqh2Tiles(w1: true, x: x, weight: w1, rscale: rs1, rowIdx: rowIdx, out: h, inDim: L, outDim: I, rows: R, topK: K,
+                                    limit: limit, wStride: R * L / 16, rsStride: R, idxStride: R, hotSlots: hot,
+                                    coldWeight: cold(w1, R * L / 4), coldRscale: cold(rs1, R * 2), coldRowIdx: rowIdx.map { cold($0, R * 2) },
+                                    coldWStride: R * L / 16, coldRSStride: R, coldIdxStride: R, table: table)
+                    try e.oqh2W1Fast(x: x, weight: w1, rscale: rs1, rowIdx: rowIdx, indices: idx, scores: sco, out: hRef, inDim: L,
+                                     outDim: I, packedRows: R, topK: K, nTok: T, limit: limit, wStride: R * L / 16, rsStride: R,
+                                     idxStride: R, table: nil)
+                    try e.oqh2Tiles(w1: false, x: hRef, weight: w2, rscale: rs2, rowIdx: nil, out: part, inDim: I, outDim: L, rows: L, topK: K,
+                                    limit: 0, wStride: I * L / 16, rsStride: L, idxStride: 0, hotSlots: hot,
+                                    coldWeight: cold(w2, I * L / 4), coldRscale: cold(rs2, L * 2), coldWStride: I * L / 16,
+                                    coldRSStride: L, table: table)
+                    try e.oqh2W2Fast(h: hRef, weight: w2, rscale: rs2, indices: idx, scores: sco, part: partRef, inDim: I, outDim: L,
+                                     topK: K, nTok: T, wStride: I * L / 16, rsStride: L, table: nil)
+                }
+                TS.assertClose(TS.read(h, T * K * I), TS.read(hRef, T * K * I), rtol: 1e-5, atol: 1e-5, "W1 T=\(T) pruned=\(pruned)")
+                TS.assertClose(TS.read(part, T * K * L), TS.read(partRef, T * K * L), rtol: 1e-5, atol: 1e-5, "W2 T=\(T) pruned=\(pruned)")
+                XCTAssertTrue(TS.read(hRef, T * K * I).contains { $0 > 0 }, "the comparison needs live rows")
+            }
+        }
+    }
+
     func testBenchmarkExpertTiles() throws {
         let E = 512, L = 768, I = 4096, K = 10
         let w1 = BufferRef(try ctx.makeBuffer(length: E * I * L / 4)), w2 = BufferRef(try ctx.makeBuffer(length: E * I * L / 4))

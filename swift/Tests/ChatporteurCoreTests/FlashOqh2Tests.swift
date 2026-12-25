@@ -513,64 +513,9 @@ final class FlashOqh2Tests: XCTestCase {
         cfg.mtp?.shortcutMoE = false
         cfg.finalize()
 
-        // Build base synthetic store, then replace MoE switch_mlp -> mlp.experts (oQh2) and indexer wk/weights_proj -> wk_weights_proj
-        let store = try SyntheticCheckpoint.build(config: cfg, context: ctx, seed: 777, denseBits: 4, headBits: 4)
-        var rng = SplitMix64(seed: 888)
-        let D = cfg.hiddenSize, L = cfg.moeLatentSize, I = cfg.moeIntermediateSize, E = cfg.nRoutedExperts
-
-        // Convert indexer wk + weights_proj -> fused wk_weights_proj (pattern "M-M*EME" -> layer 2 is *E, layer 3 is ME)
-        for p in ["model.layers.2", "mtp.layers.0"] {
-            let q = "\(p).self_attn.indexer"
-            guard store.has("\(q).wk.weight") else { continue }
-            let wkF = try store.floats("\(q).wk.weight")
-            let wpF = try store.floats("\(q).weights_proj.weight")
-            let fused = (wkF + wpF).map(BF16.fromFloat)
-            let heads = p.hasPrefix("mtp.") ? (cfg.mtp?.dsaHeads ?? 2) : cfg.indexNHeads
-            let dim = p.hasPrefix("mtp.") ? (cfg.mtp?.dsaHeadDim ?? 32) : cfg.indexHeadDim
-            try store.add("\(q).wk_weights_proj.weight", dtype: .bf16, shape: [dim + heads, D], array: fused)
-        }
-
-        // Add oQh2 experts under `mlp.experts.*` (layers 2 and 3 + mtp.layers.0)
-        var oqhLayers: [Int: (w1: [UInt32], rs1: [UInt16], w2: [UInt32], rs2: [UInt16])] = [:]
-        for p in ["model.layers.2", "model.layers.3", "mtp.layers.0"] {
-            let li = p == "model.layers.2" ? 2 : (p == "model.layers.3" ? 3 : -1)
-            let sgn1: [UInt16] = (0..<L).map { _ in BF16.fromFloat((rng.next() & 1) == 0 ? 1 : -1) }
-            let sgn2: [UInt16] = (0..<I).map { _ in BF16.fromFloat((rng.next() & 1) == 0 ? 1 : -1) }
-            var w1 = [UInt32](repeating: 0, count: E * I * (L / 16))
-            var rs1 = [UInt16](repeating: 0, count: E * I)
-            for e in 0..<E {
-                for r in 0..<I {
-                    let dead = (li == 2) && ((rng.next() % 10) < 6)  // layer 2 has 60% dead neurons!
-                    rs1[e * I + r] = BF16.fromFloat(dead ? 1e-8 : (0.01 + 0.02 * rng.uniform()))
-                    for pk in 0..<(L / 16) { w1[(e * I + r) * (L / 16) + pk] = UInt32(truncatingIfNeeded: rng.next()) }
-                }
-            }
-            var w2 = [UInt32](repeating: 0, count: E * L * (I / 16))
-            var rs2 = [UInt16](repeating: 0, count: E * L)
-            for i in 0..<w2.count { w2[i] = UInt32(truncatingIfNeeded: rng.next()) }
-            for i in 0..<rs2.count { rs2[i] = BF16.fromFloat(0.01 + 0.02 * rng.uniform()) }
-            try store.add("\(p).mlp.experts.w1.weight", dtype: .u32, shape: [E, I, L / 16], array: w1)
-            try store.add("\(p).mlp.experts.w1.rscale", dtype: .bf16, shape: [E, I], array: rs1)
-            try store.add("\(p).mlp.experts.w1.oqh_signs", dtype: .bf16, shape: [L / 256, 256], array: sgn1)
-            try store.add("\(p).mlp.experts.w2.weight", dtype: .u32, shape: [E, L, I / 16], array: w2)
-            try store.add("\(p).mlp.experts.w2.rscale", dtype: .bf16, shape: [E, L], array: rs2)
-            try store.add("\(p).mlp.experts.w2.oqh_signs", dtype: .bf16, shape: [I / 256, 256], array: sgn2)
-            if li >= 0 { oqhLayers[li] = (w1, rs1, w2, rs2) }
-        }
-
-        // Write clean Flash-layout safetensors checkpoint (no switch_mlp, no separate wk/weights_proj)
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("flash-oqh2-test-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmp) }
-        var entries: [SafetensorsWriter.Entry] = []
-        for name in store.tensorNames {
-            if name.contains(".switch_mlp.") || name.hasSuffix(".wk.weight") || name.hasSuffix(".weights_proj.weight") { continue }
-            let e = store.entries[name]!
-            let n = e.shape.reduce(1, *) * e.dtype.byteSize
-            entries.append(.init(name: name, dtype: e.dtype, shape: e.shape, data: Data(bytes: e.buffer.contents(), count: n)))
-        }
-        try SafetensorsWriter.write(entries, to: tmp.appendingPathComponent("model.safetensors").path)
-        try JSONEncoder().encode(cfg).write(to: tmp.appendingPathComponent("config.json"))
+        let fixture = try FlashFixture(config: cfg, context: ctx, at: tmp)
 
         // 1. Resident Flash oQh2 engine
         let resEngine = try MistralEngine.load(modelDirectory: tmp.path, context: ctx)
@@ -580,73 +525,8 @@ final class FlashOqh2Tests: XCTestCase {
         genOpts.usePLD = false
         let (refGen, _) = try resEngine.generateTokens(prompt: prompt, options: genOpts)
 
-        // 2. Pack layer 2 WITH variable-length dead-W1 pruning and layer 3 unpruned into packed_experts/
-        let packDir = tmp.appendingPathComponent("packed_experts").path
-        try FileManager.default.createDirectory(atPath: packDir, withIntermediateDirectories: true)
-        var packedMap: [Int: PackedLayer] = [:]
-
-        // Layer 2: pruned W1 + variable per-expert offsets
-        do {
-            let d = oqhLayers[2]!
-            let alive = (0..<E).map { e in (0..<I).filter { abs(BF16.toFloat(d.rs1[e * I + $0])) >= 3.0517578125e-5 } }
-            let maxAlive = ((alive.map(\.count).max()! + 15) / 16) * 16
-            let w2N = L * (I / 16) * 4, rs2N = L * 2, rs1N = maxAlive * 2, idxN = maxAlive * 2
-            let w1RowBytes = (L / 16) * 4
-            let w1MaxN = maxAlive * w1RowBytes
-            let oW2 = 0
-            let oRs2 = PackedExperts.roundUp(oW2 + w2N, 16)
-            let oRs1 = PackedExperts.roundUp(oRs2 + rs2N, 16)
-            let oIdx = PackedExperts.roundUp(oRs1 + rs1N, 16)
-            let oW1 = PackedExperts.roundUp(oIdx + idxN, 16)
-            let recBytes = PackedExperts.roundUp(oW1 + w1MaxN)
-
-            var fileData = Data()
-            var offs: [Int] = [], lens: [Int] = []
-            for e in 0..<E {
-                let live = alive[e]
-                let exactBytes = PackedExperts.roundUp(oW1 + live.count * w1RowBytes)
-                var rec = Data(count: exactBytes)
-                rec.withUnsafeMutableBytes { ptr in
-                    let base = ptr.baseAddress!
-                    _ = d.w2.withUnsafeBytes { memcpy(base + oW2, $0.baseAddress! + e * w2N, w2N) }
-                    _ = d.rs2.withUnsafeBytes { memcpy(base + oRs2, $0.baseAddress! + e * rs2N, rs2N) }
-                    let rDst = (base + oRs1).assumingMemoryBound(to: UInt16.self)
-                    let iDst = (base + oIdx).assumingMemoryBound(to: UInt16.self)
-                    for j in 0..<maxAlive { rDst[j] = 0; iDst[j] = 0xFFFF }
-                    d.w1.withUnsafeBytes { w1src in
-                        for (j, origRow) in live.enumerated() {
-                            rDst[j] = d.rs1[e * I + origRow]
-                            iDst[j] = UInt16(origRow)
-                            memcpy(base + oW1 + j * w1RowBytes,
-                                   w1src.baseAddress! + (e * I + origRow) * w1RowBytes, w1RowBytes)
-                        }
-                    }
-                }
-                offs.append(fileData.count)
-                lens.append(exactBytes)
-                fileData.append(rec)
-            }
-            try fileData.write(to: URL(fileURLWithPath: (packDir as NSString).appendingPathComponent("layer_02.bin")))
-            let segs = [
-                PackedSegment(name: "w2.weight", dtype: "uint32", shape: [L, I / 16], offset: oW2, nbytes: w2N),
-                PackedSegment(name: "w2.rscale", dtype: "bfloat16", shape: [L], offset: oRs2, nbytes: rs2N),
-                PackedSegment(name: "w1.rscale", dtype: "bfloat16", shape: [maxAlive], offset: oRs1, nbytes: rs1N),
-                PackedSegment(name: "w1.row_idx", dtype: "uint16", shape: [maxAlive], offset: oIdx, nbytes: idxN),
-                PackedSegment(name: "w1.weight", dtype: "uint32", shape: [maxAlive, L / 16], offset: oW1, nbytes: w1MaxN),
-            ]
-            packedMap[2] = PackedLayer(layerIdx: 2, file: "layer_02.bin", numExperts: E, recordBytes: recBytes,
-                                       payloadBytes: oW1 + w1MaxN, mode: "oqh2", bits: 2, groupSize: 256,
-                                       inputDims: L, hiddenDims: I, segments: segs, packedHiddenDims: maxAlive,
-                                       expertOffsets: offs, expertBytes: lens)
-        }
-
-        // Layer 3: unpruned via PackedExpertsWriter!
-        let tmpPack3 = tmp.appendingPathComponent("packed_l3").path
-        let m3 = try PackedExperts.packCheckpoint(modelDirectory: tmp.path, to: tmpPack3, layers: [3])
-        try FileManager.default.copyItem(atPath: (tmpPack3 as NSString).appendingPathComponent("layer_03.bin"),
-                                         toPath: (packDir as NSString).appendingPathComponent("layer_03.bin"))
-        packedMap[3] = m3.layer(3)!
-        try PackedManifest(layers: packedMap, source: tmp.path).save(directory: packDir)
+        // 2. Pack layer 2 with pruned dead rows and layer 3 as it is into packed_experts/
+        let packDir = try fixture.pack()
 
         var stOpts = EngineOptions()
         stOpts.packedExpertsDirectory = packDir
@@ -764,7 +644,7 @@ final class FlashOqh2Tests: XCTestCase {
 
         // 3. Verify true 1-CB fused Draft+Verify (`allowZeroSyncResident` + `!adaptive` + `!diagnose`) is bit-exact identical to 2-CB!
         // Use a fresh engine with all 16 experts resident so LFRU eviction order is completely fixed across both runs.
-        var fullOpts = stOpts; fullOpts.hotSlots = E
+        var fullOpts = stOpts; fullOpts.hotSlots = cfg.nRoutedExperts
         let fullSt = try MistralEngine.load(modelDirectory: tmp.path, options: fullOpts, context: ctx)
         var zOpts = genOpts
         zOpts.usePrefixCache = false
