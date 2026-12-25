@@ -1,0 +1,23 @@
+swift/Sources/Chatporteur/RootView.swift
+  s_abd0b958e2b533::t_056a1721e0eee6 99,111,119,123-124,126-128,131,134-135,138,141,145-149,158-160,168,170,172-174,177-183,194,200,213,215
+swift/Sources/ChatporteurAppCore/AppState.swift
+  s_abd0b958e2b533::t_b20a15a4ce5b1f 1063-1069,1071-1073
+swift/Tests/ChatporteurAppTests/ModelDownloadTests.swift
+  s_abd0b958e2b533::t_47d6c1a79fea62 141,145-148,151
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d9475481967ed59c844c4035ae1726d7684c2eeb",
+  "prompts": {},
+  "sessions": {
+    "s_abd0b958e2b533": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f4701458-6e76-4a9e-9e81-2625333cce48",
+        "model": "unknown"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
