@@ -88,8 +88,10 @@ experts. In our test, 97.4% of the experts it predicted were there in time.
 **Long prompts.** Each layer handles a whole chunk before the next one starts, and reads
 every expert the chunk needs from the SSD just once. With 32 tokens at a time, a
 2,345-token prompt read 804 GB, although all the experts together are only 94 GB. With
-1,024 at a time, it reads 181 GB. A chunk that long takes about 20 seconds, so the engine
-checks for Stop between layers. If you stop halfway, it goes back to where the chunk began.
+1,024 at a time, it reads 181 GB. Longer prompts are read two chunks at a time: both finish a
+layer before the next one starts, and share the experts they have in common. That brings it
+down to 138 GB. A pair takes up to about 40 seconds, so the engine checks for Stop between
+layers. If you stop halfway, it goes back to where the pair began.
 
 **The budget.** You choose how much memory streaming may use. The planner first sets aside
 room for the shared weights, the conversation and working memory, and gives the rest to

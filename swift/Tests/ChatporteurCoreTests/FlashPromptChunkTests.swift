@@ -121,6 +121,23 @@ final class FlashPromptChunkTests: XCTestCase {
 
     // MARK: Two chunks at once
 
+    /// Flash reads in pairs unless told otherwise, and the memory plan counts exactly what that allocates.
+    func testPairsAreTheDefaultAndCounted() throws {
+        XCTAssertTrue(EngineOptions().pairPromptChunks)
+        for chunk in [96, 256] {
+            let e = try makeEngine(chunk: chunk, streamed: true, pairs: true)
+            let own = Mirror(reflecting: e.scratch).children.compactMap { $0.value as? MTLBuffer }
+            let extra = Mirror(reflecting: try XCTUnwrap(e.pairScratch)).children.compactMap { $0.value as? MTLBuffer }
+                .filter { b in !own.contains { $0 === b } }
+            XCTAssertEqual(extra.reduce(0) { $0 + $1.length }, e.config.chunkPairBytes(rows: chunk), "chunk \(chunk)")
+        }
+        XCTAssertNil(try makeEngine(chunk: 32, streamed: true, pairs: true).pairScratch, "nothing to pair")
+        XCTAssertNil(try makeEngine(chunk: 256, streamed: false, pairs: true).pairScratch, "nothing to read")
+        let c = try makeEngine(chunk: 32, streamed: true).config
+        XCTAssertEqual(c.chunkPairBytes(rows: 32), 0)
+        XCTAssertEqual(c.streamedChunkBytes, c.longChunkBytes(rows: 1_024) + c.chunkPairBytes(rows: 1_024))
+    }
+
     /// A pair leaves the bits that its two chunks leave one after the other, and reads less. The lengths give one pair,
     /// a pair with a short second chunk, pairs on both sides of the 2,048 sparse-attention rows, and no pair at all.
     func testPairsLeaveTheSameState() throws {

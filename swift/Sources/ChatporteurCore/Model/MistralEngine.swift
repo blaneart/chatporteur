@@ -24,9 +24,10 @@ public struct EngineOptions: Sendable {
     /// far less: 181 GB for a 2,345-token prompt instead of 804 GB in chunks of 32. The activation buffers take
     /// 1.2 MB per token.
     public var streamedPrefillChunkRows: Int = 1_024
-    /// Experiment: read two neighbouring prompt chunks of oQh2 experts layer by layer, so an expert both need is read once
-    /// (`MistralEngine.encodePromptPair`). Same results. A second set of buffers takes about 0.2 MB per token of a chunk.
-    public var pairPromptChunks = false
+    /// Read two neighbouring prompt chunks of streamed oQh2 experts (Flash) layer by layer, so an expert both need is read
+    /// once (`MistralEngine.encodePromptPair`). Same results: a 2,345-token prompt reads 138 GB instead of 181. A second set
+    /// of buffers takes about 0.2 MB per token of a chunk (`MistralModelConfig.chunkPairBytes`).
+    public var pairPromptChunks = true
     /// Verify blocks of up to this many rows roll GDP state back from a per-row history (786 KB/row/layer, CPU
     /// memcpy); wider blocks snapshot the block-start state and replay the accepted prefix on the GPU (exact: same
     /// kernel, inputs and order). 0 = always snapshot + replay: same speed on the 95B and ~200 MB less memory.
@@ -421,7 +422,7 @@ public final class MistralEngine: @unchecked Sendable {
     private(set) var scratch: Scratch
     /// The buffers of a pair's other chunk; everything not listed as `var` in `Scratch` is shared. They trade places after
     /// each pair, because `scratch.hidden` must hold the latest rows.
-    private var pairScratch: Scratch?
+    private(set) var pairScratch: Scratch?
     /// Widest verify block.
     let maxRows: Int
     /// Prefill / `forwardArgmax` chunk rows. May exceed `maxRows`.
@@ -737,7 +738,8 @@ public final class MistralEngine: @unchecked Sendable {
             let willLoadMTP = options.loadMTP && config.mtp != nil && w.has("mtp.eagle_linear.weight")
             let kvBytes = config.kvCacheBytes(maxContext: maxCtx, includeMTP: willLoadMTP, maxRows: maxRows,
                                               fp8: usesFP8Cache)
-            let headroom = PackedExperts.headroomBytes(forKVCacheBytes: kvBytes, chunkBytes: config.longChunkBytes(rows: scratchRows))
+            let headroom = PackedExperts.headroomBytes(forKVCacheBytes: kvBytes, chunkBytes: config.longChunkBytes(rows: scratchRows)
+                + (options.pairPromptChunks && allOqh2 ? config.chunkPairBytes(rows: chunkRows) : 0))
             guard let plan = PackedExperts.feasiblePerLayerHotSlots(
                 ramBudgetGB: budget, config: config, manifest: st.manifest,
                 nonStreamedBytes: nonStreamed, coldSlots: coldSlots,
