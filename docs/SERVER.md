@@ -120,6 +120,7 @@ macOS can play, up to 256 MB, and works without a chat model loaded.
   then put the text in your message.
 - **Sharing the GPU.** On a Mac where the chat model and Voxtral don't fit in memory together, a
   transcription waits for a running reply to end. After that, the two take turns.
+  If no chat model is loaded yet, loading one waits until the transcription has finished.
 - **Not supported:** timestamps, subtitles, streaming and translation. `language`, `prompt` and
   `temperature` are ignored.
 - `serve` in the terminal has no transcription. Use `chatporteur-swift transcribe` instead.
