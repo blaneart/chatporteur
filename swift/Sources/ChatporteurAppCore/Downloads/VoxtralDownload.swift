@@ -78,7 +78,7 @@ public final class VoxtralDownload: OptionalDownload {
     public static var requiredGiB: Int { VoxtralInstaller.requiredGiB }
     public static var repository: URL { VoxtralInstaller.repository }
 
-    private let installer: VoxtralInstaller
+    let installer: VoxtralInstaller
 
     public convenience init(root: URL? = nil) {
         self.init(installer: VoxtralInstaller(root: root ?? AppStoragePaths.root.appendingPathComponent("Models")))

@@ -3,7 +3,8 @@
 [Quick start](../README.md#try-it) · [How it works](DESIGN.md) · [Benchmarks](BENCHMARKS.md)
 
 Chatporteur can serve the model you've loaded to other apps on your Mac. It speaks
-three formats: OpenAI Chat Completions, OpenAI Responses and Anthropic Messages.
+three formats: OpenAI Chat Completions, OpenAI Responses and Anthropic Messages. It can
+also [transcribe audio](#transcribe-audio).
 
 ## From the app
 
@@ -101,6 +102,27 @@ Images can be base64 data or public `http(s)` URLs, up to 20 MB, 100 megapixels 
 32,768 pixels per side. Flash needs its
 [image download](../README.md#chat-with-flash) first. Without them, image requests
 return HTTP 400.
+
+## Transcribe audio
+
+The app's server can also turn speech into text, with the same model as
+[dictation](../README.md#dictate-messages). Turn on **Dictation** in **Chat → Download Models…**
+and download it first. Then send a recording the way OpenAI's tools do:
+
+```bash
+curl -sS "$base/v1/audio/transcriptions" -F file=@recording.m4a -F model=voxtral
+```
+
+You get `{"text": "…"}`, or the bare text with `-F response_format=text`. It takes most formats
+macOS can play, up to 256 MB, and works without a chat model loaded.
+
+- **The models can't listen.** Audio inside a chat request returns HTTP 400. Transcribe it first,
+  then put the text in your message.
+- **Sharing the GPU.** On a Mac where the chat model and Voxtral don't fit in memory together, a
+  transcription waits for a running reply to end. After that, the two take turns.
+- **Not supported:** timestamps, subtitles, streaming and translation. `language`, `prompt` and
+  `temperature` are ignored.
+- `serve` in the terminal has no transcription. Use `chatporteur-swift transcribe` instead.
 
 ## Use Claude Code
 
@@ -200,7 +222,7 @@ HTTP 400 with `prompt is too long`.
 - **Reasoning** comes back as `reasoning_text`. Send it back to keep it in the
   conversation. Encrypted reasoning from other models is ignored.
 - **Custom tools** work, but their grammar is only described to the model, not enforced.
-- **Not supported:** `background`, `prompt`, files, audio and structured output,
+- **Not supported:** `background`, `prompt`, files, [audio](#transcribe-audio) and structured output,
   including `codex exec --output-schema`. These return HTTP 400.
   `parallel_tool_calls: false` is ignored here and in Chat Completions.
 

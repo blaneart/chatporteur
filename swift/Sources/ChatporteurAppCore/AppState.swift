@@ -1284,7 +1284,7 @@ public final class AppState {
         errorBanner = nil
         preparation.cancel()
         let speech = speech
-        speech.dictationStarted()
+        speech.started()
         dictation.start(model: model) { speech.takeTurn($0) }
     }
 
@@ -1318,7 +1318,7 @@ public final class AppState {
     }
 
     private func dictationEnded(_ result: Dictation.End) {
-        speech.dictationEnded()
+        speech.ended()
         let pending = pendingDictationSend
         pendingDictationSend = nil
         if case .failed(let error) = result { errorBanner = error }
@@ -2066,6 +2066,16 @@ public final class AppState {
                 preparation.apiRequestArrived()
                 client?.keepRetryState()
                 box.apply(to: &o)
+            }
+            let speech = speech, voxtral = voxtral.installer
+            server.onTranscribe = { file, isCancelled in
+                guard voxtral.installed else {
+                    throw APIRequestError("Transcribing needs Voxtral. In Chatporteur, open Chat → Download Models…, turn on Dictation and click Download.")
+                }
+                preparation.apiRequestArrived()
+                return try speech.transcribe(file: file, isCancelled: isCancelled) {
+                    try speech.transcriber(model: voxtral.destination, delay: SpeechHost.fileDelay)
+                }
             }
             server.onRequestCompleted = { [weak self] telemetry, count in
                 Task { @MainActor [weak self] in

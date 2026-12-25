@@ -11,6 +11,17 @@ public struct APIRequestError: Error, LocalizedError, CustomStringConvertible, E
     public var errorDescription: String? { description }
 }
 
+/// Refuses attachments that the models can't read. Without an error, the model would answer as if there were none.
+func rejectUnreadable(_ type: String?) throws {
+    switch type {
+    case "input_audio", "audio", "audio_url":
+        throw APIRequestError("The models can't listen to audio. Send it to /v1/audio/transcriptions and put the text in your message.")
+    case "file", "input_file", "video", "video_url", "input_video":
+        throw APIRequestError("content: \"\(type!)\" isn't supported. Send text or images")
+    default: break
+    }
+}
+
 /// Which tool the reply must call, if any.
 public enum ToolChoice: Sendable, Equatable {
     case auto
@@ -479,7 +490,7 @@ public enum AnthropicAPI {
                         if case .text = pendingParts.last { pendingParts.append(.text("\n\n")) }
                         pendingParts.append(.text("[document omitted]"))
                         pendingTextCount += 1
-                    default: break
+                    default: try rejectUnreadable(b["type"] as? String)
                     }
                 }
                 flushPendingUser(attachLoadedTools: true)
@@ -747,7 +758,7 @@ public enum OpenAIAPI {
                 parts.append(.text("[document omitted]"))
                 textOnly.append("[document omitted]")
             default:
-                break
+                try rejectUnreadable(b["type"] as? String)
             }
         }
         return (textOnly.joined(separator: "\n\n"), hasImage ? parts : nil)

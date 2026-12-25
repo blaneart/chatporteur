@@ -477,7 +477,8 @@ final class LocalHTTPServerTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         defaults.set("nano", forKey: "selectedModel")
         var created: [SyntheticEngineBackend] = []
-        let s = AppState(store: ConversationStore(directory: URL(fileURLWithPath: tmp + "/conv")), defaults: defaults, sampleMemory: false) {
+        let s = AppState(store: ConversationStore(directory: URL(fileURLWithPath: tmp + "/conv")), defaults: defaults, sampleMemory: false,
+                         voxtral: VoxtralDownload(root: URL(fileURLWithPath: tmp + "/none"))) {
             let b = SyntheticEngineBackend(tokenizer: tok)
             created.append(b)
             return b
@@ -493,7 +494,12 @@ final class LocalHTTPServerTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(s.claudeCodeCommand).hasSuffix("--model \((tmp as NSString).lastPathComponent)"))
         let (_, health) = try await Self.get(base + "/health")
         XCTAssertEqual(Self.jsonObject(health)["status"] as? String, "idle")
-        XCTAssertEqual(created.count, 0, "asking for the status loads nothing")
+        let upload = "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\nx\r\n--b--\r\n"
+        let audio = try Self.rawHTTP(port: XCTUnwrap(URL(string: base)?.port), request: "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            + "Content-Type: multipart/form-data; boundary=b\r\nContent-Length: \(upload.utf8.count)\r\n\r\n" + upload)
+        XCTAssertEqual(audio.status, 400)
+        XCTAssertTrue(audio.body.contains("turn on Dictation"), audio.body)
+        XCTAssertEqual(created.count, 0, "neither needs the chat model")
 
         let body = try Self.jsonData(["max_tokens": 2, "temperature": 0, "messages": [["role": "user", "content": "hello"]]])
         async let a = Self.post(base + "/v1/messages", body: body)
