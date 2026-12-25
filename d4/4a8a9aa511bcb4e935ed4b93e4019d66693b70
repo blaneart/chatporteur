@@ -1,0 +1,51 @@
+docs/SERVER.md
+  s_fcee7f747d010a::t_0267c070253a51 67-69
+scripts/download_flash_vision.py
+  s_fcee7f747d010a::t_c10dae9e82b23e 17,46-53,59,169
+scripts/stream_pack_flash_oqh2.py
+  s_fcee7f747d010a::t_f6a414a8a693ad 46,491-492
+swift/Sources/ChatporteurAppCore/AppState.swift
+  s_fcee7f747d010a::t_2092a8b95129ed 543-544,1178-1182,1230-1239,1310,1335-1337,1342,1348,1350-1351,1370,1383-1384,1826,1829,1832-1834,1836-1837,1859-1863,1894-1904
+swift/Sources/ChatporteurAppCore/ConversationStore.swift
+  s_fcee7f747d010a::t_8ad95554015d9e 325,327,330
+swift/Sources/ChatporteurCLI/Compare.swift
+  s_fcee7f747d010a::t_ce4c25facb111c 463-487,519,743-750,782-785
+swift/Sources/ChatporteurCore/Model/MistralEngine.swift
+  s_fcee7f747d010a::t_a8bef37101e60f 3248,3333
+swift/Sources/ChatporteurCore/Server/APIProtocol.swift
+  s_fcee7f747d010a::t_0daac5848a7a81 60-61,800,885-889
+swift/Sources/ChatporteurCore/Server/LocalHTTPServer.swift
+  s_fcee7f747d010a::t_b313c197f0e0a0 797-801,804,813,816,820,834,836-837
+swift/Tests/ChatporteurAppTests/APIRequestHandlingTests.swift
+  s_fcee7f747d010a::t_d5ab74f656f79a 97-117
+swift/Tests/ChatporteurAppTests/AdapterManagerTests.swift
+  s_fcee7f747d010a::t_6244b45469d95f 640-683
+swift/Tests/ChatporteurAppTests/ConversationStoreTests.swift
+  s_fcee7f747d010a::t_969c84a1a3979e 88-110
+swift/Tests/ChatporteurAppTests/ScriptedBackend.swift
+  s_fcee7f747d010a::t_4973016be2e6ce 78-79,93
+swift/Tests/ChatporteurAppTests/VisionAppTests.swift
+  s_fcee7f747d010a::t_eecd06ddfe0fd6 206-230
+swift/Tests/ChatporteurCoreTests/ContextGrowthTests.swift
+  s_fcee7f747d010a::t_8cf9b9a95a68a7 64-77
+tests/test_download_flash_vision.py
+  s_fcee7f747d010a::t_69e5a1aedb942b 1-51
+tests/test_stream_pack_flash.py
+  s_fcee7f747d010a::t_14a9e53d52a3bf 52-73
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d44a8a9aa511bcb4e935ed4b93e4019d66693b70",
+  "prompts": {},
+  "sessions": {
+    "s_fcee7f747d010a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "63f487cc-bcd2-4425-9fd1-3e1ff676ef90",
+        "model": "unknown"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
