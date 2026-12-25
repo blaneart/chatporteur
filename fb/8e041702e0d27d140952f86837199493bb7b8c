@@ -1,0 +1,19 @@
+swift/Sources/Chatporteur/TranscriptView.swift
+  s_abd0b958e2b533::t_85fe0b524d760d 360,446-456,461-469,473,490,522,528,550
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "fb8e041702e0d27d140952f86837199493bb7b8c",
+  "prompts": {},
+  "sessions": {
+    "s_abd0b958e2b533": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f4701458-6e76-4a9e-9e81-2625333cce48",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
