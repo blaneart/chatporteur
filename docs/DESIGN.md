@@ -55,6 +55,16 @@ Speculative decoding runs in rounds:
 3. **Keep.** Correct guesses stay, along with the model's own next token. The rest is
    undone.
 
+When Nano runs in memory with greedy decoding, it normally checks two guesses and
+one alternate. After four rounds in a row where both guesses were correct, it checks
+up to four guesses plus the alternate. This lets predictable sequences such as numbered
+lists share more of the weight reads. A missed guess or a switch to prompt lookup
+resets the streak. An explicit `--mtp-depth` disables this adjustment.
+
+During prompt lookup and while reading intermediate prompt chunks, the prediction
+head still saves its attention keys and values for later. It skips the attention
+and feed-forward work that would produce an unused guess.
+
 Undoing is the hard part. Most of the layers are recurrent, so they carry a running state
 instead of a history you can cut short. The
 [engine](../swift/Sources/ChatporteurCore/Model/MistralEngine.swift) keeps a snapshot and

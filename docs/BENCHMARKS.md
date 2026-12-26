@@ -185,6 +185,25 @@ The gain depends on how predictable the text is. Over the 100 public questions, 
 58 tokens/s and Flash 8.7. The full output is in
 [speed.txt](../benchmarks/results/final/speed.txt).
 
+### Sharing weight reads across more tokens
+
+On 26 December 2026 I compared two changes with the previous greedy path on
+Nano 95B in memory on the M4 Pro. Each pair used the same prompt and loaded
+model, with prefix reuse off. The table shows the mean percentage change in
+request time, including prompt processing. All 10,553 generated token IDs
+matched their paired controls.
+
+| Change | Workload | Pairs | Full-model verification rounds | Request time |
+| --- | --- | ---: | ---: | ---: |
+| Widen the draft after four fully accepted rounds | Four structured outputs, five runs each | 20 | 955 → 830 | 8.26% lower |
+| Same change | Six other prompts, one run each | 6 | 349 → 348 | 0.37% higher |
+| Skip unused draft outputs | Three copy and edit prompts, ten runs each | 30 | 520 → 520 | 0.26% lower |
+| Both changes | Twelve separate long-form prompts, capped at 160 tokens | 12 | 747 → 738 | 0.43% lower |
+
+Counting and listing squares benefited most. CSV and JSON improved less.
+The differences below 1% are small compared with the timing variation.
+Verification rounds count passes through the model, not measured memory traffic.
+
 ### Time to answer
 
 Median over the 50 short prompts, with reasoning off and the model loaded:

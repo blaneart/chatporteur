@@ -2654,7 +2654,7 @@ public final class MistralEngine: @unchecked Sendable {
     }
 
     func encodeMQA(_ s: GPUSession, _ a: MQALayer, layerIdx: Int = -1, x: BufferRef, out: BufferRef, rows T: Int, base: Int,
-                   sharedSel: inout Int?, lastRowOnly: Bool = false, treeSplit: Int = 0) throws {
+                   sharedSel: inout Int?, lastRowOnly: Bool = false, treeSplit: Int = 0, cacheOnly: Bool = false) throws {
         let c = config
         let sc = scratch
         let HD = c.headDim, VD = c.vHeadDim, QS = c.mqaQKVSize, H = c.numAttentionHeads
@@ -2681,7 +2681,7 @@ public final class MistralEngine: @unchecked Sendable {
         var nSel = 0
         if let ix = a.indexer {
             let D = c.hiddenSize
-            let needScores = kvLen > ix.topK
+            let needScores = !cacheOnly && kvLen > ix.topK
             // Always update indexer keyCache so sparse selection stays exact once kvLen crosses ix.topK,
             // but skip dead qNorm / wqB / idxW projections while kvLen <= ix.topK (100% zero-loss!).
             if needScores {
@@ -2750,6 +2750,7 @@ public final class MistralEngine: @unchecked Sendable {
         } else if a.useSparse, let ns = sharedSel {
             nSel = ns
         }
+        if cacheOnly { return }  // KV and index keys are the only state consumed by the next MTP call.
         let onlyLast = lastRowOnly && T > 1 && nSel == 0
         let sdpaQ = onlyLast ? ref(sc.mqaQKV, floats: (T - 1) * QS) : ref(sc.mqaQKV)
         let sdpaRows = onlyLast ? 1 : T
@@ -3352,9 +3353,9 @@ public final class MistralEngine: @unchecked Sendable {
         return (0..<n).map { Int(p[$0]) }
     }
 
-    /// MTP draft head over `T` (token, hidden) pairs; output rows in `mtpOut`, last row copied to `mtpPrev`.
+    /// Feed `T` pairs into MTP. Only compute the last draft output (`mtpOut` and `mtpPrev`) when needed.
     func encodeMTP(_ s: GPUSession, tokens: BufferRef, hidden: BufferRef, rows T: Int,
-                   tokenStartPos: Int? = nil) throws {
+                   tokenStartPos: Int? = nil, cacheOnly: Bool = false) throws {
         guard let m = mtp else { return }
         let D = config.hiddenSize
         let sc = scratch
@@ -3370,7 +3371,9 @@ public final class MistralEngine: @unchecked Sendable {
         try m.eagle.encode(s.ke, x: ref(sc.mtpCat), out: ref(sc.mtpX), rows: T)
         try s.ke.rmsNorm(x: ref(sc.mtpX), weight: m.inputNorm, out: ref(sc.mixIn), rows: T, dim: D, eps: eps)
         var noSel: Int? = nil
-        try encodeMQA(s, m.mqa, x: ref(sc.mixIn), out: ref(sc.mixOut), rows: T, base: mtpPosition, sharedSel: &noSel, lastRowOnly: true)
+        try encodeMQA(s, m.mqa, x: ref(sc.mixIn), out: ref(sc.mixOut), rows: T, base: mtpPosition,
+                      sharedSel: &noSel, lastRowOnly: true, cacheOnly: cacheOnly)
+        if cacheOnly { return }
         // MTP has a single layer with stateless FFN: only the final row `T - 1` is ever consumed (`mtpOut[T-1]` / `mtpPrev`),
         // so running MoE + post-norm on rows `0 ..< T-1` is pure dead work. Skipping them is 100% bit-exact (-1.4 ms/round!).
         let lastOff = (T - 1) * D
@@ -4217,10 +4220,10 @@ public final class MistralEngine: @unchecked Sendable {
         // its own commit. `mtpTokens` holds the pending tokens; their hidden rows stay in `scratch.hidden`.
         var pendingFeedRows = 0
         var pendingFeedStartPos: Int? = nil
-        func encodePendingFeed(_ s: GPUSession) throws {
+        func encodePendingFeed(_ s: GPUSession, cacheOnly: Bool = false) throws {
             guard pendingFeedRows > 0 else { return }
             try encodeMTP(s, tokens: ref(scratch.mtpTokens), hidden: ref(scratch.hidden),
-                          rows: pendingFeedRows, tokenStartPos: pendingFeedStartPos)
+                          rows: pendingFeedRows, tokenStartPos: pendingFeedStartPos, cacheOnly: cacheOnly)
             mtpPosition += pendingFeedRows
             pendingFeedRows = 0
             pendingFeedStartPos = nil
@@ -4324,7 +4327,7 @@ public final class MistralEngine: @unchecked Sendable {
             writeTokens(prompt[(mtpPosition + 1)...position].map { Int32($0) }, to: scratch.mtpTokens)
             let s = try session()
             try encodeMTP(s, tokens: ref(scratch.mtpTokens), hidden: ref(scratch.hidden),
-                          rows: n, tokenStartPos: mtpPosition + 1)
+                          rows: n, tokenStartPos: mtpPosition + 1, cacheOnly: true)
             try finishSession(s)
             mtpPosition += n
             fedRows = n
@@ -4433,7 +4436,8 @@ public final class MistralEngine: @unchecked Sendable {
                     }
                     if useMTP {
                         writeTokens(prompt[(i + 1)...half].map { Int32($0) }, to: scratch.mtpTokens)
-                        try encodeMTP(s, tokens: ref(scratch.mtpTokens), hidden: ref(scratch.hidden), rows: half - i, tokenStartPos: i + 1)
+                        try encodeMTP(s, tokens: ref(scratch.mtpTokens), hidden: ref(scratch.hidden),
+                                      rows: half - i, tokenStartPos: i + 1, cacheOnly: true)
                     }
                     try finishSession(s)
                     position += half - i
@@ -4473,7 +4477,7 @@ public final class MistralEngine: @unchecked Sendable {
                 if mtpRows > 0 {
                     writeTokens(prompt[(i + 1)...(i + mtpRows)].map { Int32($0) }, to: scratch.mtpTokens)
                     try encodeMTP(s, tokens: ref(scratch.mtpTokens), hidden: ref(scratch.hidden),
-                                  rows: mtpRows, tokenStartPos: i + 1)
+                                  rows: mtpRows, tokenStartPos: i + 1, cacheOnly: true)
                 }
             }
             try finishSession(s)
@@ -4501,7 +4505,7 @@ public final class MistralEngine: @unchecked Sendable {
                     writeTokens([Int32(prompt[end])], to: scratch.mtpTokens)
                     let ms = try session()
                     try encodeMTP(ms, tokens: ref(scratch.mtpTokens), hidden: ref(scratch.hidden),
-                                  rows: 1, tokenStartPos: end)
+                                  rows: 1, tokenStartPos: end, cacheOnly: true)
                     try finishSession(ms)
                     mtpPosition += 1
                 }
@@ -4549,13 +4553,15 @@ public final class MistralEngine: @unchecked Sendable {
         var pld = PLDController()
         var consecStalls = 0, cooldownRem = 0, cooldownLen = 1
         var lastP1: Float = 1
-        // Automatically promote large resident models (e.g. 95B Nano) to 1-CB fused 2-branch Eagle-2 tree MTP
-        // (`2+1`, T=4, 100% bit-exact greedy) when low default adaptive thresholds are active. Sampled replies keep the
-        // plain chain: with drafts that share the sampler's noise it was about 7% faster on Nano than the tree.
+        // Large resident models start with two main drafts and one alternate in a single command buffer.
+        // Sampled replies keep the plain chain, which was about 7% faster on Nano with shared sampler noise.
         let autoResidentTree = streamedLayers.isEmpty && config.numHiddenLayers >= 16 && o.autoResidentTreeMTP
             && !o.treeMTP && o.fastMoEKernel && pureGreedy && !diagnose && useFastDraftHead && fastHead != nil
             && o.minContinueProb <= 0.25 && o.minFirstProb <= 0.15
         let effectiveTreeMTP = o.treeMTP || autoResidentTree
+        let adaptTree = autoResidentTree && adaptive && o.mtpDepthOverride == nil
+            && o.treeMTPBranchB == 1 && maxRows >= 6
+        var treeDepth = ResidentTreeDepth()
         let defaultDepth = autoResidentTree ? 2 : (mtp?.depth ?? 3)
         let mtpDepth = max(1, min(o.mtpDepthOverride ?? defaultDepth, maxRows - 1))
         // On resident models (zero NVMe cost per draft row), checking per-step confidence at low default thresholds
@@ -5043,7 +5049,8 @@ public final class MistralEngine: @unchecked Sendable {
                     // The cold opening streams every selected expert for each draft,
                     // even rejected ones. Check one proposal before resident decoding.
                     let openingCap = warmOpening && o.promptExpertFloor >= config.numExpertsPerTok ? 1 : mtpDepth
-                    let depth = min(openingCap, draftCap, budget, ctxRoom)
+                    let extend = adaptTree && treeDepth.canExtend(remaining: budget, contextRoom: ctxRoom)
+                    let depth = min(extend ? 4 : openingCap, draftCap, budget, ctxRoom)
                     if effectiveAdaptive && cooldownRem > 0 {
                         cooldownRem -= 1
                         tel.cooldownSkips += 1
@@ -5194,7 +5201,9 @@ public final class MistralEngine: @unchecked Sendable {
                     try encodeSelfSpecRestore(s)
                     needSelfSpecRestore = false
                 }
-                try encodePendingFeed(s)
+                // A prompt lookup supplied the proposals. Keep MTP's cache current for the next round,
+                // which will feed the accepted rows before reading another draft.
+                try encodePendingFeed(s, cacheOnly: usedPLD)
             }
             var verifyBuf = scratch.logits
             if !useFullLogits {
@@ -5377,6 +5386,7 @@ public final class MistralEngine: @unchecked Sendable {
                 loopBannedTokens.removeAll()
                 loopEscapeRemaining = max(0, loopEscapeRemaining - 1)
             }
+            if adaptTree { treeDepth.record(mainDrafts: treeBranchA, accepted: k) }
             if usedPLD {
                 tel.pldRounds += 1; tel.pldDrafted += drafts.count; tel.pldAccepted += k
                 pld.update(drafted: drafts.count, accepted: k)

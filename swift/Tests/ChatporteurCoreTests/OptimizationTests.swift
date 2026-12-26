@@ -395,6 +395,24 @@ final class OptimizationParityTests: XCTestCase {
         }
     }
 
+    func testResidentTreeWidensOnlyAfterFullyAcceptedRounds() {
+        var depth = ResidentTreeDepth()
+        for _ in 0..<4 {
+            XCTAssertFalse(depth.canExtend(remaining: 8, contextRoom: 8))
+            depth.record(mainDrafts: 2, accepted: 2)
+        }
+        XCTAssertFalse(depth.canExtend(remaining: 3, contextRoom: 8))
+        XCTAssertFalse(depth.canExtend(remaining: 8, contextRoom: 4))
+        XCTAssertTrue(depth.canExtend(remaining: 4, contextRoom: 5))
+        depth.record(mainDrafts: 4, accepted: 4)
+        XCTAssertTrue(depth.canExtend(remaining: 8, contextRoom: 8))
+        for (main, accepted) in [(4, 3), (2, 1), (0, 7)] {
+            depth.record(mainDrafts: main, accepted: accepted)
+            XCTAssertFalse(depth.canExtend(remaining: 8, contextRoom: 8))
+            for _ in 0..<4 { depth.record(mainDrafts: 2, accepted: 2) }
+        }
+    }
+
     func testHistoryAndReplayRollbackAgree() throws {
         for h in [0, 4, 8] {
             let e = try makeEngine(historyRows: h)
@@ -431,6 +449,42 @@ final class OptimizationParityTests: XCTestCase {
                 if name == "garbage" { XCTAssertEqual(t.pldAccepted, 0) }
             }
         }
+    }
+
+    func testMTPKeyOnlyFeedPreservesAllCacheRows() throws {
+        let engine = try makeEngine()
+        let m = try XCTUnwrap(engine.mtp)
+        let rows = m.mqa.rowBuffers
+        let dim = Self.cfg.hiddenSize
+        let tokens = TS.bufI32(prompt.map(Int32.init))
+        let hidden = TS.buf(TS.randn(prompt.count * dim, seed: 62))
+        for count in [1, prompt.count] {
+            func feed(cacheOnly: Bool) throws -> [Data] {
+                let s = try engine.makeSession()
+                try engine.encodeMTP(s, tokens: tokens, hidden: hidden, rows: count, cacheOnly: cacheOnly)
+                try s.end()
+                return rows.map { Data(bytes: $0.buffer.contents(), count: count * $0.rowBytes) }
+            }
+            // The long case crosses the synthetic MTP indexer's top-k threshold.
+            let expected = try feed(cacheOnly: false)
+            for row in rows { memset(row.buffer.contents(), 0xff, count * row.rowBytes) }
+            memset(engine.scratch.mtpPrev.contents(), 0, dim * 4)
+            XCTAssertEqual(try feed(cacheOnly: true), expected)
+            XCTAssertEqual(TS.read(BufferRef(engine.scratch.mtpPrev), dim), [Float](repeating: 0, count: dim))
+        }
+    }
+
+    func testReturnToMTPAfterPromptLookup() throws {
+        let engine = try makeEngine()
+        let expected = try serial(engine, n: 32)
+        // The first two rounds copy seven correct drafts each, then MTP takes over.
+        engine.testDraftProvider = { generated, limit in
+            generated <= 9 ? Array(expected.dropFirst(generated).prefix(min(limit, 7))) : []
+        }
+        let (tokens, t) = try run(engine, GenerationOptions(maxTokens: 32))
+        XCTAssertEqual(t.pldRounds, 2)
+        XCTAssertGreaterThan(t.mtpRounds, 0)
+        XCTAssertEqual(tokens, expected)
     }
 
     func testAdaptiveMTPEarlyStopMatchesSerial() throws {

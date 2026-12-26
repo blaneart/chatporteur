@@ -73,13 +73,13 @@ public struct GenerationOptions: Sendable {
     /// Shortcut-MoE async GPU+NVMe overlap: hoist router + start cold `pread`s before GDP/MQA attention & shared experts.
     /// 100% zero-loss (bit-exact with serial execution).
     public var asyncExpertOverlap: Bool = true
-    /// Optional override of MTP draft chain depth (e.g. 4..6; nil = use checkpoint config `mtp.depth`, 100% exact greedy).
+    /// An explicit draft depth also disables automatic widening of the main tree branch.
     public var mtpDepthOverride: Int? = nil
     /// 2-branch Eagle-2 MTP tree speculation (`[x0, a1..a_m, b1..b_k]`): verifies MTP's #2 candidate branch alongside
     /// the main chain in the same M=8 AMX tile (100% zero-loss strict greedy!).
     public var treeMTP: Bool = false
-    /// Automatically promote large resident models (e.g. 95B Nano) to 1-CB fused 2-branch Eagle-2 tree MTP
-    /// (`2+1`, T=4, 100% bit-exact greedy) when `fastMoEKernel` & low adaptive thresholds are active.
+    /// Use a two-branch tree for greedy decoding on large resident models with fast kernels and low
+    /// confidence thresholds. Adaptive MTP can grow the main branch from two to four drafts.
     public var autoResidentTreeMTP: Bool = true
     /// Branch-B depth when `treeMTP == true` (`1` = free `b1` rescue with zero extra MTP calls; `2` = `[b1, b2]`).
     public var treeMTPBranchB: Int = 1
@@ -213,6 +213,21 @@ public struct GenerationOptions: Sendable {
         var o = GenerationOptions(maxTokens: maxTokens, reasoningEffort: reasoningEffort, useMTP: false)
         o.setOptimizations(false)
         return o
+    }
+}
+
+/// During predictable runs, verify more drafts per read of the target weights. Four main drafts,
+/// one alternate and the anchor fit in a single eight-row tile. No extra GPU synchronization.
+struct ResidentTreeDepth {
+    private var streak = 0
+
+    mutating func record(mainDrafts: Int, accepted: Int) {
+        // The alternate has just one token. A rescue, partial acceptance or non-tree round ends the streak.
+        streak = mainDrafts >= 2 && accepted == mainDrafts ? streak + 1 : 0
+    }
+
+    func canExtend(remaining: Int, contextRoom: Int) -> Bool {
+        streak >= 4 && remaining >= 4 && contextRoom >= 5
     }
 }
 
