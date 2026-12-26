@@ -48,6 +48,35 @@ struct CheckpointFile: Sendable {
     }
 }
 
+/// What can be downloaded: each model as the app recommends it, and Nano as Mistral published it.
+public enum Checkpoint: String, Sendable, CaseIterable {
+    case nano, flash, nanoOriginal
+
+    public var model: ChatModel { self == .flash ? .flash : .nano }
+
+    public var repository: URL {
+        self == .nanoOriginal ? URL(string: "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview")! : model.repository
+    }
+
+    var revision: String { self == .nanoOriginal ? "001e8a39c5a0559a4da5683056bcc5547f0a2a18" : model.revision }
+
+    var files: [CheckpointFile] { self == .nanoOriginal ? Self.originalFiles : model.files }
+
+    private static let originalFiles: [CheckpointFile] = {
+        func file(_ name: String, _ size: Int, _ sha256: String) -> CheckpointFile {
+            CheckpointFile(nanoOriginal.repository, revision: nanoOriginal.revision, name, size, sha256)
+        }
+        return ChatModel.tokenizer + [
+            file("LICENSE.md", 3010, "6fe2ba6703c7530629e338d7e6cbb5e31a3bce8140872798fd75f21f2f70d38b"),
+            file("consolidated.safetensors.index.json", 5169469, "9e0350894488e0523c593261ce9a952fb89ef2c8b086ad75cba7943c848bd36c"),
+            file("consolidated-00001-of-00004.safetensors", 19998636842, "f7a6ffbcbe96242076b318ede8d13e9e38564722a32408d8518a8120ba25ba3e"),
+            file("consolidated-00002-of-00004.safetensors", 19978548978, "6b7d762f3d42c0814af95b8072eeb80cf6fdf84bce5a11872cc76d8d7b5f156e"),
+            file("consolidated-00003-of-00004.safetensors", 19998712196, "c223213ae9037270e62d21d140c9df7dea0811c7f7cd5586b2cb1eeb59e3e1c5"),
+            file("consolidated-00004-of-00004.safetensors", 3314684526, "259048d286b6ba23b26c9664336be73976a7d9f296ac975420152c9a26b5bf54"),
+        ]
+    }()
+}
+
 extension ChatModel {
     public var repository: URL {
         URL(string: self == .nano
@@ -64,7 +93,7 @@ extension ChatModel {
     }
 
     // Flash supplies tekken.json. Both Swift checkpoints use this tokenizer.
-    private static let tokenizer = [
+    fileprivate static let tokenizer = [
         CheckpointFile(.nano, "tokenizer.json", 36285807, "c6663b64469743192f708dfd2e20b3b352027a553043fb8735574b81fe8a36b0"),
         CheckpointFile(.nano, "tokenizer_config.json", 180942, "3540f3962be98c86f7b48b2e45b0509edf534e10d11e417bb87b2258730c88cf"),
         CheckpointFile(.nano, "chat_template.jinja", 3789, "e7f66419f8075f348f368375c02e04c63b2e740fd8e58540e9c9a17459e207d5"),

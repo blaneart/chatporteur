@@ -108,6 +108,17 @@ room for the shared weights, the conversation and working memory, and gives the 
 the cache. If the budget is too small, it says so before loading anything. Smaller budgets
 mean more reading and slower replies.
 
+### Nano's original weights
+
+Mistral publishes Nano with 4-bit (MXFP4) experts and everything else in 16 bits, 59 GiB in
+four files. The app can [install that version](../swift/Sources/ChatporteurCore/IO/OriginalCheckpoint.swift)
+too. It takes the files apart one at a time: experts go into the same kind of pack as
+Flash's, and the other tensors only get new names or are joined. No weight is rounded.
+
+About 11 GiB stays in memory, and the 44.6 GiB of experts are streamed. There is one
+difference from Mistral's own runtime: it rounds some of the 16-bit weights to FP8 while it
+runs, and this engine doesn't.
+
 ### Flash Turbo
 
 Turbo is an experiment behind the CLI's `--flash-turbo`. For each token of the reply, it

@@ -35,7 +35,7 @@ You'll need an Apple Silicon Mac with macOS 15 or newer. I've only tested the
 models with 48 GB of memory.
 
 1. Download the app from [Releases](https://github.com/blaneart/chatporteur/releases),
-   or [build it yourself](#build-from-source). This page describes 0.3.0, so build
+   or [build it yourself](#build-from-source). This page describes 0.4.0, so build
    from source if the newest release is older.
 2. Drag **Chatporteur** to **Applications** and open it.
 3. Follow the welcome screen. It downloads a model, loads it and starts a chat.
@@ -53,6 +53,7 @@ says more.
 | Model | Free disk you need | Size once installed |
 | --- | ---: | ---: |
 | Nano 95B | 40 GiB | 36.1 GiB |
+| Nano 95B, original weights | 80 GiB | 58.8 GiB |
 | Flash 422B | 110 GiB | 99.4 GiB |
 
 You can pause a download and pick it up later, even after a restart. To get another
@@ -67,6 +68,13 @@ read images too: just drop one into the chat.
 Got less memory? The app streams Nano from the SSD instead. Click **Pack Experts**
 in the inspector before you load it, and allow 67 GiB of disk in total. I haven't
 confirmed this on a 16–36 GB Mac yet.
+
+**Want Mistral's original weights?** Turn on **Original weights** on Nano's card before you
+download. You get the published 4-bit experts instead of the 2-bit ones, and everything else
+in 16 bits. They don't fit in 48 GB, so the app reads experts from the SSD. Replies are about four times
+slower, and a 2,000-token prompt takes almost two minutes to read.
+[See the numbers](docs/BENCHMARKS.md#nanos-original-weights). Both versions can be installed
+side by side.
 
 ### Chat with Flash
 

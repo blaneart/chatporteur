@@ -2954,6 +2954,78 @@ MF_LM_S1_MULTI(lm_head_stage1_q8r4_m4, lm_s1_multi_q8_r4, 4)
 MF_LM_S1_MULTI(lm_head_stage1_q8r4_m6, lm_s1_multi_q8_r4, 6)
 MF_LM_S1_MULTI(lm_head_stage1_q8r4_m8, lm_s1_multi_q8_r4, 8)
 
+// ---- BF16 stage 1 (M = 1..4), for the output head of Mistral's original weights. Laid out like `lm_s1_multi_q8_r4`:
+//      128 threads / TG; each pass covers 16 rows.
+template <uint M>
+inline void lm_s1_multi_bf16(device const float* x, device const bfloat* weight, device float* part_max,
+                             device int* part_idx, device float* part_sum, constant LMHeadParams& p, uint tid, uint tg_id,
+                             threadgroup float* tg_max, threadgroup uint* tg_idx, threadgroup float* tg_sum) {
+    const uint sg = tid >> 5;
+    const uint lane = tid & 31u;
+    const bool prob = p.compute_prob != 0u;
+    const uint vocab = p.vocab;
+    const uint n_pk = p.in_dim / 8u;
+    const uint xs4 = p.in_dim / 4u;
+    const device bfloat4* w4 = (const device bfloat4*)weight;
+    const device float4* x4 = (const device float4*)x;
+    float best_v[M];
+    uint best_i[M];
+    float best_s[M];
+    for (uint m = 0; m < M; ++m) { best_v[m] = -INFINITY; best_i[m] = MF_AM_NONE; best_s[m] = 0.0f; }
+    const uint tg_row0 = tg_id * (p.passes * 16u);
+    for (uint pass = 0; pass < p.passes; ++pass) {
+        const uint base = tg_row0 + (pass * 4u + sg) * 4u;
+        if (base >= vocab) break;
+        float acc[M][4];
+        for (uint m = 0; m < M; ++m) for (uint r = 0; r < 4u; ++r) acc[m][r] = 0.0f;
+        for (uint pk = lane; pk < n_pk; pk += 32u) {
+            float4 a0[M], a1[M];
+            for (uint m = 0; m < M; ++m) {
+                a0[m] = x4[m * xs4 + pk * 2u];
+                a1[m] = x4[m * xs4 + pk * 2u + 1u];
+            }
+            for (uint r = 0; r < 4u; ++r) {
+                const uint woff = min(base + r, vocab - 1u) * xs4 + pk * 2u;
+                const float4 w0 = float4(w4[woff]);
+                const float4 w1 = float4(w4[woff + 1u]);
+                for (uint m = 0; m < M; ++m) {
+                    const float4 d = fma(a1[m], w1, a0[m] * w0);
+                    acc[m][r] += (d.x + d.y) + (d.z + d.w);
+                }
+            }
+        }
+        for (uint m = 0; m < M; ++m) {
+            for (uint r = 0; r < 4u; ++r) {
+                const float v = simd_sum(acc[m][r]);
+                if (lane == 0u && base + r < vocab) mf_am_push(best_v[m], best_i[m], best_s[m], v, base + r, prob);
+            }
+        }
+    }
+    mf_lm_s1_multi_epilogue<M>(best_v, best_i, best_s, tid, tg_id, p.n_tg, prob, part_max, part_idx, part_sum,
+                               tg_max, tg_idx, tg_sum);
+}
+
+#define MF_LM_S1_BF16(NAME, M)                                                                   \
+    kernel void NAME(device const float* x [[buffer(0)]],                                        \
+                     device const bfloat* weight [[buffer(1)]],                                  \
+                     device float* part_max [[buffer(2)]],                                       \
+                     device int* part_idx [[buffer(3)]],                                         \
+                     device float* part_sum [[buffer(4)]],                                       \
+                     constant LMHeadParams& p [[buffer(5)]],                                     \
+                     uint tid [[thread_index_in_threadgroup]],                                   \
+                     uint tg_id [[threadgroup_position_in_grid]]) {                              \
+        threadgroup float tg_max[4 * M];                                                         \
+        threadgroup uint tg_idx[4 * M];                                                          \
+        threadgroup float tg_sum[4 * M];                                                         \
+        lm_s1_multi_bf16<M>(x, weight, part_max, part_idx, part_sum, p, tid, tg_id,              \
+                            tg_max, tg_idx, tg_sum);                                             \
+    }
+
+MF_LM_S1_BF16(lm_head_stage1_bf16, 1)
+MF_LM_S1_BF16(lm_head_stage1_bf16_m2, 2)
+MF_LM_S1_BF16(lm_head_stage1_bf16_m3, 3)
+MF_LM_S1_BF16(lm_head_stage1_bf16_m4, 4)
+
 // ---- fast multi-row (M = 2..8) q4 stage 1: 4 vocab rows per SIMD group per pass (16 rows/pass),
 //      weights outer + fast nibble dot `mf_dot4_fast` -> 2x faster than `lm_s1_multi_q4` at M=4 and supports M=5..8.
 template <uint M>

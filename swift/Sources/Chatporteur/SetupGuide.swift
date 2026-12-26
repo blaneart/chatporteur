@@ -51,7 +51,7 @@ struct SetupGuide: View {
         case .downloading(let model):
             if let progress = state.downloads.progress {
                 ProgressView(value: progress.fraction)
-                Text("\(model.label): \(Int(progress.fraction * 100))% of \(model.downloadGiB) GiB. You can keep using your Mac.")
+                Text("\(model.label): \(Int(progress.fraction * 100))% of \(state.downloads.checkpoint(for: model).downloadGiB) GiB. You can keep using your Mac.")
                     .monospacedDigit()
             } else {
                 Text("Starting the \(model.label) download…")

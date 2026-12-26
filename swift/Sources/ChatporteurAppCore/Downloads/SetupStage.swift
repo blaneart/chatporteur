@@ -29,7 +29,13 @@ extension AppState {
 }
 
 extension ChatModel {
-    /// Everything the app fetches for this model.
+    public var downloadGiB: Int { recommended.downloadGiB }
+    public var downloadTime: String { recommended.downloadTime }
+    private var recommended: Checkpoint { self == .nano ? .nano : .flash }
+}
+
+extension Checkpoint {
+    /// Everything the app fetches for it.
     var downloadBytes: Int { files.reduce(0) { $0 + $1.size } }
 
     public var downloadGiB: Int { Int((Double(downloadBytes) / Double(1 << 30)).rounded()) }

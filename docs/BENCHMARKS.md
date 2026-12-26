@@ -350,6 +350,28 @@ The [texts](../benchmarks/compare_texts.jsonl) and the
 [script that builds them](../benchmarks/compare_texts.py) are in the repository. The 4-bit Nano
 comes from [another script](https://github.com/blaneart/chatporteur/blob/dev/scripts/pack_native_nano.py) in the archive.
 
+### Nano's original weights
+
+The app can also [install Nano as Mistral published it](DESIGN.md#nanos-original-weights). I
+ran it on 26 December 2026 on the same 48 GB M4 Pro, with a 32 GiB budget. The first two rows are the median of
+three runs of the speed prompt above, 128 tokens each. The last row is a single run.
+
+| | Original | 2-bit |
+| --- | ---: | ---: |
+| One token at a time | 11.6 tokens/s | 38.1 tokens/s |
+| With speculative decoding | 13.3 tokens/s | 52.9 tokens/s |
+| Reading a 1,986-token prompt | 18 tokens/s (112 s) | not measured here |
+
+About 137 of the 512 experts in each layer stay in memory. Prompts are slow because the
+engine reads them only 8 tokens at a time with these experts, so it fetched 323 GB from the
+SSD for that one.
+
+I also compared its predictions with those of the older 4-bit Nano, which has the same
+experts and 8-bit weights around them. Over seven chat documents and 2,544 tokens, the mean KL
+is 0.0022 nats and 98.7% of the top tokens are the same. For the 2-bit Nano, the same documents
+give 0.258 nats and 83.3%. That shows the files are converted correctly. It says nothing about
+how much better the answers are.
+
 ## Share your results
 
 Got a different Mac? [Open an issue](https://github.com/blaneart/chatporteur/issues/new) with

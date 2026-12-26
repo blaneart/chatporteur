@@ -66,10 +66,12 @@ private struct ModelDownloadCard: View {
     /// Read when the window opens and when a download starts or stops.
     @State private var free: Int?
     private var downloads: ModelDownloads { state.downloads }
-    private var needed: Int { model.requiredGiB(systemMemoryGiB: state.systemMemoryGiB) }
+    private var checkpoint: Checkpoint { downloads.checkpoint(for: model) }
+    private var needed: Int { checkpoint.requiredGiB(systemMemoryGiB: state.systemMemoryGiB) }
 
     private var summary: String {
-        switch model {
+        switch checkpoint {
+        case .nanoOriginal: "Nano as Mistral published it: 4-bit experts, everything else in 16 bits. It reads experts from the SSD, so replies are about four times slower, and a long message can take minutes to read."
         case .nano: "The one to start with. Good for everyday questions, writing, code and images."
         case .flash: "Much larger and much slower. It reads parts of itself from the SSD while it answers."
         }
@@ -81,21 +83,26 @@ private struct ModelDownloadCard: View {
                 TabbyView(model: model, placement: .avatar)
                 Text("\(model.name) · \(model.parameters)").font(.headline)
                 Spacer()
-                Text(model == .nano ? "Recommended" : "Experimental")
+                Text(checkpoint == .nano ? "Recommended" : "Experimental")
                     .font(.caption.weight(.medium)).foregroundStyle(Theme.accentText)
                     .padding(.horizontal, 8).padding(.vertical, 4)
                     .background(Theme.selection, in: Capsule())
             }
             Text(summary).fixedSize(horizontal: false, vertical: true)
+            if model == .nano {
+                Toggle("Original weights", isOn: Binding { downloads.offersOriginalNano } set: { downloads.offerOriginalNano($0) })
+                    .toggleStyle(.switch).controlSize(.small)
+                    .disabled(downloads.active == .nano)
+            }
             if downloads.installed[model] == nil {
-                Text("\(model.downloadGiB) GiB to download, \(model.downloadTime)\nNeeds \(needed) GiB free\(free.map { ". This Mac has \($0) GiB" } ?? "").")
+                Text("\(checkpoint.downloadGiB) GiB to download, \(checkpoint.downloadTime)\nNeeds \(needed) GiB free\(free.map { ". This Mac has \($0) GiB" } ?? "").")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 if let free, free < needed, downloads.active != model, !downloads.resumable.contains(model) {
                     Label("Free \(needed - free) more GiB before you download \(model.label).", systemImage: "externaldrive.badge.exclamationmark")
                         .font(.callout).foregroundStyle(.orange)
                 }
             } else {
-                Text("\(model.installedGiB) GiB on disk").font(.callout).foregroundStyle(.secondary)
+                Text("\(checkpoint.installedGiB) GiB on disk").font(.callout).foregroundStyle(.secondary)
             }
             if let guidance = state.memoryGuidance(for: model) {
                 Label(guidance.message, systemImage: guidance.isWarning ? "exclamationmark.triangle" : "info.circle")
@@ -112,8 +119,8 @@ private struct ModelDownloadCard: View {
                 DownloadStatus(status: status)
             }
             HStack {
-                Link("Hugging Face ↗", destination: model.repository)
-                Link("License ↗", destination: model.repository.appending(path: "blob/main/LICENSE.md"))
+                Link("Hugging Face ↗", destination: checkpoint.repository)
+                Link("License ↗", destination: checkpoint.repository.appending(path: "blob/main/LICENSE.md"))
                 Spacer()
                 actions
             }
@@ -148,7 +155,7 @@ private struct ModelDownloadCard: View {
             if partial {
                 Button("Discard…") { confirmDiscard = true }
             }
-            Button(partial ? "Resume" : (model == .nano ? "Download" : "Download & Prepare")) {
+            Button(partial ? "Resume" : (checkpoint == .nano ? "Download" : "Download & Prepare")) {
                 downloads.start(model)
             }
             .buttonStyle(.borderedProminent)

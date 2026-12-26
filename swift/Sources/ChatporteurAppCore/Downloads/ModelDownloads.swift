@@ -17,16 +17,40 @@ public final class ModelDownloads {
 
     init(root: URL = AppStoragePaths.root.appendingPathComponent("Models")) {
         self.root = root
+        let original = CheckpointInstaller(.nanoOriginal, root: root), usual = CheckpointInstaller(.nano, root: root)
+        let exists = { FileManager.default.fileExists(atPath: $0) }
+        offersOriginalNano = (exists(original.destination.path) || original.hasPartial) && !exists(usual.destination.path) && !usual.hasPartial
         refresh()
     }
 
-    private func installer(_ model: ChatModel) -> CheckpointInstaller {
-        CheckpointInstaller(model: model, root: root)
+    /// Whether Nano means Mistral's own weights here, or the smaller 2-bit ones. Both can be installed side by side.
+    public private(set) var offersOriginalNano: Bool
+
+    public func offerOriginalNano(_ original: Bool) {
+        guard active != .nano, original != offersOriginalNano else { return }
+        offersOriginalNano = original
+        errors[.nano] = nil
+        refresh()
     }
 
-    func isManagedFolder(_ path: String, for model: ChatModel) -> Bool {
-        !path.isEmpty && URL(fileURLWithPath: path).standardizedFileURL.path == installer(model).destination.standardizedFileURL.path
+    public func checkpoint(for model: ChatModel) -> Checkpoint {
+        model == .flash ? .flash : offersOriginalNano ? .nanoOriginal : .nano
     }
+
+    private func installer(_ model: ChatModel) -> CheckpointInstaller {
+        CheckpointInstaller(checkpoint(for: model), root: root)
+    }
+
+    /// The checkpoint this app keeps in the folder at `path`, installed or not.
+    func managedCheckpoint(at path: String) -> Checkpoint? {
+        guard !path.isEmpty else { return nil }
+        let folder = URL(fileURLWithPath: path).standardizedFileURL.path
+        return Checkpoint.allCases.first { CheckpointInstaller($0, root: root).destination.standardizedFileURL.path == folder }
+    }
+
+    func isManagedFolder(_ path: String, for model: ChatModel) -> Bool { managedCheckpoint(at: path)?.model == model }
+
+    func isInstalled(_ checkpoint: Checkpoint) -> Bool { CheckpointInstaller(checkpoint, root: root).installed }
 
     /// Views use these snapshots so progress updates never reparse checkpoint indexes or manifests.
     public private(set) var installed: [ChatModel: URL] = [:]
@@ -68,7 +92,7 @@ public final class ModelDownloads {
                 progress = nil
             }
             do {
-                try await item.install(files: model.files) { update in
+                try await item.install(files: item.checkpoint.files) { update in
                     Task { @MainActor in
                         guard self.active == model else { return }
                         self.progress = update

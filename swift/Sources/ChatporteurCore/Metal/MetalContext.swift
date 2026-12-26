@@ -1491,6 +1491,19 @@ public struct KernelEncoder {
         return nTg
     }
 
+    /// Stage 1 for a BF16 head, M in 1...4. Returns the partial count.
+    public func lmHeadStage1BF16(x: BufferRef, weight: BufferRef, partMax: BufferRef, partIdx: BufferRef, partSum: BufferRef,
+                                 rows m: Int, inDim: Int, vocab: Int, passes: Int, computeProb: Bool) throws -> Int {
+        guard (1...4).contains(m), inDim % 8 == 0 else { throw MetalError.unsupported("BF16 lm_head M=\(m) inDim=\(inDim)") }
+        let nTg = (vocab + 16 * passes - 1) / (16 * passes)
+        try use("lm_head_stage1_bf16\(Self.mSuffix(m))")
+        set(x, 0); set(weight, 1); set(partMax, 2); set(partIdx, 3); set(partSum, 4)
+        setParams(LMHeadParams(inDim: Self.u(inDim), vocab: Self.u(vocab), passes: Self.u(passes),
+                               computeProb: computeProb ? 1 : 0, nTg: Self.u(nTg)), 5)
+        groups(nTg, threads: 128)
+        return nTg
+    }
+
     /// Exact 4-bit or 8-bit rescoring emitting top-2 distinct candidates per TG (for 2-branch tree MTP). Returns partial count (`2 * nTg`).
     @discardableResult
     public func lmHeadRescoreTop2(bits: Int, x: BufferRef, weight: BufferRef, scales: BufferRef, biases: BufferRef,

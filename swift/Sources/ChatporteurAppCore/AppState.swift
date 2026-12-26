@@ -665,6 +665,7 @@ public final class AppState {
         self.defaults = defaults
         self.makeBackend = backendFactory
         restoreSettings()
+        if self.downloads.managedCheckpoint(at: modelPath) == .nanoOriginal { self.downloads.offerOriginalNano(true) }
         self.flashVision.folder = { [weak self] in self?.flashFolder }
         self.downloads.onInstalled = { [weak self] _ in
             self?.adoptDownloadedModel()
@@ -1724,6 +1725,15 @@ public final class AppState {
     /// Hardware memory guidance shown before downloading or loading a model (`nil` when no caveat applies).
     public func memoryGuidance(for model: ChatModel) -> (message: String, isWarning: Bool)? {
         let totalGB = Int(systemMemoryGiB.rounded())
+        if downloads.checkpoint(for: model) == .nanoOriginal {
+            guard !nanoFitsResident else { return nil }
+            return (
+                message: systemMemoryGiB < 36
+                    ? "This Mac has \(totalGB) GB of memory, too little for the original weights. Turn them off to get the 2-bit version."
+                    : "On a \(totalGB) GB Mac only a few of the original experts fit in memory, so replies will be very slow.",
+                isWarning: true
+            )
+        }
         switch model {
         case .nano:
             guard !nanoFitsResident else { return nil }
@@ -1752,14 +1762,17 @@ public final class AppState {
         guard canSwitchModels, let url = downloads.installedURL(model) else { return }
         selectModel(model)
         // Settings the user changed since the folder was set are kept, unless this Mac can't load the model that way.
-        if modelPath != url.path || (needsStreaming(model) && !useNVMeStreaming) { useDownloadedFolder(url) }
+        if modelPath != url.path || (needsStreaming(url) && !useNVMeStreaming) { useDownloadedFolder(url) }
         downloads.isPresented = false
         isInspectorVisible = true
         // Without packed experts, Nano on a small Mac waits for Pack Experts in the inspector.
         if model == .flash || nanoFitsResident || nvmeStreamingReady { load() }
     }
 
-    private func needsStreaming(_ model: ChatModel) -> Bool { model == .flash || !nanoFitsResident }
+    /// Whether the selected model, downloaded to `folder`, has to read experts from the SSD on this Mac.
+    private func needsStreaming(_ folder: URL) -> Bool {
+        selectedModel == .flash || !nanoFitsResident || downloads.managedCheckpoint(at: folder.path) == .nanoOriginal
+    }
 
     /// Use the downloaded copy of the selected model when no folder is set, so that its memory settings can be changed
     /// before the first load. Loads nothing.
@@ -1774,10 +1787,10 @@ public final class AppState {
     private func useDownloadedFolder(_ url: URL) {
         modelPath = url.path
         packedExpertsPath = ""
-        useNVMeStreaming = needsStreaming(selectedModel)
+        useNVMeStreaming = needsStreaming(url)
         guard useNVMeStreaming else { return }
         if selectedModel == .nano { nvmePackScope = .all }
-        ramBudgetGB = streamingBudgetGB(upTo: selectedModel == .nano ? 24 : 32)
+        ramBudgetGB = streamingBudgetGB(upTo: downloads.managedCheckpoint(at: url.path) == .nano ? 24 : 32)
     }
 
     private func streamingBudgetGB(upTo limit: Double) -> Double { max(10, min(limit, gpuSafeBudgetGiB)) }
@@ -1939,7 +1952,7 @@ public final class AppState {
     /// Saved download paths must pass the same checks as the download window. A hand-picked
     /// checkpoint can have a different layout, including weights without an index.
     private func hasCheckpoint(for model: ChatModel, at path: String) -> Bool {
-        if downloads.isManagedFolder(path, for: model) { return downloads.installedURL(model) != nil }
+        if let managed = downloads.managedCheckpoint(at: path), managed.model == model { return downloads.isInstalled(managed) }
         return Self.hasCheckpoint(at: path)
     }
 
@@ -2409,8 +2422,8 @@ public final class AppState {
             packState = .failed("The selected model folder is missing. Select a valid checkpoint before packing.")
             return nil
         }
-        guard selectedModel != .flash else {
-            packState = .failed("Flash stores its only copy of the experts in the prepared model folder.")
+        guard selectedModel != .flash, !PackedExperts.isOnlyCopyOfExperts(inModel: model) else {
+            packState = .failed("\(selectedModel.label) stores its only copy of the experts in the prepared model folder.")
             return nil
         }
         let flag = PackCancelFlag()

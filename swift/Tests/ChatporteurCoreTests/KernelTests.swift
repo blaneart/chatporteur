@@ -9,7 +9,7 @@ final class KernelTests: XCTestCase {
 
     func testLibraryCompilesAllKernels() throws {
         let names = ctx.functionNames.filter { !$0.hasPrefix("fp8_") }   // FP8CacheShaders.metal: see FP8CacheTests
-        XCTAssertEqual(names.count, 210, "kernel count in MistralShaders.metal (72 original + 26 decode fast-path + 7 Metal 3 prefill/MXFP4 + 6 oQh2 + 59 fast/AMX/shortlist/block-router/tree + 9 Pixtral vision (attention in 4 head sizes) + 3 exact FP32 AMX kernels + 12 certified lm_head kernels + 3 long-ctx top-K/split-K MQA + 4 Nano AMX Q8/affine2 & FP16 moeH + 1 8-bit top2 tree rescore + 1 small-T coalesced indexer + 2 BF16 LoRA kernels + 5 expert tiles)")
+        XCTAssertEqual(names.count, 214, "kernel count in MistralShaders.metal (4 BF16 lm_head + 72 original + 26 decode fast-path + 7 Metal 3 prefill/MXFP4 + 6 oQh2 + 59 fast/AMX/shortlist/block-router/tree + 9 Pixtral vision (attention in 4 head sizes) + 3 exact FP32 AMX kernels + 12 certified lm_head kernels + 3 long-ctx top-K/split-K MQA + 4 Nano AMX Q8/affine2 & FP16 moeH + 1 8-bit top2 tree rescore + 1 small-T coalesced indexer + 2 BF16 LoRA kernels + 5 expert tiles)")
         for n in names { XCTAssertNoThrow(try ctx.pipeline(n), n) }
     }
 
@@ -298,6 +298,30 @@ final class KernelTests: XCTestCase {
                     // ties within fp tolerance: accept any index whose logit equals the max to 1e-4
                     XCTAssertTrue(Int(gi[r]) == arg || abs(logits[Int(gi[r])] - mx) < 1e-4, "q\(bits) M=\(M) row \(r): \(gi[r]) vs \(arg)")
                     XCTAssertEqual(gp[r], Float(1 / z), accuracy: 2e-3 * Float(1 / z) + 1e-6, "q\(bits) prob")
+                }
+            }
+        }
+    }
+
+    /// Mistral's original weights have a BF16 head.
+    func testBF16LMHeadArgmaxAndProb() throws {
+        for (V, D) in [(3001, 256), (512, 96), (17, 8)] {
+            let stored = TS.randn(V * D, amp: 0.3, seed: 90).map(BF16.fromFloat), w = stored.map(BF16.toFloat)
+            for M in 1...4 {
+                let x = TS.randn(M * D, seed: UInt64(91 + M)), parts = M * (V / 64 + 1)
+                let pm = TS.zeros(parts), pi = TS.zeros(parts), ps = TS.zeros(parts), oi = TS.zeros(M), op = TS.zeros(M)
+                try ctx.run { e in
+                    let n = try e.lmHeadStage1BF16(x: TS.buf(x), weight: TS.bufU16(stored), partMax: pm, partIdx: pi, partSum: ps,
+                                                   rows: M, inDim: D, vocab: V, passes: 4, computeProb: true)
+                    XCTAssertLessThanOrEqual(n * M, parts)
+                    try e.lmHeadStage2(partMax: pm, partIdx: pi, partSum: ps, outIdx: oi, outProb: op, rows: M, nParts: n, computeProb: true)
+                }
+                let gi = TS.readI32(oi, M), gp = TS.read(op, M)
+                for r in 0..<M {
+                    let logits = TS.matvec(w, rows: V, cols: D, Array(x[(r * D)..<((r + 1) * D)])), mx = logits.max()!
+                    let z = logits.reduce(0) { $0 + Double(expf($1 - mx)) }
+                    XCTAssertLessThan(abs(logits[Int(gi[r])] - mx), 1e-4, "\(V)x\(D) M=\(M) row \(r)")
+                    XCTAssertEqual(gp[r], Float(1 / z), accuracy: 2e-3 * Float(1 / z) + 1e-6)
                 }
             }
         }

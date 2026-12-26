@@ -580,6 +580,175 @@ final class ModelDownloadTests: XCTestCase {
         XCTAssertFalse(installer.hasPartial)
     }
 
+    // MARK: Nano's original weights
+
+    nonisolated private static func finishStub(_ folder: URL) throws {
+        for name in ["config.json", "tokenizer.json", "model.safetensors"] {
+            try Data("{}".utf8).write(to: folder.appendingPathComponent(name))
+        }
+        try Data(#"{"weight_map":{"a":"model.safetensors"}}"#.utf8).write(to: folder.appendingPathComponent("model.safetensors.index.json"))
+    }
+
+    /// Mistral's files are taken apart one by one, and none is kept.
+    func testInstallOriginalNanoFromPartialFiles() async throws {
+        let item = CheckpointInstaller(.nanoOriginal, root: root)
+        try FileManager.default.createDirectory(at: item.stage.appendingPathComponent("payload"), withIntermediateDirectories: true)
+        let shards: [[SafetensorsWriter.Entry]] = [
+            [.init(name: "layers.0.attention_norm.weight", dtype: .bf16, shape: [4], data: Data(repeating: 1, count: 8)),
+             .init(name: "layers.0.experts.0.w1.weight", dtype: .u8, shape: [32, 16], data: Data(repeating: 2, count: 512)),
+             .init(name: "layers.0.experts.0.w1.weight_scale", dtype: .u8, shape: [32, 1], data: Data(repeating: 3, count: 32))],
+            [.init(name: "layers.0.experts.0.w2.weight", dtype: .u8, shape: [32, 16], data: Data(repeating: 4, count: 512)),
+             .init(name: "layers.0.experts.0.w2.weight_scale", dtype: .u8, shape: [32, 1], data: Data(repeating: 5, count: 32)),
+             .init(name: "norm.weight", dtype: .bf16, shape: [4], data: Data(repeating: 6, count: 8))],
+        ]
+        var map: [String: String] = [:], files: [CheckpointFile] = []
+        func add(_ name: String, in folder: URL, _ write: (URL) throws -> Void) throws {
+            let part = folder.appendingPathComponent(name + ".part")
+            try write(part)
+            files.append(.init(item.checkpoint.repository, revision: "r", name, part.byteCount, try CheckpointTransfer.digest(part)))
+        }
+        for (i, shard) in shards.enumerated() { for e in shard { map[e.name] = "consolidated-\(i).safetensors" } }
+        try add("consolidated.safetensors.index.json", in: item.stage) {
+            try JSONSerialization.data(withJSONObject: ["weight_map": map]).write(to: $0)
+        }
+        for (i, shard) in shards.enumerated() {
+            try add("consolidated-\(i).safetensors", in: item.stage) { try SafetensorsWriter.write(shard, to: $0.path) }
+        }
+        nonisolated(unsafe) var failing = true
+        func install() async throws {
+            try await item.install(files: files, expectedLayers: 1, availableBytes: 80 << 30, finishOriginal: { index, rest, folder in
+                XCTAssertEqual(index.lastPathComponent, "consolidated.safetensors.index.json")
+                XCTAssertEqual(try rest.map { try SafetensorsReader(path: $0.path).tensorNames }, [["layers.0.attention_norm.weight"], ["norm.weight"]])
+                for i in 0..<2 {
+                    XCTAssertFalse(FileManager.default.fileExists(atPath: item.stage.appendingPathComponent("consolidated-\(i).safetensors").path))
+                }
+                try Self.finishStub(folder)
+                guard !failing else { throw InstallError("stopped") }
+                let packed = folder.appendingPathComponent("packed_experts"), file = packed.appendingPathComponent("layer_00.bin")
+                XCTAssertEqual(try Data(contentsOf: file).prefix(1088),
+                               Data(repeating: 2, count: 512) + Data(repeating: 3, count: 32) + Data(repeating: 4, count: 512) + Data(repeating: 5, count: 32))
+                let layer = PackedLayer(layerIdx: 0, file: "layer_00.bin", numExperts: 1, recordBytes: 4096, payloadBytes: 1088, mode: "mxfp4",
+                                        bits: 4, groupSize: 32, inputDims: 32, hiddenDims: 32, segments: [])
+                try PackedManifest(layers: [0: layer]).save(directory: packed.path)
+            }) { _ in }
+        }
+        // Stopped at the very end: the second attempt has nothing left to download.
+        do { try await install(); XCTFail("ignored the error") } catch {}
+        XCTAssertTrue(item.hasPartial)
+        failing = false
+        try await install()
+        XCTAssertFalse(item.hasPartial)
+        XCTAssertNoThrow(try item.validate(item.destination, expectedLayers: 1))
+        XCTAssertFalse(item.installed, "28 layers are expected")
+        XCTAssertThrowsError(try item.checkSpace(available: 79 << 30))
+    }
+
+    /// Downloads and installs the real 59 GiB into the folder `CHATPORTEUR_ORIGINAL_NANO`. Running it again resumes.
+    func testRealOriginalNano() async throws {
+        guard let folder = ProcessInfo.processInfo.environment["CHATPORTEUR_ORIGINAL_NANO"] else {
+            throw XCTSkip("CHATPORTEUR_ORIGINAL_NANO is not set")
+        }
+        let item = CheckpointInstaller(.nanoOriginal, root: URL(fileURLWithPath: folder))
+        nonisolated(unsafe) var last = ""
+        try await item.install(files: item.checkpoint.files) { p in
+            let line = "\(p.message) \(p.received >> 30)/\(p.total >> 30) GiB"
+            if line != last { last = line; print(Date(), line); fflush(stdout) }
+        }
+        XCTAssertTrue(item.installed)
+        XCTAssertFalse(item.hasPartial)
+    }
+
+    private func installOriginalStub() throws -> URL {
+        let folder = CheckpointInstaller(.nanoOriginal, root: root).destination, packed = folder.appendingPathComponent("packed_experts")
+        try FileManager.default.createDirectory(at: packed, withIntermediateDirectories: true)
+        try Self.finishStub(folder)
+        var layers = [Int: PackedLayer]()
+        for i in 0..<28 {
+            let layer = PackedLayer(layerIdx: i, file: "layer_\(i).bin", numExperts: 1, recordBytes: 4096, payloadBytes: 4096, mode: "mxfp4",
+                                    bits: 4, groupSize: 32, inputDims: 64, hiddenDims: 64, segments: [])
+            try Data(count: layer.fileBytes).write(to: packed.appendingPathComponent(layer.file))
+            layers[i] = layer
+        }
+        try PackedManifest(layers: layers).save(directory: packed.path)
+        return folder
+    }
+
+    func testTheToggleChoosesWhichNanoIsOfferedAndLoaded() async throws {
+        let suite = UUID().uuidString
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let usual = try installStub(.nano), original = try installOriginalStub()
+        let app = makeApp(suite)
+        defer { app.shutdown() }
+        let downloads = app.downloads
+        func load() async throws {
+            app.loadDownloadedModel(.nano)
+            for _ in 0..<100 where app.loadState.isLoading { try await Task.sleep(for: .milliseconds(5)) }
+            XCTAssertTrue(app.loadState.isReady)
+        }
+        XCTAssertFalse(downloads.offersOriginalNano)
+        XCTAssertEqual(downloads.installed[.nano]?.path, usual.path)
+        try await load()
+        XCTAssertFalse(app.useNVMeStreaming)
+
+        downloads.offerOriginalNano(true)
+        XCTAssertEqual(downloads.checkpoint(for: .nano), .nanoOriginal)
+        XCTAssertEqual(downloads.checkpoint(for: .flash), .flash)
+        XCTAssertEqual(downloads.installed[.nano]?.path, original.path)
+        XCTAssertEqual(app.modelPath, usual.path, "the toggle alone changes nothing that is loaded")
+        XCTAssertNil(app.memoryGuidance(for: .nano))
+        try await load()
+        XCTAssertEqual(app.modelPath, original.path)
+        XCTAssertTrue(app.useNVMeStreaming, "even on a Mac that keeps the 2-bit Nano in memory")
+        XCTAssertEqual(app.ramBudgetGB, 32)
+        XCTAssertEqual(app.loadedConfiguration?.packedExpertsPath, original.appendingPathComponent("packed_experts").path)
+
+        // The next launch goes on with the original weights, whatever the toggle says later.
+        app.loadsModelAtLaunch = true
+        let next = makeApp(suite)
+        defer { next.shutdown() }
+        XCTAssertTrue(next.downloads.offersOriginalNano)
+        next.downloads.offerOriginalNano(false)
+        next.loadLastUsedModel()
+        for _ in 0..<100 where next.loadState.isLoading { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(next.modelPath, original.path)
+        XCTAssertTrue(next.loadState.isReady)
+        next.loadDownloadedModel(.nano)
+        XCTAssertEqual(next.modelPath, usual.path)
+        XCTAssertFalse(next.useNVMeStreaming)
+    }
+
+    func testTheOriginalWeightsAreOfferedWhenOnlyTheyAreHere() throws {
+        XCTAssertFalse(ModelDownloads(root: root).offersOriginalNano)
+        let item = CheckpointInstaller(.nanoOriginal, root: root)
+        try FileManager.default.createDirectory(at: item.stage, withIntermediateDirectories: true)
+        let paused = ModelDownloads(root: root)
+        XCTAssertTrue(paused.offersOriginalNano)
+        XCTAssertEqual(paused.resumable, [.nano])
+        paused.discardPartial(.nano)
+        XCTAssertFalse(item.hasPartial)
+        _ = try installOriginalStub()
+        XCTAssertNotNil(ModelDownloads(root: root).installed[.nano])
+        _ = try installStub(.nano)
+        XCTAssertFalse(ModelDownloads(root: root).offersOriginalNano)
+
+        let suite = UUID().uuidString
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let small = makeApp(suite, memoryGiB: 24)
+        defer { small.shutdown() }
+        small.downloads.offerOriginalNano(true)
+        XCTAssertTrue(try XCTUnwrap(small.memoryGuidance(for: .nano)).message.contains("too little"))
+    }
+
+    func testTheOriginalCatalog() {
+        let c = Checkpoint.nanoOriginal
+        XCTAssertEqual(c.downloadGiB, 59)
+        XCTAssertEqual(c.files.filter { $0.name.hasSuffix(".safetensors") }.count, 4)
+        XCTAssertEqual(Set(c.files.map(\.name)).count, c.files.count)
+        XCTAssertTrue(c.files.allSatisfy { $0.sha256.count == 64 && $0.size > 0 })
+        XCTAssertTrue(c.files.filter { $0.name.hasPrefix("consolidated") }.allSatisfy { $0.url.path.contains(c.revision) })
+        XCTAssertEqual(Set(Checkpoint.allCases.map(\.folder)).count, 3)
+    }
+
     private func installStub(_ model: ChatModel) throws -> URL {
         let folder = CheckpointInstaller(model: model, root: root).destination
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

@@ -3245,10 +3245,20 @@ public final class MistralEngine: @unchecked Sendable {
     /// Fused 2-stage lm_head argmax (+ top-1 prob) for `rows` hidden rows -> `outIdx/outProb[outRow...]`.
     /// 8-bit heads run up to 8 rows per weight pass (wide verify blocks); per-row math is identical for every M.
     func encodeArgmax(_ s: GPUSession, x: BufferRef, rows: Int, outRow: Int = 0, computeProb: Bool = false) throws {
-        guard case .affine(let bits, let scl, let bia) = head.kind else {
-            throw MetalError.unsupported("fused argmax needs an affine-quantized lm_head")
-        }
         let D = config.hiddenSize
+        guard case .affine(let bits, let scl, let bia) = head.kind else {
+            for r in stride(from: 0, to: rows, by: 4) {
+                let m = min(4, rows - r)
+                let parts = try s.ke.lmHeadStage1BF16(x: x.advanced(byBytes: r * D * 4), weight: head.weight,
+                                                      partMax: ref(scratch.partMax), partIdx: ref(scratch.partIdx),
+                                                      partSum: ref(scratch.partSum), rows: m, inDim: D, vocab: config.vocabSize,
+                                                      passes: options.lmHeadPasses, computeProb: computeProb)
+                try s.ke.lmHeadStage2(partMax: ref(scratch.partMax), partIdx: ref(scratch.partIdx), partSum: ref(scratch.partSum),
+                                      outIdx: ref(scratch.outIdx, floats: outRow + r), outProb: ref(scratch.outProb, floats: outRow + r),
+                                      rows: m, nParts: parts, computeProb: computeProb)
+            }
+            return
+        }
         // fast multi-row kernels: 8-bit uses 4-rows/SG in chunks of <= 4; 4-bit uses 4-rows/SG in chunks of <= 8
         let fastQ8 = fastMoEKernel && bits == 8
         let fastQ4 = fastMoEKernel && bits == 4
