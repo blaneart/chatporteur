@@ -1,0 +1,27 @@
+docs/BENCHMARKS.md
+  s_3f7d0ce8ec6a10::t_3d133017831940 188-206
+docs/DESIGN.md
+  s_3f7d0ce8ec6a10::t_9f6e027bf8ee3e 58-67
+swift/Sources/ChatporteurCore/Model/Generation.swift
+  s_3f7d0ce8ec6a10::t_e00d086af4218f 76,81-82,219-233
+swift/Sources/ChatporteurCore/Model/MistralEngine.swift
+  s_3f7d0ce8ec6a10::t_c8bac3868b331e 2657,2684,2753,3356,3358,3374-3376,4223,4226,4330,4439-4440,4480,4508,4556-4557,4562-4564,5052-5053,5204-5206,5389
+swift/Tests/ChatporteurCoreTests/OptimizationTests.swift
+  s_3f7d0ce8ec6a10::t_bd0855b52c9003 398-415,454-489
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "100ab059cca95235ea4bcfa99d37212e49461226",
+  "prompts": {},
+  "sessions": {
+    "s_3f7d0ce8ec6a10": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2b1fd-d827-7681-b6e2-43517cec213c",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
