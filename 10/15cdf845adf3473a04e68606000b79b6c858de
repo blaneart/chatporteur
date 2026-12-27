@@ -1,0 +1,21 @@
+README.md
+  s_09d47c734e9df1::t_6cb4b1bcfc393e 38
+swift/Scripts/build_app.sh
+  s_09d47c734e9df1::t_7e533ed2318585 15
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1015cdf845adf3473a04e68606000b79b6c858de",
+  "prompts": {},
+  "sessions": {
+    "s_09d47c734e9df1": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "5762393d-761c-4d54-b80e-d0ada1fabb30",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
