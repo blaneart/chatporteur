@@ -995,6 +995,7 @@ func modeOptions(_ mode: String, _ args: [String], maxTokens: Int, effort: Reaso
         o.fastMoEKernel = !args.contains("--no-fast-moe")
         o.usePLD = !args.contains("--no-pld")
         o.adaptiveMTP = !args.contains("--no-adaptive-mtp")
+        o.confidenceMTP = args.contains("--confidence-mtp")
         o.lowLatencyScheduling = !args.contains("--no-low-latency")
         o.usePrefixCache = !args.contains("--no-prefix-cache")
         o.asyncExpertOverlap = !args.contains("--no-overlap")
@@ -1654,9 +1655,12 @@ usage: chatporteur-swift <command>
       optimizations (minus --no-* flags). Prints token parity of every mode vs the first.
       --turn2: two-turn chat benchmark (turn-2 TTFT with the HotSession prefix cache vs cold, + token parity).
   serve <model_dir> [--host 127.0.0.1] [--port 8766] [--packed-experts DIR] [--ram-budget GB] [--early-boost F]
-        [--flash-turbo] [--no-mtp] [--no-prefix-cache] [--disk-session-cache | --no-disk-session-cache]
+        [--flash-turbo] [--no-mtp] [--confidence-mtp] [--no-prefix-cache] [--no-branch-checkpoints] [--disk-session-cache | --no-disk-session-cache]
         [--disk-cache-gb GiB] [--max-context N] [--effort low|high|max]
         [--greedy] [--default-max-tokens N] [--session-slots 3]
+      --confidence-mtp: check 0 to 4 drafts, chosen from the draft layer's confidence. Greedy replies of models in memory.
+        About 12% faster on 12 short Nano prompts; not yet tested on long chats or with adapters. Also for generate.
+      --no-branch-checkpoints: don't save a checkpoint where two requests in a row stop sharing text.
       --max-context: 131072 by default, or 32768 when experts stream from SSD. The models support up to 1048576,
       as far as GPU memory allows.
       --fp32-cache (also for generate and quality): keep the context cache in FP32 instead of Mistral's FP8 format.

@@ -159,6 +159,134 @@ final class NVMeStreamingTests: XCTestCase {
 
     // MARK: Engine memory skip + exactness
 
+    private func nanoManifest(_ cfg: MistralModelConfig) -> PackedManifest {
+        let record = 3_342_336
+        let layers = cfg.layerSpecs.filter(\.isMoE).map(\.index)
+        return PackedManifest(layers: Dictionary(uniqueKeysWithValues: layers.map {
+            ($0, PackedLayer(layerIdx: $0, file: "layer.bin", numExperts: 512, recordBytes: record,
+                             payloadBytes: record, mode: "mxfp4", bits: 4, groupSize: 32, inputDims: 768,
+                             hiddenDims: 4096, segments: []))
+        }))
+    }
+
+    func testNanoMXFP4InlineSlotBudget() {
+        let cfg = MistralModelConfig()
+        let manifest = nanoManifest(cfg)
+        var cold = PackedExperts.defaultColdSlots(config: cfg, manifest: manifest)
+        XCTAssertEqual(cold, 80)
+        let plan = [3: 16, 4: 128, 5: 500]
+        var hot = plan
+        PackedExperts.retainInlineExperts(config: cfg, manifest: manifest, hot: &hot, cold: &cold)
+        XCTAssertEqual(cold, 10)
+        XCTAssertEqual(hot, [3: 86, 4: 198, 5: 512])
+        for (i, slots) in hot {
+            XCTAssertGreaterThanOrEqual(slots + cold, 8 * cfg.numExpertsPerTok)
+            XCTAssertLessThanOrEqual(slots + cold, plan[i]! + 80)
+        }
+        var mixed = manifest
+        mixed.layers["3"]!.mode = "affine"
+        hot = plan
+        cold = 80
+        PackedExperts.retainInlineExperts(config: cfg, manifest: mixed, hot: &hot, cold: &cold)
+        XCTAssertEqual(hot, plan)
+        XCTAssertEqual(cold, 80)
+    }
+
+    func testNanoMXFP4ColdWarmAndOverflowMatchResident() throws {
+        try checkNanoInline(mxfp4: true)
+    }
+
+    func testNanoQ2ColdWarmAndOverflowMatchResident() throws {
+        try checkNanoInline(mxfp4: false)
+    }
+
+    private func checkNanoInline(mxfp4: Bool) throws {
+        // Small projections with Nano's real number of experts and router width.
+        var cfg = MistralModelConfig.synthetic(pattern: "ME", withMTP: false)
+        let base = try SyntheticCheckpoint.build(config: cfg, context: TS.ctx)
+        let store = MemoryWeightStore(context: TS.ctx)
+        for (key, entry) in base.entries where !key.contains(".mlp.") {
+            let bytes = UnsafeRawBufferPointer(start: entry.buffer.contents(), count: entry.buffer.length)
+            try store.add(key, dtype: entry.dtype, shape: entry.shape, bytes: bytes)
+        }
+        cfg.nRoutedExperts = 512
+        cfg.numExpertsPerTok = 10
+        var rng = SplitMix64(seed: 174)
+        try SyntheticCheckpoint.moe(store, "model.layers.0", cfg, mxfp4: mxfp4, wideShortcut: true, bits: 8, rng: &rng)
+        let dir = NSTemporaryDirectory() + "mx-nano-\(UUID().uuidString)"
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        try store.writeSafetensors(path: dir + "/model.safetensors")
+        let packed = dir + "/packed"
+        let manifest = try PackedExperts.packCheckpoint(modelDirectory: dir, to: packed)
+        let record = try XCTUnwrap(manifest.layer(0)).recordBytes
+        let fixed = try PackedExperts.nonStreamedBytes(in: dir, streamedLayers: [0]) + PackedExperts.defaultHeadroomBytes
+        let budget = Double(fixed + 96 * record) / Double(1 << 30)
+        func load(_ o: EngineOptions) throws -> MistralEngine {
+            try MistralEngine.load(reader: SafetensorsReader(path: dir), config: cfg, options: o, context: TS.ctx)
+        }
+        let prompt = (0..<24).map { ($0 * 11 + 5) % 512 }
+        var o = options(packed: packed, ramBudgetGB: budget)
+        var old = o
+        old.coldSlots = 80
+        let control = try load(old)
+        XCTAssertEqual(control.plannedHotSlots, 16)
+        XCTAssertEqual(control.plannedColdSlots, 80)
+        let ref = try control.debugTrace(tokens: prompt)
+        func check(_ engine: MistralEngine, line: UInt = #line) throws {
+            let trace = try engine.debugTrace(tokens: prompt)
+            XCTAssertEqual(trace.map(\.name), ref.map(\.name), line: line)
+            for (actual, expected) in zip(trace, ref) {
+                let same = actual.values.elementsEqual(expected.values) { $0.bitPattern == $1.bitPattern }
+                XCTAssertTrue(same, "\(actual.name) differs from the original 16 hot / 80 cold plan", line: line)
+            }
+        }
+        // The packed slab and the in-memory store both use the same aligned fast kernels.
+        let resident = try MistralEngine(config: cfg, weights: store, options: options(), context: TS.ctx)
+        try check(resident)
+        let auto = try load(o)
+        XCTAssertEqual(auto.plannedHotSlots, 86)
+        XCTAssertEqual(auto.plannedColdSlots, 10)
+        try check(auto)
+        try check(auto)
+        // All active experts of a full eight-row dispatch fit in the new hot tier.
+        // Replaying it must hit every slot even after earlier rounds have filled the slab.
+        let batch = Array(prompt.prefix(8))
+        _ = try auto.debugTrace(tokens: batch)
+        let before = try XCTUnwrap(auto.expertCacheMetrics)
+        _ = try auto.debugTrace(tokens: batch)
+        let replay = try XCTUnwrap(auto.expertCacheMetrics) - before
+        XCTAssertGreaterThan(replay.hits, control.plannedHotSlots)
+        XCTAssertEqual(replay.misses, 0)
+        o = options(packed: packed, hotSlots: 2)
+        o.coldSlots = 10
+        let overflow = try load(o)
+        XCTAssertEqual(overflow.plannedHotSlots, 2)
+        XCTAssertEqual(overflow.plannedColdSlots, 10)
+        if mxfp4 {
+            try check(overflow)
+        } else {
+            // The deliberately tiny manual plan falls back to one-row Q2 dots.
+            let a = try overflow.debugTrace(tokens: prompt)
+            XCTAssertEqual(a.map(\.name), ref.map(\.name))
+            for (one, batch) in zip(a, ref) {
+                XCTAssertEqual(one.values.count, batch.values.count)
+                let error = zip(one.values, batch.values).map { abs($0 - $1) }.max() ?? 0
+                XCTAssertLessThan(error, 1e-5, "\(batch.name) diverged on overflow")
+                if batch.name == "logits" { XCTAssertEqual(one.values, batch.values) }
+            }
+        }
+
+        let st = try PreadExpertStreamer(directory: packed)
+        let layer = try StreamedExpertLayer(context: TS.ctx, streamer: st, layer: 0, hotSlots: 2, coldSlots: 10)
+        XCTAssertEqual(layer.maxColdStagingNeeded(for: [0, 1, 2, 3]), 2)
+        _ = try layer.resolve(expertIds: [0, 1])
+        XCTAssertEqual(layer.maxColdStagingNeeded(for: [2, 3, 4, 5]), 2, "both old entries can be replaced")
+        XCTAssertEqual(layer.maxColdStagingNeeded(for: [0, 1, 3, 3, 4], scores: [1, 1, 1, 1, 0]), 1)
+        let slots = try layer.resolve(expertIds: [2, 3, 4, 5])
+        XCTAssertEqual(Set(slots), Set([0, 1, 2, 3]))
+    }
+
     func testStreamedLoadSkipsSwitchMLPWeightsAndMatchesResident() throws {
         for modulo in [nil, 1] as [Int?] {
             let dir = try makeCheckpoint(modulo: modulo)

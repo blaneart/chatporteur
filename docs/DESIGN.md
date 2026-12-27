@@ -88,6 +88,12 @@ experts earn their place, but most were thrown away and then read again a moment
 Changing that made replies [up to 51% faster](BENCHMARKS.md#expert-cache-policy). In
 standard Flash the cache only affects speed, never which experts are used.
 
+**Nano from the SSD.** Nano's cached experts share a buffer with the slots for experts that
+are needed only once. Most of those slots used to sit empty between tokens. Now ten per
+layer are enough and the rest hold cached experts, in the same amount of memory. With 12
+layers streamed and a 31 GiB budget, three short prompts went from 38.4 to 45.2 tokens/s
+including prompt reading, with the same tokens.
+
 **Reading ahead.** Waiting for the SSD would eat up the gains from guessing, so the guess
 does double duty. Flash drafts up to four tokens using only the experts already in memory.
 That shows which experts the full check will probably need, and the

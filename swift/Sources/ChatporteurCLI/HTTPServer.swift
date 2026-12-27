@@ -12,6 +12,7 @@ func serve(_ dir: String, _ args: [String]) throws {
     if let p = flagValue(args, "--port").flatMap(Int.init) { cfg.port = p }
     cfg.useMTP = !args.contains("--no-mtp")
     cfg.usePrefixCache = !args.contains("--no-prefix-cache")
+    cfg.useBranchCheckpoints = !args.contains("--no-branch-checkpoints")
     cfg.forceGreedy = args.contains("--greedy")
     if let e = flagValue(args, "--effort").flatMap(ReasoningEffort.init(rawValue:)) { cfg.defaultEffort = e }
     if let n = flagValue(args, "--default-max-tokens").flatMap(Int.init) { cfg.defaultMaxTokens = n }
@@ -80,9 +81,11 @@ func serve(_ dir: String, _ args: [String]) throws {
     eo.diskSessionCacheKeepsSharedLimit = !hasDiskCacheGB
 
     let flashTurbo = args.contains("--flash-turbo")
-    if flashTurbo {
+    let confidenceMTP = args.contains("--confidence-mtp")
+    if flashTurbo || confidenceMTP {
         server.optionsTransform = { o in
-            o.applyFlashTurbo()
+            if flashTurbo { o.applyFlashTurbo() }
+            o.confidenceMTP = confidenceMTP
         }
     }
 
@@ -102,6 +105,7 @@ func serve(_ dir: String, _ args: [String]) throws {
         extras.append(s)
     }
     if flashTurbo { extras.append("Flash Turbo on") }
+    if confidenceMTP { extras.append("confidence MTP requested") }
     if engine.contextLimit < eo.maxContext { extras.append("GPU memory has room for about \(engine.contextLimit) context tokens") }
     let diskNote: String
     if eo.diskSessionCacheEnabled {

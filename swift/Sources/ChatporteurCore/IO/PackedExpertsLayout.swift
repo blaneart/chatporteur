@@ -154,6 +154,19 @@ public enum PackedExperts {
         return config.numExpertsPerTok * max(1, min(8, maxRows))
     }
 
+    /// Nano's hot slots sit in the same slab as its staging slots, so each can also serve a one-off read. Keep one full token
+    /// in staging and let the other slots hold experts between rounds. Apply after budgeting: the total stays the same.
+    public static func retainInlineExperts(config: MistralModelConfig, manifest: PackedManifest,
+                                           hot: inout [Int: Int], cold: inout Int) {
+        let layers = manifest.layers.values
+        guard config.nRoutedExperts == 512, config.numExpertsPerTok == 10, cold > config.numExpertsPerTok, !layers.isEmpty,
+              layers.allSatisfy({ $0.mode == "mxfp4" })
+                || layers.allSatisfy({ $0.mode == "affine" && $0.bits == 2 && $0.numExperts == 512 }) else { return }
+        let extra = cold - config.numExpertsPerTok
+        hot = hot.mapValues { min(config.nRoutedExperts, $0 + extra) }
+        cold = config.numExpertsPerTok
+    }
+
     /// Staging slots in the single slab shared by all oQh2 layers. The engine allocates this many and the app budgets for
     /// it, so both must call this. 104 slots (~575 MB) gives ~78 Region B prefetch slots (> all ~68 row-0 misses across
     /// 36 Flash layers + early row-1 misses) and fits large wave-batched prefill chunks cleanly.

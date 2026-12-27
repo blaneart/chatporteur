@@ -2380,14 +2380,18 @@ public final class AppState {
                     chunkBytes: readsLongChunks ? cfg.streamedChunkBytes : 0)
                 if let m = manifest, !m.layers.isEmpty {
                     let sharedCold = m.layers.values.allSatisfy { $0.mode == "oqh2" }
-                    let cold = sharedCold ? PackedExperts.sharedColdSlots(config: cfg)
+                    var cold = sharedCold ? PackedExperts.sharedColdSlots(config: cfg)
                         : PackedExperts.defaultColdSlots(config: cfg, manifest: m)
                     let perSlot = m.layers.values.reduce(0) { $0 + $1.recordBytes }
-                    let plan = PackedExperts.feasiblePerLayerHotSlots(ramBudgetGB: ramBudgetGB, config: cfg, manifest: m,
+                    var plan = PackedExperts.feasiblePerLayerHotSlots(ramBudgetGB: ramBudgetGB, config: cfg, manifest: m,
                         nonStreamedBytes: nonStreamed, coldSlots: cold, sharedColdSlab: sharedCold,
                         earlyBoost: 1.5, headroomBytes: headroom)
                     feasible = plan != nil
-                    if let plan, !plan.isEmpty { hot = plan.values.reduce(0, +) / plan.count }
+                    if var slots = plan, !slots.isEmpty {
+                        PackedExperts.retainInlineExperts(config: cfg, manifest: m, hot: &slots, cold: &cold)
+                        plan = slots
+                        hot = slots.values.reduce(0, +) / slots.count
+                    }
                     let coldBytes = sharedCold ? cold * (m.layers.values.map(\.recordBytes).max() ?? 0) : cold * perSlot
                     let hotBytes = m.layerIndices.reduce(0) {
                         $0 + (plan?[$1] ?? min(16, m.layer($1)?.numExperts ?? E)) * (m.layer($1)?.recordBytes ?? 0)

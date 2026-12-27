@@ -12,6 +12,8 @@ public struct LocalServerConfig: Sendable, Equatable {
     public var autoPickPort: Bool
     public var useMTP: Bool
     public var usePrefixCache: Bool
+    /// Learn where consecutive API requests branch beyond the system prompt.
+    public var useBranchCheckpoints = true
     public var defaultEffort: ReasoningEffort
     public var defaultMaxTokens: Int
     /// Force greedy decoding (exact MTP / PLD speculation) whatever temperature clients send.
@@ -750,6 +752,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
         var p = p
         if config.forceGreedy { p.temperature = 0 }
         var o = p.generationOptions(useMTP: config.useMTP, usePrefixCache: config.usePrefixCache)
+        o.inferBranchCheckpoint = config.useBranchCheckpoints
         if let transform = optionsTransform {
             transform(&o)
             if !p.speculative { o.useMTP = false; o.usePLD = false }

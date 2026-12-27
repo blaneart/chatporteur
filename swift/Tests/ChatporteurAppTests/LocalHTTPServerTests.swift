@@ -56,12 +56,12 @@ func makeSyntheticTokenizer(in dir: String) throws -> TekkenTokenizer {
     return try TekkenTokenizer(tokenizerJSON: path)
 }
 
-func makeTinyEngine(tokenizer: TekkenTokenizer? = nil) throws -> MistralEngine {
+func makeTinyEngine(tokenizer: TekkenTokenizer? = nil, maxContext: Int = 256) throws -> MistralEngine {
     let ctx = try MetalContext.shared()
     let cfg = MistralModelConfig.synthetic(pattern: "M-M*E", hidden: 256, vocab: 512, experts: 64, topK: 4)
     let store = try SyntheticCheckpoint.build(config: cfg, context: ctx, seed: 7)
     var opts = EngineOptions()
-    opts.maxContext = 256
+    opts.maxContext = maxContext
     return try MistralEngine(config: cfg, weights: store, tokenizer: tokenizer, options: opts, context: ctx)
 }
 
@@ -291,6 +291,31 @@ final class LocalHTTPServerTests: XCTestCase {
         XCTAssertEqual(try Self.rawHTTP(port: server.boundPort, request: bad).status, 400)
         let good = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
         XCTAssertEqual(try Self.rawHTTP(port: server.boundPort, request: good).status, 200)
+    }
+
+    func testBranchCheckpointsFollowServerSetting() async throws {
+        let engine = try makeTinyEngine(tokenizer: makeSyntheticTokenizer(in: tmp), maxContext: 512)
+        defer { engine.releaseResources() }
+        let server = try LocalHTTPServer(config: LocalServerConfig(port: 0))
+        defer { server.stop() }
+        server.attach(engine, name: "tiny-test")
+        server.start()
+        let url = "http://127.0.0.1:\(server.boundPort)/v1/chat/completions"
+        let document = String(repeating: "text ", count: 60)
+        server.configTransform = { $0.useBranchCheckpoints = false }
+        for question in 1...4 {
+            if question == 3 { server.configTransform = nil }
+            let text = document + "\(question) What does this passage say?"
+            let (code, data) = try await Self.post(url, body: Self.jsonData([
+                "model": "tiny-test", "max_tokens": 2, "temperature": 0,
+                "messages": [["role": "user", "content": text]],
+            ]))
+            XCTAssertEqual(code, 200)
+            let timings = try XCTUnwrap(Self.jsonObject(data)["timings"] as? [String: Any])
+            let cached = try XCTUnwrap(timings["cached_prefix_tokens"] as? Int)
+            if question < 4 { XCTAssertEqual(cached, 0) }
+            else { XCTAssertGreaterThanOrEqual(cached, 256) }
+        }
     }
 
     func testEphemeralStartEndpointsAndCleanStop() async throws {

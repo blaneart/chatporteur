@@ -207,6 +207,10 @@ HTTP 400 with `prompt is too long`.
 
 ### What the server does for coding agents
 
+- When two requests in a row share a long text and then ask different things, the second
+  one saves a checkpoint near the end of the shared part. The third can start from there.
+  It has to save at least 256 tokens of reading. `serve --no-branch-checkpoints` turns
+  this off.
 - Tools marked `defer_loading` stay out of the prompt until they're needed, so the part
   before them stays cached. Anthropic's hosted tool search can't run here, so requests
   that rely on it get every tool up front.

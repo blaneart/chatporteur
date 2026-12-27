@@ -707,7 +707,7 @@ public final class MistralEngine: @unchecked Sendable {
         self.chunkRows = rows > Self.blockRows ? rows / Self.blockRows * Self.blockRows : rows
         self.scratchRows = max(maxRows, chunkRows)
         let useSharedCold = options.sharedColdSlab && allOqh2
-        let coldSlots: Int
+        var coldSlots: Int
         if let cs = options.coldSlots {
             coldSlots = min(cs, Self.maxExpertSlots - config.nRoutedExperts)
         } else if useSharedCold {
@@ -746,6 +746,9 @@ public final class MistralEngine: @unchecked Sendable {
                 sharedColdSlab: useSharedCold, earlyBoost: options.earlyLayerBoost,
                 headroomBytes: headroom) else { throw PackedExperts.InfeasibleRAMBudget(budgetGiB: budget) }
             hotSlotsByLayer = plan
+            if options.coldSlots == nil {
+                PackedExperts.retainInlineExperts(config: config, manifest: st.manifest, hot: &hotSlotsByLayer, cold: &coldSlots)
+            }
             if !hotSlotsByLayer.isEmpty {
                 avgHotSlots = hotSlotsByLayer.values.reduce(0, +) / hotSlotsByLayer.count
             }
@@ -4367,6 +4370,10 @@ public final class MistralEngine: @unchecked Sendable {
                     cpSet.insert(cp)
                 }
             }
+            if o.inferBranchCheckpoint, mediaSpans.isEmpty, o.draft == nil, o.sessionOwner == nil,
+               let cp = sessionPool.branchCheckpoint(for: prompt, after: resume, before: lastStart, scheduled: cpSet) {
+                cpSet.insert(cp)
+            }
             checkpointTargets = cpSet.sorted()
         }
         var cpIdx = 0
@@ -4565,14 +4572,18 @@ public final class MistralEngine: @unchecked Sendable {
         var lastP1: Float = 1
         // Large resident models start with two main drafts and one alternate in a single command buffer.
         // Sampled replies keep the plain chain, which was about 7% faster on Nano with shared sampler noise.
-        let autoResidentTree = streamedLayers.isEmpty && config.numHiddenLayers >= 16 && o.autoResidentTreeMTP
+        let confidenceChain = o.confidenceMTP && adaptive && useMTP && streamedLayers.isEmpty
+            && pureGreedy && useFastDraftHead && o.fastMoEKernel && !diagnose && !o.treeMTP
+            && o.mtpDepthOverride == nil && maxRows >= 5 && o.acceptMargin == 0
+            && o.minContinueProb == 0.1 && o.minFirstProb == 0.08
+        let autoResidentTree = !confidenceChain && streamedLayers.isEmpty && config.numHiddenLayers >= 16 && o.autoResidentTreeMTP
             && !o.treeMTP && o.fastMoEKernel && pureGreedy && !diagnose && useFastDraftHead && fastHead != nil
             && o.minContinueProb <= 0.25 && o.minFirstProb <= 0.15
         let effectiveTreeMTP = o.treeMTP || autoResidentTree
         let adaptTree = autoResidentTree && adaptive && o.mtpDepthOverride == nil
             && o.treeMTPBranchB == 1 && maxRows >= 6
         var treeDepth = ResidentTreeDepth()
-        let defaultDepth = autoResidentTree ? 2 : (mtp?.depth ?? 3)
+        let defaultDepth = confidenceChain ? 4 : (autoResidentTree ? 2 : (mtp?.depth ?? 3))
         let mtpDepth = max(1, min(o.mtpDepthOverride ?? defaultDepth, maxRows - 1))
         // On resident models (zero NVMe cost per draft row), checking per-step confidence at low default thresholds
         // rarely stops early while adding `depth` synchronous GPU-CPU barriers per round. Fuse the full chain/tree +
@@ -5122,23 +5133,39 @@ public final class MistralEngine: @unchecked Sendable {
                                 for j in 0..<totalDrafts { drafts.append(Int(outIdxP[j])) }
                             }
                         } else {
-                        try encodeDraftArgmax(s, x: ref(scratch.mtpOut, floats: (lastFeedRows - 1) * D), outRow: 0, computeProb: effectiveAdaptive, diagnose: diagnose,
+                        let probe = confidenceChain && depth >= 2
+                        try encodeDraftArgmax(s, x: ref(scratch.mtpOut, floats: (lastFeedRows - 1) * D), outRow: 0, computeProb: effectiveAdaptive || probe, diagnose: diagnose,
                                               noise: effectiveAdaptive ? nil : draftNoise(0))
                         var steps = 1
                         if !effectiveAdaptive {
-                            // one command buffer: feed + d1 + chained d2..d_depth (argmax output feeds the next embedding)
-                            while steps < depth {
+                            // Normally the whole chain is fused. In confidence mode, read back two scores once
+                            // before committing the expensive target rows. Extra drafts run in the verify buffer.
+                            var limit = depth
+                            var finished = false
+                            while steps < limit {
                                 try encodeMTP(s, tokens: ref(scratch.outIdx, floats: steps - 1), hidden: ref(scratch.mtpPrev), rows: 1)
                                 mtpPosition += 1
-                                try encodeDraftArgmax(s, x: ref(scratch.mtpOut), outRow: steps, computeProb: false, diagnose: diagnose, noise: draftNoise(steps))
+                                try encodeDraftArgmax(s, x: ref(scratch.mtpOut), outRow: steps, computeProb: probe && steps == 1, diagnose: diagnose, noise: draftNoise(steps))
                                 steps += 1
+                                if probe && steps == 2 {
+                                    try finishSession(s, draft: true)
+                                    limit = min(depth, ConfidenceDraft.depth(first: outProbP[0], second: outProbP[1]))
+                                    if limit < depth { tel.mtpEarlyStops += 1 }
+                                    if limit == 0 { tel.mtpZeroDraftRounds += 1 }
+                                    if limit <= steps {
+                                        steps = limit
+                                        finished = true
+                                        break
+                                    }
+                                    s = try session()
+                                }
                             }
-                            if fuseDV {
+                            if !finished && fuseDV {
                                 // Zero-sync 1-CB fused Draft + Verify: copy drafted token IDs directly into scratch.tokens[1...steps] on GPU!
                                 try s.ke.copyU32(src: ref(scratch.outIdx), dst: ref(scratch.tokens, floats: 1), count: steps)
                                 fusedSession = s
                                 fusedSteps = steps
-                            } else {
+                            } else if !finished {
                                 try finishSession(s, draft: true)
                             }
                         } else if depth >= 4 && o.minFirstProb <= 0 {

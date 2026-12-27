@@ -48,6 +48,8 @@ public struct GenerationOptions: Sendable {
     /// Confidence-gated online early stop of the MTP draft chain (`cumP < minContinueProb`), anchor-only verify when
     /// the first draft is hopeless (`p1 < minFirstProb`), and a short cooldown after repeated high-entropy stalls.
     public var adaptiveMTP: Bool = true
+    /// Opt in to a short confidence probe instead of the resident greedy tree. The target still checks every draft.
+    public var confidenceMTP: Bool = false
     public var minContinueProb: Float = 0.1
     public var minFirstProb: Float = 0.08
     /// `.userInteractive` decode thread, unretained-reference command buffers, spin-wait completion.
@@ -58,6 +60,8 @@ public struct GenerationOptions: Sendable {
     /// Optional token offsets inside the prompt at which to capture sparse interior `.checkpoint` snapshots
     /// (for example, the end of a shared system + tools prefix).
     public var checkpointPositions: [Int] = []
+    /// The local API can also learn a checkpoint from two text prompts with divergent suffixes.
+    var inferBranchCheckpoint = false
     /// Chat this request belongs to. What is saved for it can later be deleted with `MistralEngine.forgetSessions(owner:)`.
     /// Nil for API clients.
     public var sessionOwner: String?
@@ -213,6 +217,19 @@ public struct GenerationOptions: Sendable {
         var o = GenerationOptions(maxTokens: maxTokens, reasoningEffort: reasoningEffort, useMTP: false)
         o.setOptimizations(false)
         return o
+    }
+}
+
+/// Calibrated on Nano's fast-head shortlist, which assigns more mass to the winner than a full softmax.
+/// A wrong guess at either step invalidates all later steps, so use their joint score for the longer chains.
+enum ConfidenceDraft {
+    static func depth(first: Float, second: Float) -> Int {
+        guard first >= 0.1, first.isFinite, second.isFinite else { return 0 }
+        let joint = first * second
+        if joint < 0.5 { return 1 }
+        if joint < 0.7 { return 2 }
+        if joint < 0.9 { return 3 }
+        return 4
     }
 }
 

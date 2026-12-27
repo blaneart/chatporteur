@@ -359,6 +359,29 @@ public final class HotSessionPool: @unchecked Sendable {
         return r
     }
 
+    /// Two questions about the same document can diverge well before the rewind point. Use the previous
+    /// prompt only to choose where to save a fresh state on this pass. A partial match cannot resume GDP.
+    func branchCheckpoint(for prompt: [Int], after resume: Int, before lastStart: Int, scheduled: Set<Int>) -> Int? {
+        let minGain = 256  // Require at least one regular Nano prefill chunk beyond a reusable checkpoint.
+        guard maxCheckpointSlots > 0, lastStart - resume > minGain else { return nil }
+        let previous: [Int]? = lock.withLock {
+            guard let rewind, rewind.owner == nil, rewind.mediaSpans.isEmpty else { return nil }
+            return rewind.tokens
+        }
+        guard let previous else { return nil }
+        let limit = min(previous.count, lastStart, prompt.count)
+        guard limit - resume > minGain else { return nil }
+        var shared = 0
+        while shared < limit && previous[shared] == prompt[shared] { shared += 1 }
+        guard shared < limit else { return nil }  // A retry or continuation already has a rewind point.
+
+        // Stay on a whole block so the extra stop preserves the prefill math. A scheduled checkpoint
+        // inside the common prefix can already save most or all of these tokens.
+        let position = shared / MistralEngine.blockRows * MistralEngine.blockRows
+        let covered = max(resume, scheduled.filter { $0 <= shared }.max() ?? 0)
+        return position - covered >= minGain ? position : nil
+    }
+
     /// Token sequences currently held in session slots (MRU first), for diagnostics / tests.
     public var slotTokens: [[Int]] {
         lock.lock(); defer { lock.unlock() }

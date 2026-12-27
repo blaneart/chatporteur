@@ -225,6 +225,7 @@ public final class StreamedExpertLayer: @unchecked Sendable {
     public let streamer: PreadExpertStreamer
     public let hotSlots: Int
     public let coldSlots: Int
+    private let countActiveSlots: Bool
     /// Live `[numExperts]` Int32 GPU lookup table (`expert -> hotSlot`, or `-1` if cold).
     /// Powers BOTH soft cache-aware routing (`slot >= 0`) AND zero-sync GPU-direct resident-only routing!
     public let slotLUTBuffer: MTLBuffer
@@ -243,6 +244,8 @@ public final class StreamedExpertLayer: @unchecked Sendable {
         self.hotSlots = min(hotSlots, lay.numExperts)
         self.sharedColdSlab = sharedColdSlab
         self.coldSlots = sharedColdSlab?.slots ?? max(coldSlots, 1)
+        countActiveSlots = sharedColdSlab == nil && lay.numExperts == 512
+            && (lay.mode == "mxfp4" || (lay.mode == "affine" && lay.bits == 2))
         cache = LFRUExpertCache(numExperts: lay.numExperts, numSlots: self.hotSlots)
         let ownSlots = sharedColdSlab == nil ? (self.hotSlots + self.coldSlots) : max(1, self.hotSlots)
         slab = try ExpertSlab(context: context, layout: lay, slots: ownSlots)
@@ -335,8 +338,19 @@ public final class StreamedExpertLayer: @unchecked Sendable {
         return misses
     }
 
-    /// Upper bound on transient cold staging slots needed for this chunk (empty hot slots always absorb misses first).
+    /// Upper bound on transient cold staging slots needed for this chunk.
     public func maxColdStagingNeeded(for expertIds: [Int32], scores: [Float]? = nil) -> Int {
+        if countActiveSlots {
+            // access() pins the hits, then assigns every remaining hot slot to a miss. Even a full
+            // slab needs staging only for active experts beyond its hot capacity.
+            if expertIds.count <= hotSlots { return 0 }
+            var active = Set<Int32>()
+            for (i, id) in expertIds.enumerated() where id >= 0 {
+                if let scores, i < scores.count, scores[i] == 0 { continue }
+                active.insert(id)
+            }
+            return max(0, active.count - hotSlots)
+        }
         let misses = coldMissCount(for: expertIds, scores: scores)
         let emptyHot = max(0, hotSlots - residentCount)
         return max(0, misses - emptyHot)

@@ -127,6 +127,34 @@ final class HotSessionTests: XCTestCase {
         XCTAssertTrue(p.stats.hasRewindSlot)
     }
 
+    func testBranchCheckpointRequiresNewCoverageAndDivergence() {
+        let pool = HotSessionPool()
+        let doc = prompt(12, 327)
+        let query = doc + prompt(21, 33)
+        func candidate(resume: Int = 0, scheduled: Set<Int> = []) -> Int? {
+            pool.branchCheckpoint(for: query, after: resume, before: 352, scheduled: scheduled)
+        }
+        XCTAssertNil(candidate())
+        pool.insert(snap(Array(query.prefix(352)), .rewind))
+        XCTAssertNil(candidate(), "retry already has a rewind point")
+        let sibling = doc + prompt(22, 25)
+        pool.insert(snap(sibling, .rewind))
+        XCTAssertEqual(candidate(), 320)
+        XCTAssertEqual(candidate(resume: 64), 320)
+        XCTAssertNil(candidate(resume: 65))
+        XCTAssertNil(candidate(scheduled: [100, 304]))
+        XCTAssertEqual(candidate(scheduled: [328]), 320, "a later milestone belongs to the divergent suffix")
+        XCTAssertNil(pool.bestMatch(for: query, requireMTP: false), "a hint cannot resume a partial match")
+        var owned = snap(sibling, .rewind)
+        owned.owner = "other-chat"
+        pool.insert(owned)
+        XCTAssertNil(candidate())
+        pool.insert(SessionSnapshot(kind: .rewind, tokens: sibling,
+                                    mediaSpans: [MediaSpan(position: 1, count: 8, digest: 5)],
+                                    mtpPosition: 0, mtpAligned: false, blobs: []))
+        XCTAssertNil(candidate())
+    }
+
     func testSessionFileCodecRoundTripAndChecks() throws {
         let s = SessionSnapshot(kind: .session, tokens: [5, 6, 7], mtpPosition: 2, mtpAligned: true,
                                 blobs: [Data([1, 2, 3, 4]), Data(), Data([9])])
@@ -575,6 +603,22 @@ final class HotSessionTests: XCTestCase {
             XCTAssertEqual(tB.prefixCacheSource, "pool", "MTP=\(mtp)")
             XCTAssertEqual(tB.cachedPrefixTokens, sysLen, "MTP=\(mtp)")
             XCTAssertEqual(gotB, try cold(pB, 10, mtp: mtp), "shared system checkpoint parity MTP=\(mtp)")
+        }
+    }
+
+    func testBranchCheckpointReusesDocumentOnThirdQuestion() throws {
+        let document = prompt(72, 320)
+        for mtp in [false, true] {
+            let e = try makeEngine(mtp: mtp)
+            var o = opts(6, mtp: mtp)
+            o.inferBranchCheckpoint = true
+            for question in 1...3 {
+                let p = document + prompt(question, 21)
+                let result = try e.generateTokens(prompt: p, options: o)
+                XCTAssertEqual(result.telemetry.cachedPrefixTokens, question == 3 ? document.count : 0)
+                XCTAssertEqual(e.sessionPool.checkpointTokens, question == 1 ? [] : [document])
+                XCTAssertEqual(result.tokens, try cold(p, 6, mtp: mtp))
+            }
         }
     }
 
