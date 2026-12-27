@@ -204,6 +204,9 @@ HTTP 400 with `prompt is too long`.
 - **The limit cuts off a tool call.** That call isn't sent, since it may be incomplete.
   Finished calls still are, and the reply ends with `length`, `max_tokens` or
   `incomplete`.
+- **The SSD stops answering.** If a model that streams from the SSD gets nothing for 30 to 60
+  seconds, the request ends with an error. New requests get the same error until the late
+  read returns. If it doesn't, restart your Mac.
 
 ### What the server does for coding agents
 
