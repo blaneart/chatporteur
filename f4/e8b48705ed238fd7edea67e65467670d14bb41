@@ -1,0 +1,31 @@
+swift/Sources/ChatporteurAppCore/AppState.swift
+  s_09d47c734e9df1::t_663ae06e3b7b09 598,2074-2076,2146-2147,2187
+swift/Sources/ChatporteurCore/IO/PreadExpertStreamer.swift
+  s_09d47c734e9df1::t_f44a24779d0e0c 79-84,110-187,227,239-240,246,249,253,259-260,310,325-326,332,335,339,348
+swift/Sources/ChatporteurCore/IO/SafetensorsReader.swift
+  s_09d47c734e9df1::t_4656ebdc086544 10,18-19
+swift/Sources/ChatporteurCore/Model/MistralEngine.swift
+  s_09d47c734e9df1::t_19a8774925f297 3947
+swift/Sources/ChatporteurCore/Server/LocalHTTPServer.swift
+  s_09d47c734e9df1::t_8cf1661b119ae1 317-318,341-342,363,784-806,857,925,978
+swift/Tests/ChatporteurAppTests/LocalHTTPServerTests.swift
+  s_09d47c734e9df1::t_af4b3c61533cb7 3,465-467,473-474,486-489,491-492,495-532
+swift/Tests/ChatporteurCoreTests/NVMeStreamingTests.swift
+  s_09d47c734e9df1::t_334442ac356981 14-31,825-901
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f4e8b48705ed238fd7edea67e65467670d14bb41",
+  "prompts": {},
+  "sessions": {
+    "s_09d47c734e9df1": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "5762393d-761c-4d54-b80e-d0ada1fabb30",
+        "model": "unknown"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
