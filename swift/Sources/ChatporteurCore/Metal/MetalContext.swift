@@ -1041,6 +1041,19 @@ public struct KernelEncoder {
                                      threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
     }
 
+    /// `affine2Tiles` for MXFP4 experts. Strides count `UInt32`s and bytes. Same results as `mxfp4ReLU2W1Fast` and, once
+    /// `moeWSumRMSNorm` has added the partial dots, `mxfp4W2WeightedSumFast`, up to the order of the additions.
+    public func mxfp4Tiles(w1: Bool, x: BufferRef, weight: BufferRef, scales: BufferRef, out: BufferRef, inDim: Int, outDim: Int,
+                           topK: Int, limit: Float, wStride: Int, sStride: Int, table: MoETileTable) throws {
+        precondition(inDim % 32 == 0)
+        try use(w1 ? "mxfp4_w1_tiles" : "mxfp4_w2_tiles")
+        set(x, 0); set(weight, 1); set(scales, 2); set(table.tiles, 4); set(table.slots, 5); set(out, 6)
+        setParams(MoEFastParams(inDim: Self.u(inDim), outDim: Self.u(outDim), topK: Self.u(topK), nSlots: 0, limit: limit,
+                                wStride: Self.u(wStride), sStride: Self.u(sStride), nTok: 0, grouped: 1), 7)
+        encoder.dispatchThreadgroups(indirectBuffer: table.args.buffer, indirectBufferOffset: table.args.offset + (w1 ? 0 : 16),
+                                     threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+    }
+
     /// `raw[t] = sum_k score[t,k] * part[t*K+k]` (fixed k order, zero scores skipped); `out = rms_norm(raw) * weight`.
     public func moeWSumRMSNorm(part: BufferRef, scores: BufferRef, weight: BufferRef, raw: BufferRef, out: BufferRef,
                                rows: Int, dim: Int, topK: Int, eps: Float) throws {

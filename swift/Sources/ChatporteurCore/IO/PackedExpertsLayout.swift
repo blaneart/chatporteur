@@ -154,6 +154,11 @@ public enum PackedExperts {
         return config.numExpertsPerTok * max(1, min(8, maxRows))
     }
 
+    /// Nano's original experts. Like oQh2 ones, they are read in long prompt chunks (`EngineOptions.streamedPrefillChunkRows`).
+    public static func allMXFP4(_ manifest: PackedManifest) -> Bool {
+        !manifest.layers.isEmpty && manifest.layers.values.allSatisfy { $0.mode == "mxfp4" }
+    }
+
     /// Nano's hot slots sit in the same slab as its staging slots, so each can also serve a one-off read. Keep one full token
     /// in staging and let the other slots hold experts between rounds. Apply after budgeting: the total stays the same.
     public static func retainInlineExperts(config: MistralModelConfig, manifest: PackedManifest,

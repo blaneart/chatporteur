@@ -352,6 +352,37 @@ final class Metal3PrefillTests: XCTestCase {
         }
     }
 
+    /// Weights are exact in both kernels, so only the order of the additions differs.
+    func testMXFP4ExpertTilesMatchPerSlotKernels() throws {
+        let E = 40, L = 96, I = 192, K = 10   // 96: a last step of fewer than 128 inputs
+        var r = SplitMix64(seed: 78)
+        func words(_ n: Int) -> BufferRef { TS.bufU32((0..<n).map { _ in UInt32(truncatingIfNeeded: r.next()) }) }
+        func scales(_ n: Int, _ e: Int) -> BufferRef { TS.bufU8((0..<n).map { _ in UInt8(e + Int(r.next() % 4)) }) }
+        let w1 = words(E * I * L / 8), s1 = scales(E * I * L / 32, 121), w2 = words(E * L * I / 8), s2 = scales(E * L * I / 32, 118)
+        for T in [1, 3, 33, 130, 512] {
+            var (ids, scores) = routes(rows: T, topK: K, experts: E, seed: UInt64(T))
+            if T == 33 { ids[7] = -1; scores[7] = 0 }
+            let x = TS.buf(TS.randn(T * L, amp: 0.8, seed: UInt64(40 + T))), idx = TS.bufI32(ids), sco = TS.buf(scores)
+            let h = TS.zeros(T * K * I), hRef = TS.zeros(T * K * I), part = TS.zeros(T * K * L), ones = TS.buf([Float](repeating: 1, count: L))
+            let sum = TS.zeros(T * L), sumRef = TS.zeros(T * L), normed = TS.zeros(T * L)
+            let table = MoETileTable.carve(try ctx.makeBuffer(length: MoETileTable.byteCount(maxSlots: T * K)), maxSlots: T * K)
+            try ctx.run { e in
+                try e.moeExpertTiles(indices: idx, scores: sco, table: table, nSlots: T * K, experts: E, latentDim: L, hiddenDim: I)
+                try e.mxfp4Tiles(w1: true, x: x, weight: w1, scales: s1, out: h, inDim: L, outDim: I, topK: K, limit: 16,
+                                 wStride: I * L / 8, sStride: I * L / 32, table: table)
+                try e.mxfp4ReLU2W1Fast(x: x, weight: w1, scales: s1, indices: idx, scores: sco, out: hRef, inDim: L, outDim: I,
+                                       topK: K, nTok: T, limit: 16, wStride: I * L / 8, sStride: I * L / 32)
+                try e.mxfp4Tiles(w1: false, x: hRef, weight: w2, scales: s2, out: part, inDim: I, outDim: L, topK: K, limit: 0,
+                                 wStride: I * L / 8, sStride: I * L / 32, table: table)
+                try e.moeWSumRMSNorm(part: part, scores: sco, weight: ones, raw: sum, out: normed, rows: T, dim: L, topK: K, eps: 1e-5)
+                try e.mxfp4W2WeightedSumFast(h: hRef, weight: w2, scales: s2, indices: idx, scores: sco, out: sumRef, inDim: I,
+                                             outDim: L, topK: K, nTok: T, wStride: I * L / 8, sStride: I * L / 32)
+            }
+            TS.assertClose(TS.read(h, T * K * I), TS.read(hRef, T * K * I), rtol: 1e-5, atol: 2e-5, "W1 T=\(T)")
+            TS.assertClose(TS.read(sum, T * L), TS.read(sumRef, T * L), rtol: 1e-5, atol: 1e-4, "W2 T=\(T)")
+        }
+    }
+
     /// Hot and staged experts, dead rows, and pruned experts with padded rows, against the kernels for one slot at a time.
     func testOqh2ExpertTilesMatchPerSlotKernels() throws {
         let E = 40, hot = 25, L = 256, I = 512, K = 10, limit: Float = 16

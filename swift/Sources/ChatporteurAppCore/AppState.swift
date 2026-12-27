@@ -2379,18 +2379,31 @@ public final class AppState {
             let E = cfg.nRoutedExperts
             if let nonStreamed = try? PackedExperts.nonStreamedBytes(in: modelPath, streamedLayers: streamed) {
                 let readsLongChunks = manifest.map { !$0.layers.isEmpty && $0.layers.values.allSatisfy { $0.mode == "oqh2" } } ?? false
-                let headroom = PackedExperts.headroomBytes(
-                    forKVCacheBytes: cfg.kvCacheBytes(maxContext: maxContext, includeMTP: cfg.mtp != nil, maxRows: 32,
-                                                      fp8: cfg.supportsFP8Cache),
-                    chunkBytes: readsLongChunks ? cfg.streamedChunkBytes : 0)
+                func headroomBytes(chunkBytes: Int) -> Int {
+                    PackedExperts.headroomBytes(
+                        forKVCacheBytes: cfg.kvCacheBytes(maxContext: maxContext, includeMTP: cfg.mtp != nil, maxRows: 32,
+                                                          fp8: cfg.supportsFP8Cache),
+                        chunkBytes: chunkBytes)
+                }
+                let readsMXFP4 = manifest.map { PackedExperts.allMXFP4($0) } ?? false
+                let shortHeadroom = headroomBytes(chunkBytes: 0)
+                var headroom = headroomBytes(chunkBytes: readsLongChunks ? cfg.streamedChunkBytes
+                    : readsMXFP4 ? cfg.longChunkBytes(rows: EngineOptions().streamedPrefillChunkRows) : 0)
                 if let m = manifest, !m.layers.isEmpty {
                     let sharedCold = m.layers.values.allSatisfy { $0.mode == "oqh2" }
                     var cold = sharedCold ? PackedExperts.sharedColdSlots(config: cfg)
                         : PackedExperts.defaultColdSlots(config: cfg, manifest: m)
                     let perSlot = m.layers.values.reduce(0) { $0 + $1.recordBytes }
-                    var plan = PackedExperts.feasiblePerLayerHotSlots(ramBudgetGB: ramBudgetGB, config: cfg, manifest: m,
-                        nonStreamedBytes: nonStreamed, coldSlots: cold, sharedColdSlab: sharedCold,
-                        earlyBoost: 1.5, headroomBytes: headroom)
+                    func planned() -> [Int: Int]? {
+                        PackedExperts.feasiblePerLayerHotSlots(ramBudgetGB: ramBudgetGB, config: cfg, manifest: m,
+                            nonStreamedBytes: nonStreamed, coldSlots: cold, sharedColdSlab: sharedCold,
+                            earlyBoost: 1.5, headroomBytes: headroom)
+                    }
+                    var plan = planned()
+                    if plan == nil && readsMXFP4 {   // the engine then reads short chunks
+                        headroom = shortHeadroom
+                        plan = planned()
+                    }
                     feasible = plan != nil
                     if var slots = plan, !slots.isEmpty {
                         PackedExperts.retainInlineExperts(config: cfg, manifest: m, hot: &slots, cold: &cold)

@@ -6903,6 +6903,109 @@ inline void affine2_tile_impl(device const float* x, device const uint* weight, 
 MF_MOE_TILE_KERNEL(affine2_w1_tiles, true)
 MF_MOE_TILE_KERNEL(affine2_w2_tiles, false)
 
+// The same for MXFP4 experts: 4-bit floats in groups of 32 that share a power-of-two scale, so every decoded weight is exact.
+inline float2 mf_fp4_pair(uint a, uint b) {
+    const uint2 n = uint2(a, b);
+    const ushort2 h = ushort2(((n & 7u) << 9u) | ((n & 8u) << 12u));   // half-precision bits of the value / 2^14
+    return float2(as_type<half2>(h));
+}
+
+template <bool W1, uint MT>
+inline void mxfp4_tile_mma(device const float* x, device const uint* we, device const uchar* se, device const uint* slots,
+                           uint count, device float* out, constant MoEFastParams& p, uint lane, uint row0) {
+    const uint qid = lane >> 2;
+    const uint fm = (qid & 4u) + ((lane >> 1) & 3u);
+    const uint fn = ((qid & 2u) << 1) + ((lane & 1u) << 1);
+    const uint n_u32 = p.in_dim >> 3, n_grp = p.in_dim >> 5;
+    const uint row[2] = { row0 + fm, row0 + 8u + fm };
+    const bool row_ok[2] = { row[0] < p.out_dim, row[1] < p.out_dim };
+
+    uint slot[MT][2];
+    uint src[MT][2];
+    bool ok[MT][2];
+    simdgroup_matrix<float, 8, 8> C[MT][2];
+    #pragma unroll
+    for (uint m = 0; m < MT; ++m) {
+        #pragma unroll
+        for (uint j = 0; j < 2u; ++j) {
+            ok[m][j] = m * 8u + fn + j < count;
+            slot[m][j] = slots[ok[m][j] ? m * 8u + fn + j : 0u];
+            src[m][j] = (W1 ? slot[m][j] / p.top_k : slot[m][j]) * p.in_dim + 16u * fm;
+            C[m][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+    for (uint k = 0; k < p.in_dim; k += 128u) {
+        const bool x_ok = k + 16u * fm < p.in_dim;
+        const uint kw = k + 16u * fn;   // a multiple of 32: both halves of this lane share a scale
+        uint4 w4[2];
+        float sc[2];
+        #pragma unroll
+        for (uint t = 0; t < 2u; ++t) {
+            const bool w_ok = row_ok[t] && kw < p.in_dim;
+            w4[t] = *(const device uint4*)(we + ulong(w_ok ? row[t] * n_u32 + (kw >> 3) : 0u));
+            sc[t] = w_ok ? 16384.0f * mf_e8m0(uint(se[row[t] * n_grp + (kw >> 5)])) : 0.0f;
+        }
+        #pragma unroll
+        for (uint g = 0; g < 4u; ++g) {
+            float4 xv[MT][2];
+            #pragma unroll
+            for (uint m = 0; m < MT; ++m) {
+                #pragma unroll
+                for (uint j = 0; j < 2u; ++j)
+                    xv[m][j] = (ok[m][j] && x_ok) ? *(const device float4*)(x + src[m][j] + k + 4u * g) : float4(0.0f);
+            }
+            #pragma unroll
+            for (uint i = 0; i < 4u; ++i) {
+                const uint sh = 16u * (g & 1u) + 4u * i;
+                #pragma unroll
+                for (uint t = 0; t < 2u; ++t) {
+                    const float2 w = mf_fp4_pair(w4[t][g >> 1] >> sh, w4[t][2u + (g >> 1)] >> sh) * sc[t];
+                    #pragma unroll
+                    for (uint m = 0; m < MT; ++m) mf_mma_f32(C[m][t], w, float2(xv[m][0][i], xv[m][1][i]));
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (uint m = 0; m < MT; ++m) {
+        #pragma unroll
+        for (uint j = 0; j < 2u; ++j) {
+            if (!ok[m][j]) continue;
+            device float* o = out + ulong(slot[m][j]) * p.out_dim;
+            #pragma unroll
+            for (uint t = 0; t < 2u; ++t) {
+                float v = C[m][t].thread_elements()[j];
+                if (W1) v = mf_clamped_relu2(v, p.limit);
+                if (row_ok[t]) o[row[t]] = v;
+            }
+        }
+    }
+}
+
+// Indirect grid: (out_dim + 15) / 16 x tiles, 32 threads. Requires in_dim % 32 == 0 and weights aligned to 16 bytes.
+#define MF_MXFP4_TILE_KERNEL(NAME, W1)                                                           \
+    kernel void NAME(device const float* x [[buffer(0)]],                                        \
+                     device const uint* weight [[buffer(1)]],                                    \
+                     device const uchar* scales [[buffer(2)]],                                   \
+                     device const uint4* tiles [[buffer(4)]],                                    \
+                     device const uint* slots [[buffer(5)]],                                     \
+                     device float* out [[buffer(6)]],                                            \
+                     constant MoEFastParams& p [[buffer(7)]],                                    \
+                     uint lane [[thread_index_in_simdgroup]],                                    \
+                     uint2 tgp [[threadgroup_position_in_grid]]) {                               \
+        const uint4 tile = tiles[tgp.y];                                                         \
+        const uint row0 = tgp.x * 16u, count = tile.z;                                           \
+        const device uint* we = weight + ulong(tile.x) * p.w_stride;                             \
+        const device uchar* se = scales + ulong(tile.x) * p.s_stride;                            \
+        const device uint* s = slots + tile.y;                                                   \
+        if (count <= 8u) mxfp4_tile_mma<W1, 1>(x, we, se, s, count, out, p, lane, row0);         \
+        else if (count <= 16u) mxfp4_tile_mma<W1, 2>(x, we, se, s, count, out, p, lane, row0);   \
+        else mxfp4_tile_mma<W1, 3>(x, we, se, s, count, out, p, lane, row0);                     \
+    }
+
+MF_MXFP4_TILE_KERNEL(mxfp4_w1_tiles, true)
+MF_MXFP4_TILE_KERNEL(mxfp4_w2_tiles, false)
+
 // ---- 11d. Vectorized MXFP4 MoE kernels (adapted from oMLX PR #6729, see the head of this section: bit-twiddled E2M1 -> half4, uint4 loads,
 //           bank-conflict-free TG-cached x for W1, and 5-simdgroup fused weighted sum for W2).
 

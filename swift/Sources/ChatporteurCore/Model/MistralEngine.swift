@@ -17,10 +17,10 @@ public struct EngineOptions: Sendable {
     /// Prompt tokens read per chunk (up to 1,024), separate from `maxBatchRows` so that a longer chunk doesn't enlarge verify
     /// blocks. Longer chunks are faster because more tokens share each expert's weights, and give bit-identical results
     /// (see `MistralEngine.blockRows`). On Nano 512 is only 2% faster than 256, and Stop waits for the chunk to finish.
-    /// A `maxBatchRows` below 32 caps it, and so do streamed experts: at 8, except for oQh2, which uses
+    /// A `maxBatchRows` below 32 caps it, and so do streamed experts: 2-bit ones at 8, while oQh2 and MXFP4 use
     /// `streamedPrefillChunkRows`.
     public var prefillChunkRows: Int = 256
-    /// The same for oQh2 experts streamed from the SSD (Flash). A chunk reads each expert it needs once, so longer ones read
+    /// The same for oQh2 (Flash) and MXFP4 (Nano's original weights) experts streamed from the SSD. A chunk reads each expert it needs once, so longer ones read
     /// far less: 181 GB for a 2,345-token prompt instead of 804 GB in chunks of 32. The activation buffers take
     /// 1.2 MB per token.
     public var streamedPrefillChunkRows: Int = 1_024
@@ -702,10 +702,10 @@ public final class MistralEngine: @unchecked Sendable {
         }
         self.streamer = streamer
         let allOqh2 = streamer.map { !$0.manifest.layers.isEmpty && $0.manifest.layers.values.allSatisfy { $0.mode == "oqh2" } } ?? false
-        let wanted = allOqh2 ? options.streamedPrefillChunkRows : min(options.prefillChunkRows, streamer == nil ? 1_024 : 8)
+        let longChunks = allOqh2 || (streamer.map { PackedExperts.allMXFP4($0.manifest) } ?? false)
+        let wanted = longChunks ? options.streamedPrefillChunkRows : min(options.prefillChunkRows, streamer == nil ? 1_024 : 8)
         let rows = max(1, min(1_024, wanted, maxRows < Self.blockRows ? maxRows : .max))
-        self.chunkRows = rows > Self.blockRows ? rows / Self.blockRows * Self.blockRows : rows
-        self.scratchRows = max(maxRows, chunkRows)
+        var chunkRows = rows > Self.blockRows ? rows / Self.blockRows * Self.blockRows : rows
         let useSharedCold = options.sharedColdSlab && allOqh2
         var coldSlots: Int
         if let cs = options.coldSlots {
@@ -738,13 +738,22 @@ public final class MistralEngine: @unchecked Sendable {
             let willLoadMTP = options.loadMTP && config.mtp != nil && w.has("mtp.eagle_linear.weight")
             let kvBytes = config.kvCacheBytes(maxContext: maxCtx, includeMTP: willLoadMTP, maxRows: maxRows,
                                               fp8: usesFP8Cache)
-            let headroom = PackedExperts.headroomBytes(forKVCacheBytes: kvBytes, chunkBytes: config.longChunkBytes(rows: scratchRows)
-                + (options.pairPromptChunks && allOqh2 ? config.chunkPairBytes(rows: chunkRows) : 0))
-            guard let plan = PackedExperts.feasiblePerLayerHotSlots(
-                ramBudgetGB: budget, config: config, manifest: st.manifest,
-                nonStreamedBytes: nonStreamed, coldSlots: coldSlots,
-                sharedColdSlab: useSharedCold, earlyBoost: options.earlyLayerBoost,
-                headroomBytes: headroom) else { throw PackedExperts.InfeasibleRAMBudget(budgetGiB: budget) }
+            let verifyRows = maxRows
+            func plan(chunk: Int) -> [Int: Int]? {
+                let headroom = PackedExperts.headroomBytes(
+                    forKVCacheBytes: kvBytes, chunkBytes: config.longChunkBytes(rows: max(verifyRows, chunk))
+                        + (options.pairPromptChunks && allOqh2 ? config.chunkPairBytes(rows: chunk) : 0))
+                return PackedExperts.feasiblePerLayerHotSlots(
+                    ramBudgetGB: budget, config: config, manifest: st.manifest,
+                    nonStreamedBytes: nonStreamed, coldSlots: coldSlots,
+                    sharedColdSlab: useSharedCold, earlyBoost: options.earlyLayerBoost, headroomBytes: headroom)
+            }
+            var slots = plan(chunk: chunkRows)
+            if slots == nil && !allOqh2 && chunkRows > 8 {
+                chunkRows = 8   // no room for long chunks, but the model still fits
+                slots = plan(chunk: 8)
+            }
+            guard let plan = slots else { throw PackedExperts.InfeasibleRAMBudget(budgetGiB: budget) }
             hotSlotsByLayer = plan
             if options.coldSlots == nil {
                 PackedExperts.retainInlineExperts(config: config, manifest: st.manifest, hot: &hotSlotsByLayer, cold: &coldSlots)
@@ -753,6 +762,8 @@ public final class MistralEngine: @unchecked Sendable {
                 avgHotSlots = hotSlotsByLayer.values.reduce(0, +) / hotSlotsByLayer.count
             }
         }
+        self.chunkRows = chunkRows
+        self.scratchRows = max(maxRows, chunkRows)
         // Validate the plan and the pack before copying any weights or allocating the staging slab. Excluding the
         // checkpoint's experts leaves the pack as their only source, so it has to be this checkpoint's pack.
         var packOnly: [PackedLayer] = []
@@ -2892,6 +2903,27 @@ public final class MistralEngine: @unchecked Sendable {
         }
     }
 
+    /// The buffers of one layer's MXFP4 experts, in memory or in the slab. Nil for other formats and for weights that aren't
+    /// aligned to 16 bytes.
+    private struct MXFP4Weights {
+        let w1, w2: (BufferRef, BufferRef)
+        let s1, s2: (Int, Int)
+
+        init?(_ experts: Experts) {
+            switch experts {
+            case .mxfp4(let w1, let w2, let s1, let s2):
+                (self.w1, self.w2, self.s1, self.s2) = ((w1.0, w1.1), (w2.0, w2.1), (s1.0, s1.1), (s2.0, s2.1))
+            case .streamed(let st, _):
+                let slab = st.slab, stride = (slab.recordBytes / 4, slab.recordBytes)
+                guard slab.layout.mode == "mxfp4", let w1 = slab.segmentRef("w1.weight"), let r1 = slab.segmentRef("w1.scales"),
+                      let w2 = slab.segmentRef("w2.weight"), let r2 = slab.segmentRef("w2.scales") else { return nil }
+                (self.w1, self.w2, self.s1, self.s2) = ((w1, r1), (w2, r2), stride, stride)
+            default: return nil
+            }
+            guard w1.0.offset % 16 == 0, w2.0.offset % 16 == 0, s1.0 % 4 == 0, s2.0 % 4 == 0 else { return nil }
+        }
+    }
+
     func encodeMoE(_ s: GPUSession, _ m: MoELayer, ffnIn: BufferRef, shortIn: BufferRef, out: BufferRef,
                    rows T: Int, isMTP: Bool = false, layerIdx: Int = -1, treeSplit: Int = 0) throws {
         let c = config
@@ -2970,7 +3002,10 @@ public final class MistralEngine: @unchecked Sendable {
             else if st.slab.layout.mode == "mxfp4" || st.slab.layout.bits != 2 { fast = false }
         case .affine2: break
         }
-        let usesPart = fast || isOqh2
+        // Whole blocks of a prompt take the tiles, as on 2-bit Nano. See `blockRows`.
+        var mxfp4: MXFP4Weights?
+        if fastMoEKernel && !isMTP && T >= Self.blockRows, let w = MXFP4Weights(m.experts), L % 32 == 0, I % 32 == 0 { mxfp4 = w }
+        let usesPart = fast || isOqh2 || mxfp4 != nil
 
         func fastExperts(n: Int, x: BufferRef, idx: BufferRef, sco: BufferRef, h: BufferRef, part: BufferRef,
                          w1: (BufferRef, BufferRef, BufferRef), w2: (BufferRef, BufferRef, BufferRef),
@@ -3028,6 +3063,15 @@ public final class MistralEngine: @unchecked Sendable {
                                     skipInputHadamard: skipInputHadamard, passIndicesToHadamard: passIndicesToHadamard)
                 default: break
                 }
+                return
+            }
+            if let w = mxfp4 {
+                try s.ke.moeExpertTiles(indices: idx, scores: sco, table: moeTiles, nSlots: n * K, experts: Self.maxExpertSlots,
+                                        latentDim: L, hiddenDim: I)
+                try s.ke.mxfp4Tiles(w1: true, x: x, weight: w.w1.0, scales: w.w1.1, out: h, inDim: L, outDim: I, topK: K, limit: lim,
+                                    wStride: w.s1.0, sStride: w.s1.1, table: moeTiles)
+                try s.ke.mxfp4Tiles(w1: false, x: h, weight: w.w2.0, scales: w.w2.1, out: ref(sc.moePart, floats: r0 * K * L),
+                                    inDim: I, outDim: L, topK: K, limit: 0, wStride: w.s2.0, sStride: w.s2.1, table: moeTiles)
                 return
             }
             if fast {
@@ -3118,7 +3162,7 @@ public final class MistralEngine: @unchecked Sendable {
                     let mapped = try st.resolve(expertIds: all, scores: scores)
                     for i in 0..<mapped.count { slots[i] = mapped[i] }
                     try experts(rows: 0..<T, indices: sc.moeSlotIds)
-                } else if isOqh2 {
+                } else if isOqh2 || mxfp4 != nil {
                     let waves = st.planResolveWaves(expertIds: all, scores: scores)
                     for (wIdx, wave) in waves.enumerated() {
                         if wIdx > 0 { try s.sync() }
@@ -3127,12 +3171,17 @@ public final class MistralEngine: @unchecked Sendable {
                         try experts(rows: 0..<T, indices: sc.moeSlotIds, skipInputHadamard: wIdx > 0, passIndicesToHadamard: true)
                     }
                 } else {
-                    for r in 0..<T {
+                    // The rest of a prompt, up to 31 rows: as many rows at once as have room for their experts.
+                    var r = 0
+                    while r < T {
                         if r > 0 { try s.sync() }
-                        let mapped = try st.resolve(expertIds: Array(all[(r * K)..<((r + 1) * K)]),
-                                                    scores: Array(scores[(r * K)..<((r + 1) * K)]))
-                        for i in 0..<K { slots[r * K + i] = mapped[i] }
-                        try experts(rows: r..<(r + 1), indices: sc.moeSlotIds)
+                        func part<A>(_ a: [A], _ n: Int) -> [A] { Array(a[(r * K)..<((r + n) * K)]) }
+                        var n = min(8, T - r)
+                        while n > 1 && st.maxColdStagingNeeded(for: part(all, n), scores: part(scores, n)) > st.coldSlots { n -= 1 }
+                        let mapped = try st.resolve(expertIds: part(all, n), scores: part(scores, n))
+                        for i in 0..<mapped.count { slots[r * K + i] = mapped[i] }
+                        try experts(rows: r..<(r + n), indices: sc.moeSlotIds)
+                        r += n
                     }
                 }
             }
