@@ -376,9 +376,22 @@ three runs of the speed prompt above, 128 tokens each. The last row is a single 
 | With speculative decoding | 13.3 tokens/s | 52.9 tokens/s |
 | Reading a 1,986-token prompt | 18 tokens/s (112 s) | not measured here |
 
-About 137 of the 512 experts in each layer stay in memory. Prompts are slow because the
-engine reads them only 8 tokens at a time with these experts, so it fetched 323 GB from the
+About 137 of the 512 experts in each layer stayed in memory. Prompts were slow because the
+engine read them only 8 tokens at a time with these experts, so it fetched 323 GB from the
 SSD for that one.
+
+It now reads up to 1,024 tokens at a time. On 27 December 2026 I ran a 1,902-token prompt
+twice with each version, on the same Mac and with the same 32 GiB budget. About 200 experts
+in each layer stay in memory now:
+
+| | 8 tokens at a time | Up to 1,024 |
+| --- | ---: | ---: |
+| Reading the prompt | 79.7 and 82.4 s | 19.1 and 19.1 s |
+| Read from the SSD, with a short reply | 189 and 197 GB | 63 and 70 GB |
+
+Replies can be worded differently, because the numbers are added in another order. Over six
+documents and 2,323 tokens, the mean KL between the two is 0.00027 nats, 99.7% of the top
+tokens are the same, and so is the perplexity.
 
 I also compared its predictions with those of the older 4-bit Nano, which has the same
 experts and 8-bit weights around them. Over seven chat documents and 2,544 tokens, the mean KL

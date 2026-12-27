@@ -1648,7 +1648,7 @@ usage: chatporteur-swift <command>
            [--flash-turbo | --prompt-expert-floor N] [--prompt-rows N]
            [--no-prefix-cache] [--turn2 TEXT [--turn2-keep-reasoning]]
       --flash-turbo: approximate Flash routing. Reply tokens use fewer experts, chosen by router rank and not by cache.
-      --prompt-rows: prompt tokens read at once, up to 1024 (default 256, or 1024 for Flash).
+      --prompt-rows: prompt tokens read at once, up to 1024 (default 256, or 1024 for Flash and Nano's original weights).
       --no-pair-chunks: read Flash prompts one chunk at a time instead of two (also for quality).
       --prompt-expert-floor: experiment with retaining additional available experts during prompt processing.
       modes: baseline = serial greedy, everything off; mtp = MTP only (old Swift path); opt = MTP + all 6 zero-loss

@@ -124,6 +124,11 @@ About 11 GiB stays in memory, and the 44.6 GiB of experts are streamed. There is
 difference from Mistral's own runtime: it rounds some of the 16-bit weights to FP8 while it
 runs, and this engine doesn't.
 
+Prompts are read up to 1,024 tokens at a time, like Flash's. Each layer loads every expert
+the chunk needs once, in groups that fit in memory. If the memory budget has no room for
+such chunks, the engine reads 8 tokens at a time instead, which is
+[about four times slower](BENCHMARKS.md#nanos-original-weights).
+
 ### Flash Turbo
 
 Turbo is an experiment behind the CLI's `--flash-turbo`. For each token of the reply, it
