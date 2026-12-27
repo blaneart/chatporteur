@@ -209,6 +209,7 @@ HTTP 400 with `prompt is too long`.
 
 - When two requests in a row share a long text and then ask different things, the second
   one saves a checkpoint near the end of the shared part. The third can start from there.
+  With a 1,700-token document, reading took 0.2 instead of 5.2 seconds on my Mac.
   It has to save at least 256 tokens of reading. `serve --no-branch-checkpoints` turns
   this off.
 - Tools marked `defer_loading` stay out of the prompt until they're needed, so the part

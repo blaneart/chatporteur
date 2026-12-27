@@ -281,6 +281,20 @@ tokens, that read the least from the SSD out of the rates I tried (1%, 2%, 5% an
 The older Flash results under [Quality](#quality) were measured before this change. Rerunning
 the 12 long prompts now takes 437 s instead of 611 s, and reads 1,488 GB instead of 2,417 GB.
 
+### Nano from the SSD
+
+This is for Macs where Nano doesn't fit in memory. All 28 expert layers were streamed with a
+15.5 GiB budget. I sent six short prompts to the local API, up to 96 tokens each without
+random sampling, and ran each version twice in alternating order.
+
+| | 0.4.0 | 0.4.1 |
+| --- | ---: | ---: |
+| Writing | 11.2 tokens/s | 16.6 tokens/s |
+| Including reading the prompt | 9.2 tokens/s | 13.3 tokens/s |
+
+All replies were the same in both versions. This still ran on the 48 GB Mac, so a smaller
+one may be slower. In memory, Nano is as fast as before.
+
 ## Run it yourself
 
 You can grade my saved answers without any model. You only need Python 3.11 or newer, and

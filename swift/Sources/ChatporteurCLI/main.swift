@@ -1659,7 +1659,7 @@ usage: chatporteur-swift <command>
         [--disk-cache-gb GiB] [--max-context N] [--effort low|high|max]
         [--greedy] [--default-max-tokens N] [--session-slots 3]
       --confidence-mtp: check 0 to 4 drafts, chosen from the draft layer's confidence. Greedy replies of models in memory.
-        About 12% faster on 12 short Nano prompts; not yet tested on long chats or with adapters. Also for generate.
+        Experimental: 4 to 12% faster on short Nano prompts, and a reply can be worded differently. Also for generate.
       --no-branch-checkpoints: don't save a checkpoint where two requests in a row stop sharing text.
       --max-context: 131072 by default, or 32768 when experts stream from SSD. The models support up to 1048576,
       as far as GPU memory allows.
