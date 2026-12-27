@@ -314,7 +314,8 @@ public final class LocalHTTPServer: @unchecked Sendable {
         configTransform?(&c)
         return c
     }
-    /// Runs on a server thread each time `activeRequests` changes. Read the count there, since calls can arrive out of order.
+    /// Runs on a server thread each time `activeRequests` or `isReadingPrompt` changes. Read them there, since calls can
+    /// arrive out of order.
     public var onActivityChanged: (@Sendable () -> Void)? {
         get { stateLock.withLock { _onActivityChanged } }
         set { stateLock.withLock { _onActivityChanged = newValue } }
@@ -337,6 +338,8 @@ public final class LocalHTTPServer: @unchecked Sendable {
     public func announce(name: String) { stateLock.withLock { if _engine == nil { _modelName = name } } }
     /// Requests being answered by the model or waiting for their turn.
     public var activeRequests: Int { stateLock.withLock { _activeRequests } }
+    /// Whether the model is still reading a request's prompt, so no reply has begun.
+    public var isReadingPrompt: Bool { stateLock.withLock { _readingRequest != nil } }
     /// Optional completion hook `(telemetry, totalCompletedRequests)` for live UI telemetry.
     public var onRequestCompleted: (@Sendable (TelemetrySnapshot, Int) -> Void)? {
         get { stateLock.withLock { _onRequestCompleted } }
@@ -357,6 +360,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
     private var _engineMisses = 0
     private var _onTranscribe: (@Sendable (URL, @escaping () -> Bool) throws -> String)?
     private var _activeRequests = 0
+    private var _readingRequest: UUID?   // the model takes one request at a time
     private var _onActivityChanged: (@Sendable () -> Void)?
     private var _active: [ObjectIdentifier: HTTPConnection] = [:]
     private var _optionsTransform: (@Sendable (inout GenerationOptions) -> Void)?
@@ -777,6 +781,29 @@ public final class LocalHTTPServer: @unchecked Sendable {
         onActivityChanged?()
     }
 
+    /// `generateTokens` that also tracks whether the prompt is still being read.
+    private func generate(_ e: MistralEngine, _ prompt: MultimodalPrompt, _ o: GenerationOptions, isCancelled: @escaping () -> Bool,
+                          onEvent: @escaping (GenerationEvent) -> Void) throws -> (tokens: [Int], telemetry: TelemetrySnapshot) {
+        let id = UUID()
+        func setReading(_ reading: Bool) {
+            let changed = stateLock.withLock { () -> Bool in
+                guard (_readingRequest == id) != reading else { return false }
+                _readingRequest = reading ? id : nil
+                return true
+            }
+            if changed { onActivityChanged?() }
+        }
+        defer { setReading(false) }
+        return try e.generateTokens(prompt: prompt, options: o, isCancelled: isCancelled) { event in
+            switch event {
+            case .promptProgress: setReading(true)
+            case .token: setReading(false)
+            default: break
+            }
+            onEvent(event)
+        }
+    }
+
     private func recordCompletion(_ t: TelemetrySnapshot, toolCalls: [ToolCall]) {
         let count = stateLock.withLock { () -> Int in
             _requestCount += 1
@@ -827,8 +854,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
         }
         do {
             var finish = FinishReason.eos
-            let (_, t) = try e.generateTokens(prompt: prompt, options: o,
-                                              isCancelled: { stop.matched != nil || c.clientGone() }) { event in
+            let (_, t) = try generate(e, prompt, o, isCancelled: { stop.matched != nil || c.clientGone() }) { event in
                 for ev in stop.filter(event) { switch ev {
                 case .reasoning(let s):
                     if req.stream { send(OpenAIAPI.chunk(id: id, model: model, created: created, reasoning: s)) }
@@ -896,7 +922,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
         if stream { c.startPings(ResponsesAPI.ping, every: config.pingInterval) }
         do {
             var finish = FinishReason.eos
-            let (_, t) = try e.generateTokens(prompt: prompt, options: o, isCancelled: { c.clientGone() }) { event in
+            let (_, t) = try generate(e, prompt, o, isCancelled: { c.clientGone() }) { event in
                 switch event {
                 case .token: tokens += 1
                 case .reasoning(let s): reasoningTokens = tokens; send(enc.reasoning(s))
@@ -949,8 +975,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
         }
         do {
             var finish = FinishReason.eos
-            let (_, t) = try e.generateTokens(prompt: prompt, options: o,
-                                              isCancelled: { stop.matched != nil || c.clientGone() }) { event in
+            let (_, t) = try generate(e, prompt, o, isCancelled: { stop.matched != nil || c.clientGone() }) { event in
                 for ev in stop.filter(event) { switch ev {
                 case .reasoning(let s): if req.stream { c.write(enc.reasoning(s)) } else { reasoning += s }
                 case .content(let s): if req.stream { c.write(enc.text(s)) } else { content += s }

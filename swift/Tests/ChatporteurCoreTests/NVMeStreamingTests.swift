@@ -11,6 +11,24 @@ final class Box<T>: @unchecked Sendable {
     var all: [T] { lock.lock(); defer { lock.unlock() }; return items }
 }
 
+/// Reads files normally, except that a read at a chosen offset (or any read) hangs until `answer()`.
+final class StallingSSD: @unchecked Sendable {
+    private let cond = NSCondition()
+    private var stalls = false, offset: Int?, _reads = 0
+    var reads: Int { cond.withLock { _reads } }
+    func stall(at offset: Int? = nil) { cond.withLock { stalls = true; self.offset = offset } }
+    func answer() { cond.withLock { stalls = false; cond.broadcast() } }
+    var read: @Sendable (Int32, UnsafeMutableRawPointer, Int, off_t) -> Int {
+        { [self] fd, dst, count, at in
+            cond.withLock {
+                _reads += 1
+                while stalls && (offset == nil || offset == Int(at)) { cond.wait() }
+            }
+            return pread(fd, dst, count, at)
+        }
+    }
+}
+
 final class NVMeStreamingTests: XCTestCase {
     static var cfg: MistralModelConfig { EngineTests.cfg }
     var moeLayers: [Int] { Self.cfg.layerSpecs.filter(\.isMoE).map(\.index) }
@@ -803,5 +821,82 @@ final class NVMeStreamingTests: XCTestCase {
         try h.write(contentsOf: good)
         try h.close()
         XCTAssertEqual(try greedy(e), expected)
+    }
+
+    // MARK: Reads that never return
+
+    func testStalledReadGivesUpAndBlocksTheSlabsUntilItReturns() throws {
+        let dir = try makeCheckpoint(), packed = dir + "/packed"
+        let layout = try XCTUnwrap(PackedExpertsWriter.packCheckpoint(modelDirectory: dir, to: packed).layer(moeLayers[0]))
+        let good = try Data(contentsOf: URL(fileURLWithPath: packed + "/" + layout.file))
+        let ssd = StallingSSD()
+        defer { ssd.answer() }
+        let streamer = try PreadExpertStreamer(directory: packed)
+        streamer.readCall = ssd.read
+        streamer.stallSeconds = 0.2
+        let layer = try StreamedExpertLayer(context: TS.ctx, streamer: streamer, layer: moeLayers[0], hotSlots: 3, coldSlots: 4)
+
+        ssd.stall(at: layout.fileOffset(expert: 5))
+        XCTAssertThrowsError(try layer.resolve(expertIds: [0, 5, 7])) {
+            XCTAssertTrue("\($0)".contains(layout.file), "\($0)")
+        }
+        XCTAssertEqual(layer.residentExpertsByHeat(), [])
+        // Expert 9 is readable, but the late read could still overwrite its slot.
+        let before = ssd.reads
+        XCTAssertThrowsError(try layer.resolve(expertIds: [9]))
+        XCTAssertEqual(ssd.reads, before, "refused without reading")
+
+        ssd.answer()
+        let deadline = Date() + 5
+        while (try? streamer.checkNotStalled()) == nil, Date() < deadline { usleep(1000) }
+        for (e, slot) in zip([0, 5, 7], try layer.resolve(expertIds: [0, 5, 7])) {
+            let off = layout.fileOffset(expert: e)
+            XCTAssertEqual(Data(bytes: layer.slab.pointer(slot: Int(slot)), count: layout.payloadBytes),
+                           good.subdata(in: off..<(off + layout.payloadBytes)), "expert \(e)")
+        }
+    }
+
+    /// Slow is not stalled: a batch may take longer than the limit while its reads keep finishing.
+    func testSlowReadsAreNotStalled() throws {
+        let dir = try makeCheckpoint(), packed = dir + "/packed"
+        try PackedExpertsWriter.packCheckpoint(modelDirectory: dir, to: packed)
+        let streamer = try PreadExpertStreamer(directory: packed), oneAtATime = NSLock()
+        streamer.stallSeconds = 0.4
+        streamer.readCall = { fd, dst, count, offset in
+            oneAtATime.withLock { usleep(100_000); return pread(fd, dst, count, offset) }
+        }
+        let layer = try StreamedExpertLayer(context: TS.ctx, streamer: streamer, layer: moeLayers[0], hotSlots: 10, coldSlots: 4)
+        let start = Date()
+        _ = try layer.resolve(expertIds: (0..<10).map(Int32.init))
+        XCTAssertGreaterThan(Date().timeIntervalSince(start), 0.8)
+    }
+
+    func testStalledReadEndsTheReplyAndLetsTheModelUnload() throws {
+        let dir = try makeCheckpoint(), packed = dir + "/packed"
+        try PackedExpertsWriter.packCheckpoint(modelDirectory: dir, to: packed)
+        let expected = try greedy(load(dir))
+        let ssd = StallingSSD()
+        defer { ssd.answer() }
+        let e = try load(dir, packed: packed), streamer = try XCTUnwrap(e.streamer)
+        streamer.readCall = ssd.read
+        streamer.stallSeconds = 0.2
+        ssd.stall()
+        XCTAssertThrowsError(try greedy(e))
+        XCTAssertThrowsError(try greedy(e), "the read is still pending")
+
+        ssd.answer()
+        let deadline = Date() + 5
+        while (try? streamer.checkNotStalled()) == nil, Date() < deadline { usleep(1000) }
+        XCTAssertEqual(try greedy(e), expected, "usable again once the read has returned")
+
+        var other: MistralEngine? = try load(dir, packed: packed)
+        other?.streamer?.readCall = ssd.read
+        other?.streamer?.stallSeconds = 0.2
+        ssd.stall()
+        XCTAssertThrowsError(try greedy(XCTUnwrap(other)))
+        let released = expectation(description: "unloaded while the read is still pending")
+        DispatchQueue.global().async { [engine = other] in engine?.releaseResources(); released.fulfill() }
+        wait(for: [released], timeout: 5)
+        other = nil
     }
 }

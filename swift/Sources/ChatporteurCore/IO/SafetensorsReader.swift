@@ -7,6 +7,7 @@ public enum SafetensorsError: Error, LocalizedError, CustomStringConvertible {
     case badHeader(String)
     case missingTensor(String)
     case dtype(String)
+    case stalled(file: String)
 
     public var description: String {
         switch self {
@@ -14,6 +15,8 @@ public enum SafetensorsError: Error, LocalizedError, CustomStringConvertible {
         case .badHeader(let s): return "safetensors header: \(s)"
         case .missingTensor(let s): return "missing tensor \(s)"
         case .dtype(let s): return "dtype: \(s)"
+        case .stalled(let file):
+            return "The SSD stopped answering while the model was reading \(file). Try again. If this comes back, restart your Mac."
         }
     }
 

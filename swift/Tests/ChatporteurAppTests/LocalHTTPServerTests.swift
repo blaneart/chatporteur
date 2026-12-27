@@ -1,6 +1,6 @@
 import Darwin
 import Foundation
-import ChatporteurCore
+@testable import ChatporteurCore
 import XCTest
 @testable import ChatporteurAppCore
 
@@ -462,15 +462,16 @@ final class LocalHTTPServerTests: XCTestCase {
 
     func testActiveRequestsAreCountedWhileTheModelAnswers() async throws {
         final class Seen: @unchecked Sendable {
-            private let lock = NSLock(); private var values: [Int] = []
-            func add(_ n: Int) { lock.withLock { values.append(n) } }
-            var all: [Int] { lock.withLock { values } }
+            private let lock = NSLock(); private var values: [String] = []
+            func add(_ s: String) { lock.withLock { values.append(s) } }
+            var all: [String] { lock.withLock { values } }
         }
         let tok = try makeSyntheticTokenizer(in: tmp)
         let server = try LocalHTTPServer(config: LocalServerConfig(host: "127.0.0.1", port: 0, autoPickPort: false))
         defer { server.stop() }
         let seen = Seen()
-        server.onActivityChanged = { [unowned server] in seen.add(server.activeRequests) }
+        server.onActivityChanged = { [unowned server] in seen.add("\(server.activeRequests)\(server.isReadingPrompt ? " reading" : "")") }
+        let request = ["1", "1 reading", "1", "0"]
         server.attach(try makeTinyEngine(tokenizer: tok), name: "tiny")
         server.start()
         let base = "http://127.0.0.1:\(server.boundPort)"
@@ -481,17 +482,54 @@ final class LocalHTTPServerTests: XCTestCase {
             try Self.jsonData(["max_tokens": 2, "temperature": 0, "messages": [["role": "user", "content": content]]])
         }
         _ = try await Self.post(base + "/v1/chat/completions", body: body("hello"))
-        try await settled(2)
-        XCTAssertEqual(seen.all, [1, 0])
-        _ = try await Self.post(base + "/v1/messages", body: body("hello"))
         try await settled(4)
-        XCTAssertEqual(seen.all, [1, 0, 1, 0])
+        XCTAssertEqual(seen.all, request)
+        _ = try await Self.post(base + "/v1/messages", body: body("hello"))
+        try await settled(8)
+        XCTAssertEqual(seen.all, request + request)
         _ = try await Self.post(base + "/v1/responses", body: Self.jsonData(["max_output_tokens": 2, "input": "hello"]))
-        try await settled(6)
-        XCTAssertEqual(seen.all, [1, 0, 1, 0, 1, 0])
+        try await settled(12)
+        XCTAssertEqual(seen.all, request + request + request)
         let (rejected, _) = try await Self.post(base + "/v1/messages", body: body(String(repeating: "a", count: 400)))
         XCTAssertEqual(rejected, 400)
-        XCTAssertEqual(seen.all, [1, 0, 1, 0, 1, 0], "a rejected request never reaches the model")
+        XCTAssertEqual(seen.all.count, 12, "a rejected request never reaches the model")
+    }
+
+    /// A read that never returns must reach the client as an error, not leave it waiting.
+    func testStalledReadIsReportedToTheClient() async throws {
+        let cfg = MistralModelConfig.synthetic(pattern: "M-M*E", hidden: 256, vocab: 512, experts: 64, topK: 4)
+        let store = try SyntheticCheckpoint.build(config: cfg, context: MetalContext.shared(), seed: 7)
+        try store.writeSafetensors(path: tmp + "/model.safetensors")
+        try JSONEncoder().encode(cfg).write(to: URL(fileURLWithPath: tmp + "/config.json"))
+        try PackedExpertsWriter.packCheckpoint(modelDirectory: tmp, to: tmp + "/packed")
+        var opts = EngineOptions()
+        opts.maxContext = 256
+        opts.packedExpertsDirectory = tmp + "/packed"
+        opts.hotSlots = 6
+        let engine = try MistralEngine(config: cfg, weights: store, tokenizer: makeSyntheticTokenizer(in: tmp), options: opts,
+                                       context: MetalContext.shared())
+        let streamer = try XCTUnwrap(engine.streamer), pending = DispatchSemaphore(value: 0)
+        streamer.stallSeconds = 0.3
+        streamer.readCall = { fd, dst, count, offset in
+            pending.wait(); pending.signal()
+            return pread(fd, dst, count, offset)
+        }
+        defer { pending.signal() }
+        let server = try LocalHTTPServer(config: LocalServerConfig(host: "127.0.0.1", port: 0, autoPickPort: false))
+        defer { server.stop() }
+        server.attach(engine, name: "tiny")
+        server.start()
+        for (path, stream) in [("chat/completions", true), ("chat/completions", false), ("messages", true), ("responses", true)] {
+            let key = path == "responses" ? "input" : "messages"
+            let value: Any = path == "responses" ? "hello" : [["role": "user", "content": "hello"]]
+            let body = try Self.jsonData(["max_tokens": 2, "stream": stream, key: value])
+            let (status, data) = try await Self.post("http://127.0.0.1:\(server.boundPort)/v1/\(path)", body: body)
+            XCTAssertEqual(status, stream ? 200 : 500)
+            XCTAssertTrue(String(decoding: data, as: UTF8.self).contains("The SSD stopped answering"), path)
+        }
+        for _ in 0..<200 where server.activeRequests > 0 { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(server.activeRequests, 0)
+        XCTAssertFalse(server.isReadingPrompt)
     }
 
     @MainActor

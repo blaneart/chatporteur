@@ -595,6 +595,7 @@ public final class AppState {
     private var apiServerRequestedPort: Int?
     /// API requests being answered or waiting for their turn.
     public private(set) var activeAPIRequests = 0
+    public private(set) var isReadingAPIPrompt = false
     public private(set) var isCancellingLoad = false
     /// Keeps App Nap from slowing the server down while no window is open.
     private var apiServerActivity: NSObjectProtocol?
@@ -2070,8 +2071,9 @@ public final class AppState {
             if !loadState.isReady { return "Ready on port \(port), loads \(selectedModel.label) when used" }
             switch activeAPIRequests {
             case 0: return "Ready on port \(port)"
-            case 1: return "Answering a request"
-            case let n: return "Answering a request, \(n - 1) waiting"   // the model takes one at a time
+            case let n:
+                let doing = isReadingAPIPrompt ? "Reading the prompt" : "Answering a request"
+                return n == 1 ? doing : "\(doing), \(n - 1) waiting"   // the model takes one at a time
             }
         case .stopped:
             if !apiServerEnabled { return "Server is off" }
@@ -2141,6 +2143,8 @@ public final class AppState {
                     guard let self, let server, self.apiServer === server else { return }
                     let active = server.activeRequests
                     if self.activeAPIRequests != active { self.activeAPIRequests = active }
+                    let reading = server.isReadingPrompt
+                    if self.isReadingAPIPrompt != reading { self.isReadingAPIPrompt = reading }
                 }
             }
             server.onEngineNeeded = { [weak self, weak server] in
@@ -2180,6 +2184,7 @@ public final class AppState {
         apiServerRequestedPort = nil
         apiServerStatus = .stopped
         activeAPIRequests = 0
+        isReadingAPIPrompt = false
         if let activity = apiServerActivity { ProcessInfo.processInfo.endActivity(activity) }
         apiServerActivity = nil
     }

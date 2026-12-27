@@ -76,6 +76,12 @@ public final class PreadExpertStreamer: @unchecked Sendable {
     private let lock = NSLock()
     private var _stats = Stats()
     private let ioQueue = DispatchQueue(label: "chatporteur.nvme-io", qos: .userInitiated, attributes: .concurrent)
+    /// Files with a read that ran into `stallSeconds` and hasn't returned since, by batch.
+    private var stalled: [ObjectIdentifier: String] = [:]
+    /// How long a batch may go without finishing a single read before it counts as stalled. Each read is under 2 MiB.
+    var stallSeconds = 30.0
+    /// `pread(2)`. Tests replace it to simulate an SSD that stops answering.
+    var readCall: @Sendable (Int32, UnsafeMutableRawPointer, Int, off_t) -> Int = { pread($0, $1, $2, $3) }
 
     public init(directory: String, noCache: Bool = true) throws {
         self.directory = directory
@@ -100,6 +106,84 @@ public final class PreadExpertStreamer: @unchecked Sendable {
     }
 
     public func layout(_ layer: Int) -> PackedLayer? { manifest.layer(layer) }
+
+    /// Throws while a stalled read is still pending. It can write into its slot at any time, so nothing may use the slabs.
+    public func checkNotStalled() throws {
+        if let file = lock.withLock({ stalled.values.first }) { throw SafetensorsError.stalled(file: file) }
+    }
+
+    private struct ReadItem: Sendable {
+        let fd: Int32, dst: UInt, off: Int, len: Int, layer: Int, expert: Int
+    }
+
+    /// What the caller and the reading threads share. The threads keep it alive, since a stalled read outlives its caller.
+    private final class ReadBatch: @unchecked Sendable {
+        let items: [ReadItem]
+        let done = DispatchSemaphore(value: 0)
+        private let slabs: [MTLBuffer]   // a late read still writes here
+        private let lock = NSLock()
+        private var results: [Int32?]    // errno, or 0 for a complete read
+        private var finished = 0
+        var isDone = false               // guarded by the streamer's lock
+
+        init(_ items: [ReadItem], slabs: [MTLBuffer]) {
+            self.items = items
+            self.slabs = slabs
+            results = Array(repeating: nil, count: items.count)
+        }
+
+        func finish(_ i: Int, _ error: Int32) { lock.withLock { results[i] = error; finished += 1 } }
+        var finishedCount: Int { lock.withLock { finished } }
+        var firstPending: ReadItem? { lock.withLock { results.firstIndex { $0 == nil }.map { items[$0] } } }
+        var failure: (item: ReadItem, error: Int32)? {
+            lock.withLock { results.firstIndex { ($0 ?? 0) != 0 }.map { (items[$0], results[$0]!) } }
+        }
+    }
+
+    /// Run the reads side by side and wait for them. macOS can leave a `pread` hanging forever and nothing can interrupt it,
+    /// so they run on other threads, and this gives up once `stallSeconds` pass without any of them finishing.
+    private func read(_ items: [ReadItem], into slabs: [MTLBuffer]) throws {
+        try checkNotStalled()
+        let batch = ReadBatch(items, slabs: slabs), readCall = readCall
+        let qos = DispatchQoS(qosClass: DispatchQoS.QoSClass(rawValue: qos_class_self()) ?? .userInitiated, relativePriority: 0)
+        ioQueue.async(execute: DispatchWorkItem(qos: qos, flags: .enforceQoS) { [self] in
+            DispatchQueue.concurrentPerform(iterations: batch.items.count) { i in
+                let item = batch.items[i], dst = UnsafeMutableRawPointer(bitPattern: item.dst)!
+                var done = 0
+                while done < item.len {
+                    let n = readCall(item.fd, dst + done, item.len - done, off_t(item.off + done))
+                    if n <= 0 {
+                        if n < 0 && errno == EINTR { continue }
+                        batch.finish(i, n == 0 ? EIO : errno)
+                        return
+                    }
+                    done += n
+                }
+                batch.finish(i, 0)
+            }
+            lock.withLock {
+                batch.isDone = true
+                stalled[ObjectIdentifier(batch)] = nil
+            }
+            batch.done.signal()
+        })
+        var finished = 0
+        while batch.done.wait(timeout: .now() + stallSeconds) == .timedOut {
+            let now = batch.finishedCount
+            if now == finished, let item = batch.firstPending {
+                let file = manifest.layer(item.layer)?.file ?? "layer \(item.layer)"
+                let gaveUp = lock.withLock {
+                    if !batch.isDone { stalled[ObjectIdentifier(batch)] = file }
+                    return !batch.isDone
+                }
+                if gaveUp { throw SafetensorsError.stalled(file: file) }
+            }
+            finished = now
+        }
+        if let (item, error) = batch.failure {
+            throw SafetensorsError.io("pread layer \(item.layer) expert \(item.expert): \(String(cString: strerror(error)))")
+        }
+    }
 
     /// Hint the kernel to start fetching these experts (`F_RDADVISE`).
     public func prefetch(layer: Int, experts: [Int]) {
@@ -140,7 +224,7 @@ public final class PreadExpertStreamer: @unchecked Sendable {
         // - For larger batches (>= 6), split reads >= 2 MiB into 1 MiB page-aligned chunks (with >= 512 KiB tail)
         //   and sort by ascending fileOffset to maximize Apple NVMe throughput (+6-8% cold bandwidth).
         let splitTwoHalves = jobs.count <= 5
-        var items: [(dst: UInt, off: Int, len: Int, expert: Int)] = []
+        var items: [ReadItem] = []
         items.reserveCapacity(jobs.count * (splitTwoHalves ? 2 : 3))
         var totalBytes = 0
         for j in jobs {
@@ -152,48 +236,28 @@ public final class PreadExpertStreamer: @unchecked Sendable {
                 if splitTwoHalves {
                     let half = (len / 2) & ~(PackedExperts.pageSize - 1)
                     if half > 0 && half < len {
-                        items.append((dst, off, half, j.expert))
-                        items.append((dst + UInt(half), off + half, len - half, j.expert))
+                        items.append(ReadItem(fd: fd, dst: dst, off: off, len: half, layer: layer, expert: j.expert))
+                        items.append(ReadItem(fd: fd, dst: dst + UInt(half), off: off + half, len: len - half, layer: layer, expert: j.expert))
                         continue
                     }
                 } else {
                     var cur = 0
                     while len - cur >= Self.chunkReadBytes + Self.minTailChunkBytes {
-                        items.append((dst + UInt(cur), off + cur, Self.chunkReadBytes, j.expert))
+                        items.append(ReadItem(fd: fd, dst: dst + UInt(cur), off: off + cur, len: Self.chunkReadBytes, layer: layer, expert: j.expert))
                         cur += Self.chunkReadBytes
                     }
-                    items.append((dst + UInt(cur), off + cur, len - cur, j.expert))
+                    items.append(ReadItem(fd: fd, dst: dst + UInt(cur), off: off + cur, len: len - cur, layer: layer, expert: j.expert))
                     continue
                 }
             }
-            items.append((dst, off, len, j.expert))
+            items.append(ReadItem(fd: fd, dst: dst, off: off, len: len, layer: layer, expert: j.expert))
         }
         if items.count > 1 {
             items.sort { $0.off < $1.off }
         }
 
-        let workItems = items
-        let failures = UnsafeMutablePointer<Int32>.allocate(capacity: workItems.count)
-        failures.initialize(repeating: 0, count: workItems.count)
-        defer { failures.deallocate() }
-        let sendableFail = UInt(bitPattern: failures)
-        DispatchQueue.concurrentPerform(iterations: workItems.count) { i in
-            let item = workItems[i]
-            let dst = UnsafeMutableRawPointer(bitPattern: item.dst)!
-            var done = 0
-            while done < item.len {
-                let n = pread(fd, dst + done, item.len - done, off_t(item.off + done))
-                if n <= 0 {
-                    if n < 0 && errno == EINTR { continue }
-                    UnsafeMutablePointer<Int32>(bitPattern: sendableFail)![i] = n == 0 ? EIO : errno
-                    return
-                }
-                done += n
-            }
-        }
-        for i in 0..<workItems.count where failures[i] != 0 {
-            throw SafetensorsError.io("pread layer \(layer) expert \(workItems[i].expert): \(String(cString: strerror(failures[i])))")
-        }
+        let slabs: [MTLBuffer] = [hotSlab.buffer] + (coldSlab.map { [$0.buffer] } ?? [])
+        try read(items, into: slabs)
         let dt = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e9
         lock.lock()
         _stats.reads += jobs.count
@@ -243,7 +307,7 @@ public final class PreadExpertStreamer: @unchecked Sendable {
         let t0 = DispatchTime.now().uptimeNanoseconds
 
         let splitTwoHalves = items.count <= 5
-        var work: [(fd: Int32, dst: UInt, off: Int, len: Int, layer: Int, expert: Int)] = []
+        var work: [ReadItem] = []
         work.reserveCapacity(items.count * (splitTwoHalves ? 2 : 3))
         var totalBytes = 0
         for it in items {
@@ -258,21 +322,21 @@ public final class PreadExpertStreamer: @unchecked Sendable {
                 if splitTwoHalves {
                     let half = (len / 2) & ~(PackedExperts.pageSize - 1)
                     if half > 0 && half < len {
-                        work.append((fd, dst, off, half, it.layer, it.expert))
-                        work.append((fd, dst + UInt(half), off + half, len - half, it.layer, it.expert))
+                        work.append(ReadItem(fd: fd, dst: dst, off: off, len: half, layer: it.layer, expert: it.expert))
+                        work.append(ReadItem(fd: fd, dst: dst + UInt(half), off: off + half, len: len - half, layer: it.layer, expert: it.expert))
                         continue
                     }
                 } else {
                     var cur = 0
                     while len - cur >= Self.chunkReadBytes + Self.minTailChunkBytes {
-                        work.append((fd, dst + UInt(cur), off + cur, Self.chunkReadBytes, it.layer, it.expert))
+                        work.append(ReadItem(fd: fd, dst: dst + UInt(cur), off: off + cur, len: Self.chunkReadBytes, layer: it.layer, expert: it.expert))
                         cur += Self.chunkReadBytes
                     }
-                    work.append((fd, dst + UInt(cur), off + cur, len - cur, it.layer, it.expert))
+                    work.append(ReadItem(fd: fd, dst: dst + UInt(cur), off: off + cur, len: len - cur, layer: it.layer, expert: it.expert))
                     continue
                 }
             }
-            work.append((fd, dst, off, len, it.layer, it.expert))
+            work.append(ReadItem(fd: fd, dst: dst, off: off, len: len, layer: it.layer, expert: it.expert))
         }
         if work.count > 1 {
             work.sort { a, b in
@@ -281,28 +345,7 @@ public final class PreadExpertStreamer: @unchecked Sendable {
             }
         }
 
-        let workItems = work
-        let failures = UnsafeMutablePointer<Int32>.allocate(capacity: workItems.count)
-        failures.initialize(repeating: 0, count: workItems.count)
-        defer { failures.deallocate() }
-        let sendableFail = UInt(bitPattern: failures)
-        DispatchQueue.concurrentPerform(iterations: workItems.count) { i in
-            let item = workItems[i]
-            let dst = UnsafeMutableRawPointer(bitPattern: item.dst)!
-            var done = 0
-            while done < item.len {
-                let n = pread(item.fd, dst + done, item.len - done, off_t(item.off + done))
-                if n <= 0 {
-                    if n < 0 && errno == EINTR { continue }
-                    UnsafeMutablePointer<Int32>(bitPattern: sendableFail)![i] = n == 0 ? EIO : errno
-                    return
-                }
-                done += n
-            }
-        }
-        for i in 0..<workItems.count where failures[i] != 0 {
-            throw SafetensorsError.io("pread layer \(workItems[i].layer) expert \(workItems[i].expert): \(String(cString: strerror(failures[i])))")
-        }
+        try read(work, into: [coldSlab.buffer])
         let dt = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e9
         lock.lock()
         _stats.reads += items.count

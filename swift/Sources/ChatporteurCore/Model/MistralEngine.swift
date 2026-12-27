@@ -3944,6 +3944,7 @@ public final class MistralEngine: @unchecked Sendable {
         lockEngine(); defer { generationLock.unlock() }
         guard !isReleased else { throw MetalError.unsupported("engine unloaded") }
         guard !prompt.isEmpty else { throw MetalError.unsupported("empty prompt") }
+        try streamer?.checkNotStalled()
         if !scheduledImages.isEmpty && visionEncoder == nil { throw VisionImageError.visionUnsupported }
         measureContextRowsThatFit()
         let allocatedBefore = allocatedWithoutContext
