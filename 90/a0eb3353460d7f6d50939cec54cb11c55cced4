@@ -1,0 +1,23 @@
+README.md
+  s_c58151de1d02e5::t_a5045a854e45ed 75
+docs/BENCHMARKS.md
+  s_c58151de1d02e5::t_63b0c7b5526476 396-411
+docs/DESIGN.md
+  s_c58151de1d02e5::t_a01a263b03401d 127-139
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "90a0eb3353460d7f6d50939cec54cb11c55cced4",
+  "prompts": {},
+  "sessions": {
+    "s_c58151de1d02e5": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ca9b98b7-4985-4a17-8771-3a2d1888e465",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
