@@ -1,0 +1,33 @@
+swift/Sources/ChatporteurAppCore/AppState.swift
+  s_c58151de1d02e5::t_d5a5edacba1722 2390-2391,2403-2407
+swift/Sources/ChatporteurCLI/main.swift
+  s_c58151de1d02e5::t_09c656e4360653 1128
+swift/Sources/ChatporteurCore/Cache/LFRUExpertCache.swift
+  s_c58151de1d02e5::t_055c2c13a6fc2b 477-479,543-546,551-552,566,568
+swift/Sources/ChatporteurCore/IO/PackedExpertsLayout.swift
+  s_c58151de1d02e5::t_3cb5e0cdc15fa8 175-179
+swift/Sources/ChatporteurCore/Model/MistralEngine.swift
+  s_c58151de1d02e5::t_ff99dd403d4692 27-28,43-45,130-131,136,141,174-190,395,449-450,730-731,747-748,770-776,782-786,789,1016-1024,1034-1036,1077,2389-2400,2402-2419,2438-2439,2447,2501,2530-2569,2583,2601,2604,3012-3095,3099-3100,3161-3187,3202,3264,3338,3353,3355-3371,3373-3379,3381-3384,3394-3397,3420,3424
+swift/Sources/ChatporteurCore/Model/MistralModelConfig.swift
+  s_c58151de1d02e5::t_9d677104374df7 456-457
+swift/Tests/ChatporteurCoreTests/IOTests.swift
+  s_c58151de1d02e5::t_0637b8506c31ab 482-496
+swift/Tests/ChatporteurCoreTests/OriginalPromptChunkTests.swift
+  s_c58151de1d02e5::t_eabb3f1c43849e 33,40-43,75-186,188,191-235,239,248-249,252,259-261,263-265
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "fa9017dbd0254ce786f13240d0ce8b2bf509126a",
+  "prompts": {},
+  "sessions": {
+    "s_c58151de1d02e5": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ca9b98b7-4985-4a17-8771-3a2d1888e465",
+        "model": "unknown"
+      },
+      "human_author": "Artem Blanar <53476597+blaneart@users.noreply.github.com>"
+    }
+  }
+}
