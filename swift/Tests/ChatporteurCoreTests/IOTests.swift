@@ -479,6 +479,21 @@ final class IOTests: XCTestCase {
             XCTAssertEqual(covered[i], scores[i] > 0 ? 1 : 0, "slot \(i) must be covered exactly once iff active")
         }
 
+        // With a staging slab, the layer's own slots come first, and the rest alternates between the slab's two halves.
+        let own = try StreamedExpertLayer(context: TS.ctx, streamer: st, layer: 0, hotSlots: 4, coldSlots: 1)
+        _ = try own.resolve(expertIds: [2, 5])
+        let staged = own.planResolveWaves(expertIds: ids, scores: scores, staging: 3)
+        XCTAssertEqual(staged.count, 4, "the layer's slots, then 7 cold misses by 3")
+        XCTAssertTrue(staged[0].jobs.allSatisfy { !$0.isCold } && staged[0].slots.allSatisfy { $0 < 4 })
+        XCTAssertEqual(staged.dropFirst().map { $0.jobs.map(\.slot) }, [[0, 1, 2], [3, 4, 5], [0]])
+        XCTAssertTrue(staged.dropFirst().allSatisfy { $0.jobs.allSatisfy(\.isCold) })
+        for i in 0..<ids.count {
+            XCTAssertEqual(staged.filter { $0.slots[i] >= 0 }.count, scores[i] > 0 ? 1 : 0, "slot \(i)")
+            for w in staged.dropFirst() where w.slots[i] >= 0 {
+                XCTAssertEqual(w.jobs.first { $0.slot == Int(w.slots[i]) }?.expert, Int(ids[i]))
+            }
+        }
+
         // Verify SelfSpecPrefetcher 80-slot Region A/B split (20 fallback / 60 prefetch) and priority diagnostics
         let shared80 = try SharedColdSlab(context: TS.ctx, recordBytes: layout.recordBytes, slots: 80)
         let pf = try XCTUnwrap(SelfSpecPrefetcher(streamer: st, coldSlab: shared80, numLayers: 4))

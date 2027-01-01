@@ -453,7 +453,8 @@ public struct MistralModelConfig: Codable, Sendable, Equatable {
         return rows * (floats + 2) * 4                                                // and the token and image row numbers
     }
 
-    /// Everything the default options add for reading long prompts on Flash.
+    /// Everything the default options add for reading long prompts on Flash. Nano's original weights also need
+    /// `PackedExperts.promptStagingBytes`.
     public var streamedChunkBytes: Int {
         let o = EngineOptions(), rows = o.streamedPrefillChunkRows
         return longChunkBytes(rows: rows) + (o.pairPromptChunks ? chunkPairBytes(rows: rows) : 0)

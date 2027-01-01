@@ -474,7 +474,9 @@ public final class StreamedExpertLayer: @unchecked Sendable {
     /// - Remaining unique cold misses are sorted by ascending `expertId` (ascending LBA order) and partitioned into
     ///   waves of size `<= coldSlots`; Wave `w >= 1` carries ONLY wave `w`'s cold misses (`-1` everywhere else).
     /// - Always returns at least one wave (Wave 0).
-    public func planResolveWaves(expertIds: [Int32], scores: [Float]? = nil) -> [PrefillWave] {
+    /// - With `staging`, Wave 0 carries no cold misses. The later waves take up to `staging` each and alternate between slots
+    ///   `0 ..< staging` and `staging ..< 2 * staging` of a separate slab, so one wave can be read while another is in use.
+    public func planResolveWaves(expertIds: [Int32], scores: [Float]? = nil, staging: Int? = nil) -> [PrefillWave] {
         var unique: [Int] = []
         var occ: [UInt32] = []
         var weightSum: [Float] = []
@@ -538,15 +540,16 @@ public final class StreamedExpertLayer: @unchecked Sendable {
 
         if coldMisses.count > 1 { coldMisses.sort() }
 
-        let useShared = sharedColdSlab != nil
-        let waveCap = max(1, coldSlots)
-        let numWaves = max(1, (coldMisses.count + waveCap - 1) / waveCap)
+        let useShared = staging != nil || sharedColdSlab != nil
+        let waveCap = max(1, staging ?? coldSlots)
+        let coldWaves = (coldMisses.count + waveCap - 1) / waveCap
+        let numWaves = staging != nil ? 1 + coldWaves : max(1, coldWaves)
         var waves: [PrefillWave] = []
         waves.reserveCapacity(numWaves)
 
         for w in 0..<numWaves {
-            let start = w * waveCap
-            let end = min(coldMisses.count, start + waveCap)
+            let start = max(0, staging != nil ? w - 1 : w) * waveCap
+            let end = staging != nil && w == 0 ? 0 : min(coldMisses.count, start + waveCap)
             var waveMapping: [Int: Int32]
             var waveJobs: [PreadExpertStreamer.LoadJob]
             if w == 0 {
@@ -560,9 +563,9 @@ public final class StreamedExpertLayer: @unchecked Sendable {
                 waveMapping.reserveCapacity(waveMapping.count + (end - start))
                 waveJobs.reserveCapacity(waveJobs.count + (end - start))
                 for idx in start..<end {
-                    let coldIdx = idx - start
+                    let coldIdx = idx - start + (staging != nil && w % 2 == 0 ? waveCap : 0)
                     let e = coldMisses[idx]
-                    let globalSlot = hotSlots + coldIdx
+                    let globalSlot = staging != nil ? coldIdx : hotSlots + coldIdx
                     waveMapping[e] = Int32(globalSlot)
                     waveJobs.append(.init(expert: e, slot: useShared ? coldIdx : globalSlot, isCold: useShared))
                 }

@@ -1125,6 +1125,7 @@ func generate(_ dir: String, _ args: [String]) throws {
     if let cs = flagValue(args, "--cold-slots").flatMap(Int.init) { eo.coldSlots = cs }
     if let rows = flagValue(args, "--prompt-rows").flatMap(Int.init) { eo.prefillChunkRows = rows; eo.streamedPrefillChunkRows = rows }
     eo.pairPromptChunks = !args.contains("--no-pair-chunks")
+    if let n = flagValue(args, "--staging-slots").flatMap(Int.init) { eo.promptStagingSlots = n }
     if args.contains("--allow-os-cache") { eo.noCacheStreaming = false }
     if args.contains("--no-shared-cold") { eo.sharedColdSlab = false }
     if let eb = flagValue(args, "--early-boost").flatMap(Double.init) { eo.earlyLayerBoost = eb }

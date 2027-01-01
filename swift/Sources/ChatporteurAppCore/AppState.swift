@@ -2387,8 +2387,8 @@ public final class AppState {
                 }
                 let readsMXFP4 = manifest.map { PackedExperts.allMXFP4($0) } ?? false
                 let shortHeadroom = headroomBytes(chunkBytes: 0)
-                var headroom = headroomBytes(chunkBytes: readsLongChunks ? cfg.streamedChunkBytes
-                    : readsMXFP4 ? cfg.longChunkBytes(rows: EngineOptions().streamedPrefillChunkRows) : 0)
+                let stagingBytes = manifest.map { readsMXFP4 ? PackedExperts.promptStagingBytes($0) : 0 } ?? 0
+                var headroom = headroomBytes(chunkBytes: readsLongChunks || readsMXFP4 ? cfg.streamedChunkBytes + stagingBytes : 0)
                 if let m = manifest, !m.layers.isEmpty {
                     let sharedCold = m.layers.values.allSatisfy { $0.mode == "oqh2" }
                     var cold = sharedCold ? PackedExperts.sharedColdSlots(config: cfg)
@@ -2400,7 +2400,11 @@ public final class AppState {
                             earlyBoost: 1.5, headroomBytes: headroom)
                     }
                     var plan = planned()
-                    if plan == nil && readsMXFP4 {   // the engine then reads short chunks
+                    if plan == nil && readsMXFP4 {   // the engine then reads long chunks one by one, or else short ones
+                        headroom = headroomBytes(chunkBytes: cfg.longChunkBytes(rows: EngineOptions().streamedPrefillChunkRows))
+                        plan = planned()
+                    }
+                    if plan == nil && readsMXFP4 {
                         headroom = shortHeadroom
                         plan = planned()
                     }

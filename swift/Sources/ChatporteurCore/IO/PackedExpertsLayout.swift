@@ -172,6 +172,11 @@ public enum PackedExperts {
         cold = config.numExpertsPerTok
     }
 
+    /// What `PromptStaging` allocates for experts. The app budgets for it too.
+    public static func promptStagingBytes(_ manifest: PackedManifest, slots: Int = EngineOptions().promptStagingSlots) -> Int {
+        2 * slots * (manifest.layers.values.map(\.recordBytes).max() ?? 0)
+    }
+
     /// Staging slots in the single slab shared by all oQh2 layers. The engine allocates this many and the app budgets for
     /// it, so both must call this. 104 slots (~575 MB) gives ~78 Region B prefetch slots (> all ~68 row-0 misses across
     /// 36 Flash layers + early row-1 misses) and fits large wave-batched prefill chunks cleanly.

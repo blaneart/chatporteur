@@ -24,8 +24,8 @@ public struct EngineOptions: Sendable {
     /// far less: 181 GB for a 2,345-token prompt instead of 804 GB in chunks of 32. The activation buffers take
     /// 1.2 MB per token.
     public var streamedPrefillChunkRows: Int = 1_024
-    /// Read two neighbouring prompt chunks of streamed oQh2 experts (Flash) layer by layer, so an expert both need is read
-    /// once (`MistralEngine.encodePromptPair`). Same results: a 2,345-token prompt reads 138 GB instead of 181. A second set
+    /// Read two neighbouring prompt chunks of streamed oQh2 (Flash) or MXFP4 (Nano's original weights) experts layer by layer,
+    /// so an expert both need is read once (`MistralEngine.encodePromptPair`). Same results: a 2,345-token prompt reads 138 GB instead of 181. A second set
     /// of buffers takes about 0.2 MB per token of a chunk (`MistralModelConfig.chunkPairBytes`).
     public var pairPromptChunks = true
     /// Verify blocks of up to this many rows roll GDP state back from a per-row history (786 KB/row/layer, CPU
@@ -40,6 +40,9 @@ public struct EngineOptions: Sendable {
     /// this many GiB (`PackedExperts.planHotSlots`).
     public var ramBudgetGB: Double? = nil
     public var coldSlots: Int? = nil
+    /// Long prompt chunks of MXFP4 experts: how many experts to read from the SSD while the GPU works on as many others
+    /// (`PromptStaging`). All layers share the two sets.
+    public var promptStagingSlots: Int = 32
     public var noCacheStreaming: Bool = true
     /// Share a single global cold staging slab across all streamed oQh2 layers (frees ~3.5 GiB on Flash 422B).
     public var sharedColdSlab: Bool = true
@@ -124,15 +127,18 @@ final class GPUSession {
 
     /// Commit the current command buffer WITHOUT waiting so GPU compute overlaps CPU NVMe `pread`s,
     /// and open a fresh command buffer on the same FIFO command queue.
-    func commitAsync() throws {
+    @discardableResult
+    func commitAsync() throws -> MTLCommandBuffer {
         if encodingActive {
             encodingActive = false
             ke.encoder.endEncoding()
         }
+        let committed = cb
         cb.commit()
         inFlight.append(cb)
         (cb, ke) = try Self.make(ctx, lowLatency, qmvMaxRows, fastQMV, useTiledQMM, halfQ4Math)
         encodingActive = true
+        return committed
     }
 
     private func flush(midSync: Bool = false) throws {
@@ -162,6 +168,23 @@ final class GPUSession {
         // A session abandoned by an error may still have committed work. Buffers are unretained, so let it finish
         // before anything reallocates them.
         for b in inFlight { b.waitUntilCompleted() }
+    }
+}
+
+/// Where long prompt chunks put MXFP4 experts that a layer's own slots have no room for. The SSD fills one half while the
+/// GPU computes with the other. One layer uses it at a time.
+final class PromptStaging {
+    let slab: SharedColdSlab
+    let perHalf: Int
+    /// Slot numbers by half, then by chunk of a pair. The CPU writes one half's while the GPU reads the other's.
+    let slotIds: [[MTLBuffer]]
+
+    init(context: MetalContext, recordBytes: Int, perHalf: Int, chunks: Int, slotsPerChunk: Int) throws {
+        self.perHalf = perHalf
+        slab = try SharedColdSlab(context: context, recordBytes: recordBytes, slots: 2 * perHalf)
+        slotIds = try (0..<2).map { _ in
+            try (0..<chunks).map { _ in try context.makeBuffer(length: slotsPerChunk * 4, label: "staging.slots") }
+        }
     }
 }
 
@@ -369,7 +392,7 @@ public final class MistralEngine: @unchecked Sendable {
         var sel: MTLBuffer
         let denseH, moeLogits: MTLBuffer
         var moeIds, moeW, moeSlotIds: MTLBuffer
-        let routedIn: MTLBuffer
+        var routedIn: MTLBuffer
         var routedRot: MTLBuffer
         let moeH, routedOut, routedNormed, sharedH: MTLBuffer
         let partMax, partIdx, partSum, outIdx, outProb, logits: MTLBuffer
@@ -423,6 +446,8 @@ public final class MistralEngine: @unchecked Sendable {
     /// The buffers of a pair's other chunk; everything not listed as `var` in `Scratch` is shared. They trade places after
     /// each pair, because `scratch.hidden` must hold the latest rows.
     private(set) var pairScratch: Scratch?
+    /// For long prompt chunks of MXFP4 experts.
+    let promptStaging: PromptStaging?
     /// Widest verify block.
     let maxRows: Int
     /// Prefill / `forwardArgmax` chunk rows. May exceed `maxRows`.
@@ -702,7 +727,8 @@ public final class MistralEngine: @unchecked Sendable {
         }
         self.streamer = streamer
         let allOqh2 = streamer.map { !$0.manifest.layers.isEmpty && $0.manifest.layers.values.allSatisfy { $0.mode == "oqh2" } } ?? false
-        let longChunks = allOqh2 || (streamer.map { PackedExperts.allMXFP4($0.manifest) } ?? false)
+        let allMXFP4 = streamer.map { PackedExperts.allMXFP4($0.manifest) } ?? false
+        let longChunks = allOqh2 || allMXFP4
         let wanted = longChunks ? options.streamedPrefillChunkRows : min(options.prefillChunkRows, streamer == nil ? 1_024 : 8)
         let rows = max(1, min(1_024, wanted, maxRows < Self.blockRows ? maxRows : .max))
         var chunkRows = rows > Self.blockRows ? rows / Self.blockRows * Self.blockRows : rows
@@ -718,6 +744,8 @@ public final class MistralEngine: @unchecked Sendable {
             coldSlots = config.numExpertsPerTok * max(1, min(8, maxRows))
         }
         var sharedCold: SharedColdSlab? = nil
+        /// Whether there is room for what makes long chunks of streamed experts faster still: pairs, and staging for MXFP4.
+        var chunkExtras = true
 
         var hotSlotsByLayer: [Int: Int] = [:]
         var avgHotSlots = options.hotSlots
@@ -739,19 +767,26 @@ public final class MistralEngine: @unchecked Sendable {
             let kvBytes = config.kvCacheBytes(maxContext: maxCtx, includeMTP: willLoadMTP, maxRows: maxRows,
                                               fp8: usesFP8Cache)
             let verifyRows = maxRows
-            func plan(chunk: Int) -> [Int: Int]? {
-                let headroom = PackedExperts.headroomBytes(
-                    forKVCacheBytes: kvBytes, chunkBytes: config.longChunkBytes(rows: max(verifyRows, chunk))
-                        + (options.pairPromptChunks && allOqh2 ? config.chunkPairBytes(rows: chunk) : 0))
+            func plan(chunk: Int, extras: Bool) -> [Int: Int]? {
+                var chunkBytes = config.longChunkBytes(rows: max(verifyRows, chunk))
+                if extras && options.pairPromptChunks && longChunks { chunkBytes += config.chunkPairBytes(rows: chunk) }
+                if extras && allMXFP4 && chunk > Self.blockRows {
+                    chunkBytes += PackedExperts.promptStagingBytes(st.manifest, slots: options.promptStagingSlots)
+                }
+                let headroom = PackedExperts.headroomBytes(forKVCacheBytes: kvBytes, chunkBytes: chunkBytes)
                 return PackedExperts.feasiblePerLayerHotSlots(
                     ramBudgetGB: budget, config: config, manifest: st.manifest,
                     nonStreamedBytes: nonStreamed, coldSlots: coldSlots,
                     sharedColdSlab: useSharedCold, earlyBoost: options.earlyLayerBoost, headroomBytes: headroom)
             }
-            var slots = plan(chunk: chunkRows)
+            var slots = plan(chunk: chunkRows, extras: true)
+            if slots == nil && allMXFP4 {
+                chunkExtras = false
+                slots = plan(chunk: chunkRows, extras: false)
+            }
             if slots == nil && !allOqh2 && chunkRows > 8 {
                 chunkRows = 8   // no room for long chunks, but the model still fits
-                slots = plan(chunk: 8)
+                slots = plan(chunk: 8, extras: false)
             }
             guard let plan = slots else { throw PackedExperts.InfeasibleRAMBudget(budgetGiB: budget) }
             hotSlotsByLayer = plan
@@ -978,7 +1013,15 @@ public final class MistralEngine: @unchecked Sendable {
             visionRowMap: try b(R, "visionRowMap"), mtpVisionRowMap: try b(R, "mtpVisionRowMap"))
         moeTable = MoEGroupTable.carve(scratch.moeGroup, maxSlots: groupRows * kTop, maxTok: groupRows)
         moeTiles = MoETileTable.carve(scratch.moeTiles, maxSlots: R * kTop)
-        if options.pairPromptChunks && allOqh2 && chunkRows > Self.blockRows {
+        if let st = streamer, allMXFP4, chunkExtras, chunkRows > Self.blockRows, options.promptStagingSlots > 0 {
+            promptStaging = try PromptStaging(
+                context: ctx, recordBytes: st.manifest.layers.values.map(\.recordBytes).max() ?? PackedExperts.pageSize,
+                perHalf: min(options.promptStagingSlots, Self.maxExpertSlots / 2), chunks: options.pairPromptChunks ? 2 : 1,
+                slotsPerChunk: R * kTop)
+        } else {
+            promptStaging = nil
+        }
+        if options.pairPromptChunks && (allOqh2 || promptStaging != nil) && chunkRows > Self.blockRows {
             var other = scratch
             other.tokens = try b(R, "pair.tokens")
             other.streams = try b(R * S * D, "pair.streams")
@@ -988,7 +1031,9 @@ public final class MistralEngine: @unchecked Sendable {
             other.moeIds = try b(R * kTop, "pair.moeIds")
             other.moeW = try b(R * kTop, "pair.moeW")
             other.moeSlotIds = try b(R * kTop, "pair.moeSlots")
-            other.routedRot = try b(R * config.moeLatentSize, "pair.routedRot")
+            // What the experts read: rotated for oQh2, as it is for MXFP4.
+            if allOqh2 { other.routedRot = try b(R * config.moeLatentSize, "pair.routedRot") }
+            else { other.routedIn = try b(R * config.moeLatentSize, "pair.routedIn") }
             other.moePart = try b(R * kTop * config.moeLatentSize, "pair.moePart")
             other.visionRowMap = try b(R, "pair.visionRowMap")
             pairScratch = other
@@ -1029,6 +1074,7 @@ public final class MistralEngine: @unchecked Sendable {
         if options.pinResidency {
             var pins = weights.allBuffers
             if let scs = sharedCold { pins.append(scs.buffer) }
+            if let ps = promptStaging { pins.append(ps.slab.buffer) }
             for l in layers { if case .streamed(let s, _) = l.moe?.experts { pins.append(s.slab.buffer) } }
             ctx.makeResident(pins)
             pinnedBuffers = pins
@@ -2340,17 +2386,37 @@ public final class MistralEngine: @unchecked Sendable {
                 try s.ke.wideReadRMS(streams: ref(sc.streams), readLogit: layer.attnWR.read, weight: layer.inputNorm,
                                      out: ref(sc.mixIn), rows: T, streamsCount: S, dim: D, eps: eps, precomputed: true)
             }
-            if let g = layer.gdp {
-                try encodeGDP(s, g, layerIdx: layer.spec.index, rows: T, capture: capture, treeSplit: treeSplit,
-                              roundPrevReplay: roundPrevReplay, roundConvKeep: roundConvKeep,
-                              roundConvBranch: roundConvBranch, roundOldWideBank: roundOldWideBank,
-                              roundNewWideBank: roundNewWideBank, discardGDPState: discardGDPState)
-            } else if let a = layer.mqa {
-                try encodeMQA(s, a, layerIdx: layer.spec.index, x: ref(sc.mixIn), out: ref(sc.mixOut), rows: T, base: position, sharedSel: &sharedSel, treeSplit: treeSplit)
+            func encodeMixer() throws {
+                if let g = layer.gdp {
+                    try encodeGDP(s, g, layerIdx: layer.spec.index, rows: T, capture: capture, treeSplit: treeSplit,
+                                  roundPrevReplay: roundPrevReplay, roundConvKeep: roundConvKeep,
+                                  roundConvBranch: roundConvBranch, roundOldWideBank: roundOldWideBank,
+                                  roundNewWideBank: roundNewWideBank, discardGDPState: discardGDPState)
+                } else if let a = layer.mqa {
+                    try encodeMQA(s, a, layerIdx: layer.spec.index, x: ref(sc.mixIn), out: ref(sc.mixOut), rows: T, base: position, sharedSel: &sharedSel, treeSplit: treeSplit)
+                }
+                try s.ke.wideWrite(streams: ref(sc.streams), update: ref(sc.mixOut), writeLogit: layer.attnWR.write,
+                                   retentionLogit: layer.attnWR.retention, rows: T, streamsCount: S, dim: D,
+                                   maxForget: c.wideResidualMaxForget, precomputed: true)
             }
-            try s.ke.wideWrite(streams: ref(sc.streams), update: ref(sc.mixOut), writeLogit: layer.attnWR.write,
-                               retentionLogit: layer.attnWR.retention, rows: T, streamsCount: S, dim: D,
-                               maxForget: c.wideResidualMaxForget, precomputed: true)
+            // 3. Nano's streamed experts: the router reads the streams before attention changes them, so it can go first, and
+            // attention runs while the SSD delivers the experts it picked.
+            if asyncExpertOverlap, !(allowZeroSyncResident && expertCacheBias < 0), let m = layer.moe, m.shortcutRead != nil,
+               m.shortcutNorm != nil, let fwr = layer.ffnWR, let pn = layer.postNorm, case .streamed = m.experts {
+                func encodeMixerAndRead() throws {
+                    try encodeMixer()
+                    try s.ke.wideReadRMS(streams: ref(sc.streams), readLogit: fwr.read, weight: pn, out: ref(sc.ffnIn),
+                                         rows: T, streamsCount: S, dim: D, eps: eps, precomputed: true)
+                }
+                try encodeMoE(s, m, ffnIn: ref(sc.ffnIn), shortIn: ref(sc.shortIn), out: ref(sc.ffnOut), rows: T,
+                              layerIdx: layer.spec.index, treeSplit: treeSplit, meanwhile: encodeMixerAndRead)
+                try s.ke.wideWrite(streams: ref(sc.streams), update: ref(sc.ffnOut), writeLogit: fwr.write,
+                                   retentionLogit: fwr.retention, rows: T, streamsCount: S, dim: D,
+                                   maxForget: c.wideResidualMaxForget, precomputed: true)
+                try hook?("layer\(layer.spec.index)", s)
+                continue
+            }
+            try encodeMixer()
             if let fwr = layer.ffnWR, let pn = layer.postNorm {
                 try encodeFFN(s, layer, fwr: fwr, postNorm: pn, rows: T, treeSplit: treeSplit)
             }
@@ -2369,7 +2435,8 @@ public final class MistralEngine: @unchecked Sendable {
         }
     }
 
-    /// Whether this request can read prompt chunks in pairs: standard routing of streamed oQh2 experts, without an adapter.
+    /// Whether this request can read prompt chunks in pairs: standard routing of streamed oQh2 or MXFP4 experts, without an
+    /// adapter.
     private var canPairPromptChunks: Bool {
         pairScratch != nil && fastMoEKernel && asyncExpertOverlap && activeLoRA == nil && !allowZeroSyncResident
             && expertCacheBias == 0 && !softRefreshActive && refreshLayers.isEmpty
@@ -2377,7 +2444,7 @@ public final class MistralEngine: @unchecked Sendable {
             && layers.allSatisfy { l in
                 guard let m = l.moe else { return true }
                 guard case .streamed(_, let signs) = m.experts else { return false }
-                return signs != nil && m.shortcutRead != nil && m.shortcutNorm != nil && l.ffnWR != nil && l.postNorm != nil
+                return (signs != nil || (promptStaging != nil && mxfp4Tiles(for: m.experts) != nil)) && m.shortcutRead != nil && m.shortcutNorm != nil && l.ffnWR != nil && l.postNorm != nil
             }
     }
 
@@ -2431,7 +2498,7 @@ public final class MistralEngine: @unchecked Sendable {
                 continue
             }
             guard let sr = m.shortcutRead, let sn = m.shortcutNorm, let fwr = layer.ffnWR, let pn = layer.postNorm,
-                  case .streamed(let st, let signs) = m.experts, let (sgn1, sgn2) = signs else {
+                  case .streamed(let st, let signs) = m.experts else {
                 throw MetalError.unsupported("layer \(layer.spec.index) can't be read in pairs")
             }
             func encodeInputs(_ sc: Scratch, _ T: Int) throws {
@@ -2460,6 +2527,46 @@ public final class MistralEngine: @unchecked Sendable {
                 ids += UnsafeBufferPointer(start: p.sc.moeIds.contents().assumingMemoryBound(to: Int32.self), count: n)
                 scores += UnsafeBufferPointer(start: p.sc.moeW.contents().assumingMemoryBound(to: Float.self), count: n)
             }
+            /// Everything that needs no routed expert. It runs while the first ones are read.
+            func encodeWithoutExperts() throws {
+                try each { sc, T, base, k in
+                    try encodeInputs(sc, T)
+                    try encodeMixer(layer, rows: T, base: base, index: k)
+                    try s.ke.wideReadRMS(streams: ref(sc.streams), readLogit: fwr.read, weight: pn, out: ref(sc.ffnIn),
+                                         rows: T, streamsCount: S, dim: D, eps: eps, precomputed: true)
+                    try m.down.encode(s.ke, x: ref(sc.shortIn), out: ref(sc.routedIn), rows: T)
+                    if let signs { try s.ke.oqhHadamard256(x: ref(sc.routedIn), signs: signs.0, out: ref(sc.routedRot), rows: T, dim: L) }
+                    let shW1 = (useDenseShadows ? shadowSharedW1[layer.spec.index] : nil) ?? m.sharedW1
+                    let shW2 = (useDenseShadows ? shadowSharedW2[layer.spec.index] : nil) ?? m.sharedW2
+                    try shW1.encode(s.ke, x: ref(sc.ffnIn), out: ref(sc.sharedH), rows: T)
+                    try s.ke.clampedReLU2(x: ref(sc.sharedH), out: ref(sc.sharedH), count: T * shW1.outDim, clamp: c.activationTanhClampScale)
+                    try shW2.encode(s.ke, x: ref(sc.sharedH), out: ref(sc.ffnOut), rows: T, accumulate: false)
+                }
+            }
+            func encodeOutputs() throws {
+                try each { sc, T, _, _ in
+                    try s.ke.moeWSumRMSNorm(part: ref(sc.moePart), scores: ref(sc.moeW), weight: m.expertNorm, raw: ref(sc.routedOut),
+                                            out: ref(sc.routedNormed), rows: T, dim: L, topK: K, eps: eps)
+                    try m.up.encode(s.ke, x: ref(sc.routedNormed), out: ref(sc.ffnOut), rows: T, accumulate: true)
+                    try s.ke.wideWrite(streams: ref(sc.streams), update: ref(sc.ffnOut), writeLogit: fwr.write,
+                                       retentionLogit: fwr.retention, rows: T, streamsCount: S, dim: D,
+                                       maxForget: c.wideResidualMaxForget, precomputed: true)
+                }
+            }
+            guard let signs else {
+                guard let staging = promptStaging, let own = mxfp4Tiles(for: m.experts),
+                      let staged = mxfp4Tiles(in: staging.slab, layout: st.slab.layout) else {
+                    throw MetalError.unsupported("layer \(layer.spec.index) can't be read in pairs")
+                }
+                try encodeStagedExperts(s, st, staging, expertIds: ids, scores: scores, slotCounts: parts.map { $0.rows * K },
+                                        firstSlots: parts.map(\.sc.moeSlotIds), meanwhile: encodeWithoutExperts) { k, slots, isStaged in
+                    let p = parts[k]
+                    try encodeMXFP4Tiles(s, rows: p.rows, x: ref(p.sc.routedIn), idx: ref(slots), sco: ref(p.sc.moeW),
+                                         h: ref(p.sc.moeH), part: ref(p.sc.moePart), weights: isStaged ? staged : own)
+                }
+                try encodeOutputs()
+                continue
+            }
             let waves = st.planResolveWaves(expertIds: ids, scores: scores), weights = try Oqh2Weights(st, hiddenDim: I)
             /// The CPU writes these, so the GPU must be done with the wave before.
             func writeSlots(_ wave: StreamedExpertLayer.PrefillWave) {
@@ -2473,20 +2580,7 @@ public final class MistralEngine: @unchecked Sendable {
             writeSlots(waves[0])
             let io = st.streamer.loadAsync(layer: st.layerIdx, jobs: waves[0].jobs, hotSlab: st.slab, coldSlab: st.sharedColdSlab)
             do {
-                // Everything that needs no routed expert runs while the first ones are read.
-                try each { sc, T, base, k in
-                    try encodeInputs(sc, T)
-                    try encodeMixer(layer, rows: T, base: base, index: k)
-                    try s.ke.wideReadRMS(streams: ref(sc.streams), readLogit: fwr.read, weight: pn, out: ref(sc.ffnIn),
-                                         rows: T, streamsCount: S, dim: D, eps: eps, precomputed: true)
-                    try m.down.encode(s.ke, x: ref(sc.shortIn), out: ref(sc.routedIn), rows: T)
-                    try s.ke.oqhHadamard256(x: ref(sc.routedIn), signs: sgn1, out: ref(sc.routedRot), rows: T, dim: L)
-                    let shW1 = (useDenseShadows ? shadowSharedW1[layer.spec.index] : nil) ?? m.sharedW1
-                    let shW2 = (useDenseShadows ? shadowSharedW2[layer.spec.index] : nil) ?? m.sharedW2
-                    try shW1.encode(s.ke, x: ref(sc.ffnIn), out: ref(sc.sharedH), rows: T)
-                    try s.ke.clampedReLU2(x: ref(sc.sharedH), out: ref(sc.sharedH), count: T * shW1.outDim, clamp: c.activationTanhClampScale)
-                    try shW2.encode(s.ke, x: ref(sc.sharedH), out: ref(sc.ffnOut), rows: T, accumulate: false)
-                }
+                try encodeWithoutExperts()
                 if let io {
                     try s.commitAsync()
                     try io.wait()
@@ -2504,17 +2598,10 @@ public final class MistralEngine: @unchecked Sendable {
                 }
                 try each { sc, T, _, _ in
                     try encodeOqh2Experts(s, rows: T, xRot: ref(sc.routedRot), idx: ref(sc.moeSlotIds), sco: ref(sc.moeW),
-                                          h: ref(sc.moeH), part: ref(sc.moePart), weights: weights, signs2: sgn2, skipOtherWaves: true)
+                                          h: ref(sc.moeH), part: ref(sc.moePart), weights: weights, signs2: signs.1, skipOtherWaves: true)
                 }
             }
-            try each { sc, T, _, _ in
-                try s.ke.moeWSumRMSNorm(part: ref(sc.moePart), scores: ref(sc.moeW), weight: m.expertNorm, raw: ref(sc.routedOut),
-                                        out: ref(sc.routedNormed), rows: T, dim: L, topK: K, eps: eps)
-                try m.up.encode(s.ke, x: ref(sc.routedNormed), out: ref(sc.ffnOut), rows: T, accumulate: true)
-                try s.ke.wideWrite(streams: ref(sc.streams), update: ref(sc.ffnOut), writeLogit: fwr.write,
-                                   retentionLogit: fwr.retention, rows: T, streamsCount: S, dim: D,
-                                   maxForget: c.wideResidualMaxForget, precomputed: true)
-            }
+            try encodeOutputs()
         }
         try each { sc, T, _, _ in
             try s.ke.wideReadRMS(streams: ref(sc.streams), readLogit: readout, weight: finalNorm, out: ref(sc.hidden),
@@ -2922,10 +3009,95 @@ public final class MistralEngine: @unchecked Sendable {
             }
             guard w1.0.offset % 16 == 0, w2.0.offset % 16 == 0, s1.0 % 4 == 0, s2.0 % 4 == 0 else { return nil }
         }
+
+        /// The same for experts of a layer with this layout in the staging slab.
+        init?(_ slab: SharedColdSlab, layout: PackedLayer) {
+            guard layout.mode == "mxfp4", let w1 = slab.segmentRef("w1.weight", layout: layout),
+                  let r1 = slab.segmentRef("w1.scales", layout: layout), let w2 = slab.segmentRef("w2.weight", layout: layout),
+                  let r2 = slab.segmentRef("w2.scales", layout: layout),
+                  w1.offset % 16 == 0, w2.offset % 16 == 0, slab.recordBytes % 16 == 0 else { return nil }
+            let stride = (slab.recordBytes / 4, slab.recordBytes)
+            (self.w1, self.w2, self.s1, self.s2) = ((w1, r1), (w2, r2), stride, stride)
+        }
+    }
+
+    /// The weights if whole blocks of a prompt can take the tiles, else nil.
+    private func mxfp4Tiles(for experts: Experts) -> MXFP4Weights? {
+        guard fastMoEKernel, config.moeLatentSize % 32 == 0, config.moeIntermediateSize % 32 == 0 else { return nil }
+        return MXFP4Weights(experts)
+    }
+
+    private func mxfp4Tiles(in slab: SharedColdSlab, layout: PackedLayer) -> MXFP4Weights? {
+        guard fastMoEKernel, config.moeLatentSize % 32 == 0, config.moeIntermediateSize % 32 == 0 else { return nil }
+        return MXFP4Weights(slab, layout: layout)
+    }
+
+    /// Routed MXFP4 experts for whole blocks of a prompt, up to the partial sums in `part`. Slots with a negative index are
+    /// skipped.
+    private func encodeMXFP4Tiles(_ s: GPUSession, rows n: Int, x: BufferRef, idx: BufferRef, sco: BufferRef, h: BufferRef,
+                                  part: BufferRef, weights w: MXFP4Weights) throws {
+        let K = config.numExpertsPerTok, L = config.moeLatentSize, I = config.moeIntermediateSize
+        try s.ke.moeExpertTiles(indices: idx, scores: sco, table: moeTiles, nSlots: n * K, experts: Self.maxExpertSlots,
+                                latentDim: L, hiddenDim: I)
+        try s.ke.mxfp4Tiles(w1: true, x: x, weight: w.w1.0, scales: w.w1.1, out: h, inDim: L, outDim: I, topK: K,
+                            limit: config.activationTanhClampScale, wStride: w.s1.0, sStride: w.s1.1, table: moeTiles)
+        try s.ke.mxfp4Tiles(w1: false, x: h, weight: w.w2.0, scales: w.w2.1, out: part, inDim: I, outDim: L, topK: K, limit: 0,
+                            wStride: w.s2.0, sStride: w.s2.1, table: moeTiles)
+    }
+
+    /// The routed experts of one layer for one or two long prompt chunks, without the GPU and the SSD waiting for each other.
+    /// First come the experts in the layer's own slots: `meanwhile` runs while the missing ones are read. The others follow
+    /// in groups, and while the GPU works on one group, the SSD delivers the next one.
+    ///
+    /// `expertIds` and `scores` hold all chunks one after the other, and `slotCounts` says how many belong to each.
+    /// `experts` encodes one group for one chunk, and its last argument says whether the group is in the staging slab.
+    private func encodeStagedExperts(_ s: GPUSession, _ st: StreamedExpertLayer, _ staging: PromptStaging,
+                                     expertIds: [Int32], scores: [Float], slotCounts: [Int], firstSlots: [MTLBuffer],
+                                     meanwhile: () throws -> Void,
+                                     experts: (_ chunk: Int, _ slots: MTLBuffer, _ staged: Bool) throws -> Void) throws {
+        let waves = st.planResolveWaves(expertIds: expertIds, scores: scores, staging: staging.perHalf)
+        func write(_ wave: StreamedExpertLayer.PrefillWave, to buffers: [MTLBuffer]) {
+            var at = 0
+            for (count, buffer) in zip(slotCounts, buffers) {
+                let dst = buffer.contents().assumingMemoryBound(to: Int32.self)
+                for i in 0..<count { dst[i] = wave.slots[at + i] }
+                at += count
+            }
+        }
+        func read(_ wave: StreamedExpertLayer.PrefillWave) -> PreadExpertStreamer.AsyncLoadHandle? {
+            st.streamer.loadAsync(layer: st.layerIdx, jobs: wave.jobs, hotSlab: st.slab, coldSlab: staging.slab)
+        }
+        write(waves[0], to: firstSlots)
+        var io = read(waves[0])
+        var lastUse: [MTLCommandBuffer?] = [nil, nil]   // the GPU work that reads each half
+        do {
+            try meanwhile()
+            if io != nil { try s.commitAsync() }
+            for w in waves.indices {
+                try io?.wait()
+                let half = (w + 1) % 2
+                for k in slotCounts.indices { try experts(k, w == 0 ? firstSlots[k] : staging.slotIds[half][k], w > 0) }
+                guard w + 1 < waves.count else { break }
+                let work = try s.commitAsync()
+                if w > 0 { lastUse[half] = work }
+                if let busy = lastUse[w % 2] {
+                    busy.waitUntilCompleted()
+                    if let e = busy.error { throw MetalError.commandBuffer("\(e)") }
+                }
+                write(waves[w + 1], to: staging.slotIds[w % 2])
+                io = read(waves[w + 1])
+            }
+        } catch {
+            // A read may still be filling slots, so let it finish before they are reused.
+            try? io?.wait()
+            st.discardLatestPromotions()
+            throw error
+        }
     }
 
     func encodeMoE(_ s: GPUSession, _ m: MoELayer, ffnIn: BufferRef, shortIn: BufferRef, out: BufferRef,
-                   rows T: Int, isMTP: Bool = false, layerIdx: Int = -1, treeSplit: Int = 0) throws {
+                   rows T: Int, isMTP: Bool = false, layerIdx: Int = -1, treeSplit: Int = 0,
+                   meanwhile: (() throws -> Void)? = nil) throws {
         let c = config
         let sc = scratch
         let K = c.numExpertsPerTok, L = c.moeLatentSize, I = c.moeIntermediateSize
@@ -2985,11 +3157,34 @@ public final class MistralEngine: @unchecked Sendable {
                             blockBias: fullTopK ? 0 : (zeroSyncLayer || expertCacheBias >= 0 || isSoftRefresh ? expertBlockBias : 0),
                             blockExactJ: layerJ, maxK: layerMaxK, treeSplit: isMTP ? 0 : treeSplit,
                             trueMaxK: layerTrueMaxK, routerStats: statsRef, slotHits: hitsRef)
-        try m.down.encode(s.ke, x: shortIn, out: ref(sc.routedIn), rows: T)
-        if !isMTP && layerIdx >= 0 {
-            try encodeLoRA(s.ke, .moeDown(layerIdx), x: shortIn, out: ref(sc.routedIn), rows: T)
-        }
         let lim = c.activationTanhClampScale
+        func encodeShared(accumulate: Bool) throws {
+            let shW1 = (useDenseShadows && !isMTP && layerIdx >= 0) ? (shadowSharedW1[layerIdx] ?? m.sharedW1) : m.sharedW1
+            let shW2 = (useDenseShadows && !isMTP && layerIdx >= 0) ? (shadowSharedW2[layerIdx] ?? m.sharedW2) : m.sharedW2
+            try shW1.encode(s.ke, x: ffnIn, out: ref(sc.sharedH), rows: T)
+            if !isMTP && layerIdx >= 0 {
+                try encodeLoRA(s.ke, .sharedW1(layerIdx), x: ffnIn, out: ref(sc.sharedH), rows: T)
+            }
+            try s.ke.clampedReLU2(x: ref(sc.sharedH), out: ref(sc.sharedH), count: T * shW1.outDim, clamp: lim)
+            try shW2.encode(s.ke, x: ref(sc.sharedH), out: out, rows: T, accumulate: accumulate)
+            if !isMTP && layerIdx >= 0 {
+                try encodeLoRA(s.ke, .sharedW2(layerIdx), x: ref(sc.sharedH), out: out, rows: T)
+            }
+        }
+        // The sum of the routed and the shared experts has the same bits in either order. An adapter adds more terms, and
+        // then the order matters.
+        let sharedFirst = meanwhile != nil && activeLoRA == nil
+        /// Everything that doesn't need the routed experts.
+        func encodeWithoutExperts() throws {
+            try meanwhile?()
+            try m.down.encode(s.ke, x: shortIn, out: ref(sc.routedIn), rows: T)
+            if !isMTP && layerIdx >= 0 {
+                try encodeLoRA(s.ke, .moeDown(layerIdx), x: shortIn, out: ref(sc.routedIn), rows: T)
+            }
+            if sharedFirst { try encodeShared(accumulate: false) }
+        }
+        // With `meanwhile`, this waits until the router has picked the experts, so that it overlaps their reads.
+        if meanwhile == nil { try encodeWithoutExperts() }
 
         // Fast path: 2-bit affine experts (resident or streamed); oQh2 always emits per-slot partials for moeWSumRMSNorm.
         var isOqh2 = false
@@ -3004,7 +3199,7 @@ public final class MistralEngine: @unchecked Sendable {
         }
         // Whole blocks of a prompt take the tiles, as on 2-bit Nano. See `blockRows`.
         var mxfp4: MXFP4Weights?
-        if fastMoEKernel && !isMTP && T >= Self.blockRows, let w = MXFP4Weights(m.experts), L % 32 == 0, I % 32 == 0 { mxfp4 = w }
+        if !isMTP && T >= Self.blockRows { mxfp4 = mxfp4Tiles(for: m.experts) }
         let usesPart = fast || isOqh2 || mxfp4 != nil
 
         func fastExperts(n: Int, x: BufferRef, idx: BufferRef, sco: BufferRef, h: BufferRef, part: BufferRef,
@@ -3066,12 +3261,7 @@ public final class MistralEngine: @unchecked Sendable {
                 return
             }
             if let w = mxfp4 {
-                try s.ke.moeExpertTiles(indices: idx, scores: sco, table: moeTiles, nSlots: n * K, experts: Self.maxExpertSlots,
-                                        latentDim: L, hiddenDim: I)
-                try s.ke.mxfp4Tiles(w1: true, x: x, weight: w.w1.0, scales: w.w1.1, out: h, inDim: L, outDim: I, topK: K, limit: lim,
-                                    wStride: w.s1.0, sStride: w.s1.1, table: moeTiles)
-                try s.ke.mxfp4Tiles(w1: false, x: h, weight: w.w2.0, scales: w.w2.1, out: ref(sc.moePart, floats: r0 * K * L),
-                                    inDim: I, outDim: L, topK: K, limit: 0, wStride: w.s2.0, sStride: w.s2.1, table: moeTiles)
+                try encodeMXFP4Tiles(s, rows: n, x: x, idx: idx, sco: sco, h: h, part: ref(sc.moePart, floats: r0 * K * L), weights: w)
                 return
             }
             if fast {
@@ -3145,6 +3335,7 @@ public final class MistralEngine: @unchecked Sendable {
 
         if case .streamed(let st, _) = m.experts {
             if zeroSyncLayer {
+                if meanwhile != nil { try encodeWithoutExperts() }
                 try experts(rows: 0..<T, indices: sc.moeIds)
             } else {
                 try s.sync()
@@ -3159,10 +3350,38 @@ public final class MistralEngine: @unchecked Sendable {
                     scP.update(from: scores, count: scores.count)
                 }
                 if st.maxColdStagingNeeded(for: all, scores: scores) <= st.coldSlots {
-                    let mapped = try st.resolve(expertIds: all, scores: scores)
+                    let (mapped, jobs) = try st.planResolve(expertIds: all, scores: scores)
                     for i in 0..<mapped.count { slots[i] = mapped[i] }
+                    if meanwhile != nil {
+                        let io = st.streamer.loadAsync(layer: st.layerIdx, jobs: jobs, hotSlab: st.slab, coldSlab: st.sharedColdSlab)
+                        do {
+                            try encodeWithoutExperts()
+                            if let io {
+                                try s.commitAsync()
+                                try io.wait()
+                            }
+                        } catch {
+                            // Other reads may still be filling these slots, so let them finish before the slots are reused.
+                            try? io?.wait()
+                            st.discardLatestPromotions()
+                            throw error
+                        }
+                    } else {
+                        try st.load(jobs)
+                    }
                     try experts(rows: 0..<T, indices: sc.moeSlotIds)
+                } else if meanwhile != nil, let staging = promptStaging, let own = mxfp4,
+                          let staged = mxfp4Tiles(in: staging.slab, layout: st.slab.layout) {
+                    try encodeStagedExperts(s, st, staging, expertIds: all, scores: scores, slotCounts: [T * K],
+                                            firstSlots: [sc.moeSlotIds], meanwhile: encodeWithoutExperts) { _, slots, isStaged in
+                        try encodeMXFP4Tiles(s, rows: T, x: ref(sc.routedIn), idx: ref(slots), sco: ref(sc.moeW), h: ref(sc.moeH),
+                                             part: ref(sc.moePart), weights: isStaged ? staged : own)
+                    }
                 } else if isOqh2 || mxfp4 != nil {
+                    if meanwhile != nil {
+                        try encodeWithoutExperts()
+                        try s.commitAsync()
+                    }
                     let waves = st.planResolveWaves(expertIds: all, scores: scores)
                     for (wIdx, wave) in waves.enumerated() {
                         if wIdx > 0 { try s.sync() }
@@ -3172,6 +3391,10 @@ public final class MistralEngine: @unchecked Sendable {
                     }
                 } else {
                     // The rest of a prompt, up to 31 rows: as many rows at once as have room for their experts.
+                    if meanwhile != nil {
+                        try encodeWithoutExperts()
+                        try s.commitAsync()
+                    }
                     var r = 0
                     while r < T {
                         if r > 0 { try s.sync() }
@@ -3194,21 +3417,11 @@ public final class MistralEngine: @unchecked Sendable {
         } else {
             try s.ke.rmsNorm(x: ref(sc.routedOut), weight: m.expertNorm, out: ref(sc.routedNormed), rows: T, dim: L, eps: eps)
         }
-        try m.up.encode(s.ke, x: ref(sc.routedNormed), out: out, rows: T)
+        try m.up.encode(s.ke, x: ref(sc.routedNormed), out: out, rows: T, accumulate: sharedFirst)
         if !isMTP && layerIdx >= 0 {
             try encodeLoRA(s.ke, .moeUp(layerIdx), x: ref(sc.routedNormed), out: out, rows: T)
         }
-        let shW1 = (useDenseShadows && !isMTP && layerIdx >= 0) ? (shadowSharedW1[layerIdx] ?? m.sharedW1) : m.sharedW1
-        let shW2 = (useDenseShadows && !isMTP && layerIdx >= 0) ? (shadowSharedW2[layerIdx] ?? m.sharedW2) : m.sharedW2
-        try shW1.encode(s.ke, x: ffnIn, out: ref(sc.sharedH), rows: T)
-        if !isMTP && layerIdx >= 0 {
-            try encodeLoRA(s.ke, .sharedW1(layerIdx), x: ffnIn, out: ref(sc.sharedH), rows: T)
-        }
-        try s.ke.clampedReLU2(x: ref(sc.sharedH), out: ref(sc.sharedH), count: T * shW1.outDim, clamp: lim)
-        try shW2.encode(s.ke, x: ref(sc.sharedH), out: out, rows: T, accumulate: true)
-        if !isMTP && layerIdx >= 0 {
-            try encodeLoRA(s.ke, .sharedW2(layerIdx), x: ref(sc.sharedH), out: out, rows: T)
-        }
+        if !sharedFirst { try encodeShared(accumulate: true) }
     }
 
     /// Collects every token whose exact logit may lie within `margin` of its row's largest one (rows <= 8).
