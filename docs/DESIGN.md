@@ -124,10 +124,19 @@ About 11 GiB stays in memory, and the 44.6 GiB of experts are streamed. There is
 difference from Mistral's own runtime: it rounds some of the 16-bit weights to FP8 while it
 runs, and this engine doesn't.
 
-Prompts are read up to 1,024 tokens at a time, like Flash's. Each layer loads every expert
-the chunk needs once, in groups that fit in memory. If the memory budget has no room for
-such chunks, the engine reads 8 tokens at a time instead, which is
-[about four times slower](BENCHMARKS.md#nanos-original-weights).
+**The GPU and the SSD work at the same time.** The router picks a layer's experts before
+attention runs, so the engine starts reading the missing ones right away and runs attention
+and the shared expert meanwhile. The results are the same, bit for bit. The 2-bit Nano does
+this too when it's streamed.
+
+Prompts are read up to 1,024 tokens at a time and two chunks together, like Flash's. Each
+layer loads every expert the pair needs once. First come the ones that go into the layer's
+own slots. The rest pass through a small buffer that all layers share: while the GPU works
+with one half of it, the SSD fills the other.
+
+That buffer and the pairs take about 0.3 GB of the memory budget. If there's no room for
+them, the engine reads one chunk at a time. If even that doesn't fit, it reads 8 tokens at a
+time, which is [much slower](BENCHMARKS.md#nanos-original-weights).
 
 ### Flash Turbo
 

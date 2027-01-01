@@ -393,6 +393,22 @@ Replies can be worded differently, because the numbers are added in another orde
 documents and 2,323 tokens, the mean KL between the two is 0.00027 nats, 99.7% of the top
 tokens are the same, and so is the perplexity.
 
+On 1 January 2027 I let the SSD read experts while the GPU works, and read two chunks
+together. Same Mac and the same 1,902-token prompt. Writing is the median of three replies to
+the speed prompt above:
+
+| | Budget | 0.4.3 | Now | Runs of each |
+| --- | ---: | ---: | ---: | ---: |
+| Reading 1,902 tokens | 32 GiB | 20.2 s | **12.6 s** | 1 |
+| | 24 GiB | 22.8 s | **11.7 s** | 3 |
+| Reading 7,470 tokens | 24 GiB | 75.6 s | **41.6 s** | 1 |
+| Writing | 28 GiB | 15.1 tokens/s | **17.0 tokens/s** | 1 |
+| | 24 GiB | 11.5 tokens/s | **13.0 tokens/s** | 1 |
+
+With 32 GiB, macOS was swapping other apps out during the new version's run, so that row is
+the least certain. All replies have the same tokens as 0.4.3's. Over the same six documents,
+the KL between the two versions is exactly 0.
+
 I also compared its predictions with those of the older 4-bit Nano, which has the same
 experts and 8-bit weights around them. Over seven chat documents and 2,544 tokens, the mean KL
 is 0.0022 nats and 98.7% of the top tokens are the same. For the 2-bit Nano, the same documents
