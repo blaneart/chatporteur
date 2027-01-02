@@ -397,7 +397,7 @@ On 1 and 2 January 2027 I let the SSD read experts while the GPU works, and read
 together. Same Mac and the same 1,902-token prompt. Writing is the median of three replies to
 the speed prompt above:
 
-| | Budget | 0.4.3 | Now | Runs of each |
+| | Budget | 0.4.3 | 0.4.4 | Runs of each |
 | --- | ---: | ---: | ---: | ---: |
 | Reading 1,902 tokens | 32 GiB | 19.3 s | **11.5 s** | 2 |
 | | 24 GiB | 22.8 s | **11.7 s** | 3 |

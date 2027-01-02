@@ -35,7 +35,7 @@ You'll need an Apple Silicon Mac with macOS 15 or newer. I've only tested the
 models with 48 GB of memory.
 
 1. Download the app from [Releases](https://github.com/blaneart/chatporteur/releases),
-   or [build it yourself](#build-from-source). This page describes 0.4.3, so build
+   or [build it yourself](#build-from-source). This page describes 0.4.4, so build
    from source if the newest release is older.
 2. Drag **Chatporteur** to **Applications** and open it.
 3. Follow the welcome screen. It downloads a model, loads it and starts a chat.
