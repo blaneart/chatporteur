@@ -71,8 +71,8 @@ confirmed this on a 16–36 GB Mac yet.
 
 **Want Mistral's original weights?** Turn on **Original weights** on Nano's card before you
 download. You get the published 4-bit experts instead of the 2-bit ones, and everything else
-in 16 bits. They don't fit in 48 GB, so the app reads experts from the SSD. Replies are about four times
-slower, and a 2,000-token prompt takes about 13 seconds to read.
+in 16 bits. They don't fit in 48 GB, so the app reads experts from the SSD. Replies are two to three
+times slower, and a 2,000-token prompt takes about 12 seconds to read.
 [See the numbers](docs/BENCHMARKS.md#nanos-original-weights). Both versions can be installed
 side by side.
 
